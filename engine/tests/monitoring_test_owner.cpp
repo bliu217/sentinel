@@ -15,6 +15,16 @@ int wmain(int argc, wchar_t* argv[]) {
         FreeConsole();
         return sent ? 0 : 6;
     }
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--close-console") {
+        // Close the target's console window, as a user would, without staying attached to it.
+        const DWORD processId = static_cast<DWORD>(std::stoul(argv[2]));
+        FreeConsole();
+        if (!AttachConsole(processId)) return static_cast<int>(1000 + GetLastError());
+        const HWND window = GetConsoleWindow();
+        FreeConsole();
+        if (window == nullptr) return 7;
+        return PostMessageW(window, WM_CLOSE, 0, 0) ? 0 : 8;
+    }
     if (argc != 4) return 2;
     const HANDLE stop = OpenEventW(SYNCHRONIZE, FALSE, argv[3]);
     if (!stop) return 3;

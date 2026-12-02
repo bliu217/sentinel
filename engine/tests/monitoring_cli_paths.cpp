@@ -12,6 +12,5 @@ std::filesystem::path localDataDirectory() {
 
 std::filesystem::path databasePath() { return localDataDirectory() / L"sentinel.db"; }
 std::filesystem::path archiveDirectory() { return localDataDirectory() / L"investigations"; }
-std::filesystem::path exportsDirectory() { return localDataDirectory() / L"exports"; }
 
 }  // namespace sentinel::paths

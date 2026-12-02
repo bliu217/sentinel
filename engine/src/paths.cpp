@@ -34,8 +34,4 @@ std::filesystem::path archiveDirectory() {
     return knownFolder(FOLDERID_Documents) / L"Sentinel" / L"investigations";
 }
 
-std::filesystem::path exportsDirectory() {
-    return localDataDirectory() / L"exports";
-}
-
 }  // namespace sentinel::paths

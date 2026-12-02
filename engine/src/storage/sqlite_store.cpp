@@ -1,7 +1,7 @@
 #include "sentinel/storage/sqlite_store.h"
+#include "sentinel/text_encoding.h"
 
 #include <sqlite3.h>
-#include <windows.h>
 
 #include <algorithm>
 #include <memory>
@@ -76,32 +76,6 @@ void execute(sqlite3* db, const char* sql) {
 
 [[nodiscard]] Clock::time_point fromMillis(std::int64_t value) {
     return Clock::time_point{std::chrono::milliseconds(value)};
-}
-
-[[nodiscard]] std::string utf8(const std::wstring& value) {
-    if (value.empty()) return {};
-    const int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
-        static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
-    if (length == 0) throw std::runtime_error("Invalid process name encoding");
-    std::string output(static_cast<std::size_t>(length), '\0');
-    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
-            static_cast<int>(value.size()), output.data(), length, nullptr, nullptr) == 0) {
-        throw std::runtime_error("Invalid process name encoding");
-    }
-    return output;
-}
-
-[[nodiscard]] std::wstring wide(const std::string& value) {
-    if (value.empty()) return {};
-    const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
-        static_cast<int>(value.size()), nullptr, 0);
-    if (length == 0) throw std::runtime_error("Invalid process name in database");
-    std::wstring output(static_cast<std::size_t>(length), L'\0');
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
-            static_cast<int>(value.size()), output.data(), length) == 0) {
-        throw std::runtime_error("Invalid process name in database");
-    }
-    return output;
 }
 
 [[nodiscard]] std::int64_t scalar(sqlite3* db, const char* sql) {
@@ -330,7 +304,7 @@ void SQLiteStore::writeTickOnce(
                 const telemetry::ProcessGroup& item = processContext->groups[index];
                 processGroup.bind(1, tickId);
                 processGroup.bind(2, static_cast<std::int64_t>(index));
-                processGroup.bind(3, utf8(item.name));
+                processGroup.bind(3, text::toUtf8(item.name));
                 if (item.cpuUsagePercent) processGroup.bind(4, *item.cpuUsagePercent);
                 processGroup.bind(5, static_cast<std::int64_t>(item.workingSetBytes));
                 processGroup.bind(6, static_cast<std::int64_t>(item.privateBytes));
@@ -364,7 +338,7 @@ void SQLiteStore::writeTickOnce(
                     const telemetry::ProcessGroup& itemGroup = item.processContext->groups[index];
                     group.bind(1, anomalyId);
                     group.bind(2, static_cast<std::int64_t>(index));
-                    group.bind(3, utf8(itemGroup.name));
+                    group.bind(3, text::toUtf8(itemGroup.name));
                     if (itemGroup.cpuUsagePercent) group.bind(4, *itemGroup.cpuUsagePercent);
                     group.bind(5, static_cast<std::int64_t>(itemGroup.workingSetBytes));
                     group.bind(6, static_cast<std::int64_t>(itemGroup.privateBytes));
@@ -459,7 +433,7 @@ std::vector<StoredTick> SQLiteStore::readTicks(
             while (tickGroups.stepRow()) {
                 const char* name = reinterpret_cast<const char*>(sqlite3_column_text(tickGroups.get(), 0));
                 telemetry::ProcessGroup item;
-                item.name = wide(name != nullptr ? name : "");
+                item.name = text::fromUtf8(name != nullptr ? name : "");
                 if (sqlite3_column_type(tickGroups.get(), 1) != SQLITE_NULL) {
                     item.cpuUsagePercent = sqlite3_column_double(tickGroups.get(), 1);
                 }
@@ -478,7 +452,7 @@ std::vector<StoredTick> SQLiteStore::readTicks(
                     telemetry::ProcessSample item;
                     item.identity.processId = static_cast<std::uint32_t>(sqlite3_column_int64(legacyProcesses->get(), 0));
                     item.identity.creationTime = static_cast<std::uint64_t>(sqlite3_column_int64(legacyProcesses->get(), 1));
-                    item.imageName = wide(name != nullptr ? name : "");
+                    item.imageName = text::fromUtf8(name != nullptr ? name : "");
                     if (sqlite3_column_type(legacyProcesses->get(), 3) != SQLITE_NULL) {
                         item.cpuUsagePercent = sqlite3_column_double(legacyProcesses->get(), 3);
                     }
@@ -510,7 +484,7 @@ std::vector<StoredTick> SQLiteStore::readTicks(
                 while (groups.stepRow()) {
                     const char* name = reinterpret_cast<const char*>(sqlite3_column_text(groups.get(), 0));
                     telemetry::ProcessGroup item;
-                    item.name = wide(name != nullptr ? name : "");
+                    item.name = text::fromUtf8(name != nullptr ? name : "");
                     if (sqlite3_column_type(groups.get(), 1) != SQLITE_NULL) {
                         item.cpuUsagePercent = sqlite3_column_double(groups.get(), 1);
                     }
@@ -529,7 +503,7 @@ std::vector<StoredTick> SQLiteStore::readTicks(
     return output;
 }
 
-void RetentionManager::pruneOnStartup(Clock::time_point now) {
+void RetentionManager::apply(Clock::time_point now) {
     store_.pruneBefore(now - retentionPeriod_);
     store_.enforceCap();
 }

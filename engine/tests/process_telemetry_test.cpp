@@ -1,5 +1,4 @@
 #include "sentinel/monitoring_config.h"
-#include "sentinel/storage/process_history.h"
 #include "sentinel/telemetry/process_aggregator.h"
 #include "sentinel/telemetry/process_collector.h"
 #include "sentinel/telemetry/process_math.h"
@@ -14,7 +13,6 @@
 #include <gtest/gtest.h>
 #include <windows.h>
 
-using sentinel::storage::ProcessHistory;
 using sentinel::telemetry::ProcessCollector;
 using sentinel::telemetry::ProcessGroup;
 using sentinel::telemetry::ProcessGroupSnapshot;
@@ -25,7 +23,6 @@ using sentinel::telemetry::ProcessTracker;
 using sentinel::telemetry::RawProcessObservation;
 using sentinel::telemetry::SampleTime;
 using sentinel::telemetry::aggregateProcesses;
-using sentinel::telemetry::formatProcessSummary;
 using sentinel::telemetry::processCpuUsagePercent;
 using sentinel::telemetry::selectProcessGroups;
 
@@ -37,9 +34,6 @@ TEST(MonitoringConfig, RejectsInvalidRuntimeSettings) {
     config.sampleInterval = std::chrono::milliseconds::zero();
     EXPECT_THROW(config.validate(), std::invalid_argument);
     config.sampleInterval = std::chrono::milliseconds(1000);
-    config.inMemoryHistorySize = 0;
-    EXPECT_THROW(config.validate(), std::invalid_argument);
-    config.inMemoryHistorySize = 300;
     config.retentionPeriod = std::chrono::days::zero();
     EXPECT_THROW(config.validate(), std::invalid_argument);
     config.retentionPeriod = std::chrono::days(30);
@@ -230,30 +224,4 @@ TEST(ProcessAggregator, UnpinnedGroupsHaveNoSpecialTreatment) {
     ASSERT_EQ(selected.groups.size(), 2u);
     EXPECT_EQ(selected.groups[0].name, L"cpu.exe");
     EXPECT_EQ(selected.groups[1].name, L"memory.exe");
-}
-
-TEST(ProcessHistory, DropsOldestSnapshotAtCapacity) {
-    ProcessHistory history(2);
-    for (int second = 1; second <= 3; ++second) {
-        ProcessGroupSnapshot snapshot;
-        snapshot.time.utc = std::chrono::system_clock::time_point{std::chrono::seconds(second)};
-        history.push(std::move(snapshot));
-    }
-    const auto snapshots = history.snapshot();
-    ASSERT_EQ(snapshots.size(), 2u);
-    EXPECT_EQ(snapshots[0].time.utc, std::chrono::system_clock::time_point{std::chrono::seconds(2)});
-    EXPECT_EQ(snapshots[1].time.utc, std::chrono::system_clock::time_point{std::chrono::seconds(3)});
-}
-
-TEST(ProcessSummary, FormatsRequestedGroupsAndUnavailableCpu) {
-    constexpr std::uint64_t gib = 1024ull * 1024ull * 1024ull;
-    ProcessGroupSnapshot snapshot;
-    snapshot.groups = {
-        {.name = L"Cursor", .cpuUsagePercent = 38.0, .workingSetBytes = 2 * gib},
-        {.name = L"WSL", .cpuUsagePercent = std::nullopt, .workingSetBytes = 6 * gib},
-    };
-    EXPECT_EQ(
-        formatProcessSummary(snapshot, {L"Cursor", L"WSL"}),
-        L"Cursor consumed 38.0% CPU and 2.0 GiB resident memory; "
-        L"WSL consumed CPU unavailable and 6.0 GiB resident memory.");
 }

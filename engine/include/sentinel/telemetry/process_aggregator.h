@@ -29,8 +29,5 @@ struct ProcessGroupSnapshot {
     ProcessGroupSnapshot snapshot,
     std::size_t topPerMetric,
     const std::vector<std::wstring>& pinnedGroups);
-[[nodiscard]] std::wstring formatProcessSummary(
-    const ProcessGroupSnapshot& snapshot,
-    const std::vector<std::wstring>& names);
 
 }  // namespace sentinel::telemetry

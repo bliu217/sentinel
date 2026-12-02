@@ -1,10 +1,9 @@
 add_executable(sentinel_tests
     cpu_math_test.cpp
     process_telemetry_test.cpp
-    ring_buffer_test.cpp
     anomaly_detector_test.cpp
-    event_store_test.cpp
     event_attribution_test.cpp
+    text_encoding_test.cpp
     persistence_test.cpp
     monitoring_test.cpp
 )

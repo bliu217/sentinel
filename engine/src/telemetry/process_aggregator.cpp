@@ -2,8 +2,6 @@
 
 #include <algorithm>
 #include <cwctype>
-#include <iomanip>
-#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -94,40 +92,6 @@ ProcessGroupSnapshot selectProcessGroups(ProcessGroupSnapshot snapshot, std::siz
         return !keep.contains(lower(group.name));
     });
     return snapshot;
-}
-
-std::wstring formatProcessSummary(
-    const ProcessGroupSnapshot& snapshot,
-    const std::vector<std::wstring>& names) {
-    std::wostringstream output;
-    output << std::fixed << std::setprecision(1);
-    bool first = true;
-    for (const std::wstring& name : names) {
-        const auto found = std::find_if(snapshot.groups.begin(), snapshot.groups.end(), [&](const auto& group) {
-            return group.name == name;
-        });
-        if (found == snapshot.groups.end()) {
-            continue;
-        }
-        if (!first) {
-            output << L"; ";
-        }
-        first = false;
-        output << found->name << L" consumed ";
-        if (found->cpuUsagePercent) {
-            output << *found->cpuUsagePercent << L"% CPU";
-        } else {
-            output << L"CPU unavailable";
-        }
-        output << L" and "
-               << static_cast<double>(found->workingSetBytes) / (1024.0 * 1024.0 * 1024.0)
-               << L" GiB resident memory";
-    }
-    if (first) {
-        return L"No matching processes were sampled.";
-    }
-    output << L'.';
-    return output.str();
 }
 
 }  // namespace sentinel::telemetry

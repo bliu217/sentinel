@@ -1,6 +1,5 @@
 #include "sentinel/attribution/anomaly_event.h"
 #include "sentinel/detection/anomaly_detector.h"
-#include "sentinel/storage/event_store.h"
 #include "sentinel/telemetry/process_aggregator.h"
 
 #include <chrono>
@@ -14,7 +13,6 @@ using sentinel::detection::AnomalyDetector;
 using sentinel::detection::DetectionEvent;
 using sentinel::detection::EventState;
 using sentinel::detection::EventType;
-using sentinel::storage::EventStore;
 using sentinel::telemetry::ProcessSample;
 using sentinel::telemetry::ProcessSnapshot;
 using sentinel::telemetry::SystemSample;
@@ -66,12 +64,9 @@ TEST(EventAttribution, HighCpuEventCapturesCursorAndWslContext) {
     };
     const auto selected = selectProcessGroups(aggregateProcesses(processes), 10, {});
 
-    EventStore store;
-    store.append(attachProcessContext(
-        detections.front(), {system.timestamp, system.utcTimestamp}, &selected));
+    const auto event = attachProcessContext(
+        detections.front(), {system.timestamp, system.utcTimestamp}, &selected);
 
-    ASSERT_EQ(store.events().size(), 1u);
-    const auto& event = store.events().front();
     EXPECT_EQ(event.detection.type, EventType::HighCpu);
     EXPECT_EQ(event.detection.state, EventState::Started);
     EXPECT_EQ(event.detection.timestamp, Clock::time_point{std::chrono::seconds(0)});
@@ -87,18 +82,16 @@ TEST(EventAttribution, HighCpuEventCapturesCursorAndWslContext) {
 }
 
 TEST(EventAttribution, MissingProcessSnapshotLeavesContextAbsent) {
-    EventStore store;
     const DetectionEvent detection{
         .type = EventType::HighMemory,
         .state = EventState::Started,
         .timestamp = Clock::time_point{std::chrono::seconds(1)},
         .value = 95.0,
     };
-    store.append(attachProcessContext(detection, {}, nullptr));
+    const auto event = attachProcessContext(detection, {}, nullptr);
 
-    ASSERT_EQ(store.events().size(), 1u);
-    EXPECT_EQ(store.events()[0].detection.type, EventType::HighMemory);
-    EXPECT_FALSE(store.events()[0].processContext.has_value());
+    EXPECT_EQ(event.detection.type, EventType::HighMemory);
+    EXPECT_FALSE(event.processContext.has_value());
 }
 
 TEST(EventAttribution, ContextRetainsOnlySelectedGroups) {
@@ -112,12 +105,9 @@ TEST(EventAttribution, ContextRetainsOnlySelectedGroups) {
     };
     auto selected = selectProcessGroups(aggregateProcesses(processes), 1, {L"Cursor", L"WSL"});
     const DetectionEvent detection{.type = EventType::SamplingDelay};
-    EventStore store;
-    store.append(attachProcessContext(detection, {}, &selected));
+    const auto event = attachProcessContext(detection, {}, &selected);
     selected.groups.clear();
 
-    ASSERT_EQ(store.events().size(), 1u);
-    const auto& event = store.events().front();
     ASSERT_TRUE(event.processContext.has_value());
     ASSERT_EQ(event.processContext->groups.size(), 4u);
     EXPECT_EQ(event.processContext->groups[0].name, L"Cursor");

@@ -1,5 +1,4 @@
 #include "sentinel/storage/archive_manager.h"
-#include "sentinel/storage/event_store.h"
 #include "sentinel/storage/sqlite_store.h"
 #include "sentinel/telemetry/process_aggregator.h"
 
@@ -154,10 +153,8 @@ TEST(SQLiteStore, PersistsSelectedProcessGroupsAndEventTimingAcrossRestart) {
     const auto database = directory.path / "sentinel.db";
     {
         sentinel::storage::SQLiteStore store(database);
-        sentinel::storage::EventStore events(&store);
-        events.append(event(12, 10));
-        events.commitTick(at(12), system(12), selectedProcessGroups(12));
-        events.commitTick(at(13), std::nullopt, selectedProcessGroups(13));
+        store.writeTick(at(12), system(12), selectedProcessGroups(12), {event(12, 10)});
+        store.writeTick(at(13), std::nullopt, selectedProcessGroups(13), {});
     }
     sentinel::storage::SQLiteStore reopened(database);
     const auto ticks = reopened.readTicks(at(10), at(14));
@@ -305,25 +302,25 @@ TEST(SQLiteStore, PrunesCompleteOldTicksAndRespectsHalfOpenQueries) {
     EXPECT_TRUE(remaining[0].anomalies.empty());
 }
 
-TEST(SQLiteStore, AppliesThirtyDayStartupRetention) {
+TEST(SQLiteStore, AppliesThirtyDayRetention) {
     TemporaryDirectory directory;
     sentinel::storage::SQLiteStore store(directory.path / "sentinel.db");
     const auto now = at(40 * 24 * 60 * 60);
     store.writeTick(now - 31 * 24h, system(1), std::nullopt, {event(1, 1)});
     store.writeTick(now - 30 * 24h, system(2), std::nullopt, {});
     sentinel::storage::RetentionManager retention(store, std::chrono::days(30));
-    retention.pruneOnStartup(now);
+    retention.apply(now);
     EXPECT_EQ(store.countTicks(), 1);
 }
 
-TEST(SQLiteStore, UsesConfiguredStartupRetention) {
+TEST(SQLiteStore, UsesConfiguredRetention) {
     TemporaryDirectory directory;
     sentinel::storage::SQLiteStore store(directory.path / "sentinel.db");
     const auto now = at(40 * 24 * 60 * 60);
     store.writeTick(now - 8 * 24h, system(1), std::nullopt, {});
     store.writeTick(now - 7 * 24h, system(2), std::nullopt, {});
     sentinel::storage::RetentionManager retention(store, std::chrono::days(7));
-    retention.pruneOnStartup(now);
+    retention.apply(now);
     EXPECT_EQ(store.countTicks(), 1);
 }
 

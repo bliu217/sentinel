@@ -2,8 +2,8 @@
 #include "sentinel/paths.h"
 #include "sentinel/storage/archive_manager.h"
 #include "sentinel/storage/sqlite_store.h"
+#include "sentinel/text_encoding.h"
 
-#include <atomic>
 #include <chrono>
 #include <iostream>
 #include <filesystem>
@@ -18,15 +18,50 @@
 
 namespace {
 
-std::atomic<bool> g_running{true};
+// Windows allows a console close handler about five seconds before ending the process.
+constexpr DWORD CLOSE_STOP_WAIT_MILLISECONDS = 3000;
+
+// Manual-reset events that are never closed, so a handler thread can wait on them until process exit.
+HANDLE g_stopRequested = nullptr;
+HANDLE g_ownerStopped = nullptr;
 
 BOOL WINAPI onConsoleCtrl(DWORD type) {
-    if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT || type == CTRL_CLOSE_EVENT) {
-        g_running.store(false, std::memory_order_relaxed);
+    switch (type) {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+        SetEvent(g_stopRequested);
         return TRUE;
+    case CTRL_CLOSE_EVENT:
+        // Windows ends the process as soon as this returns, so let the owner finish its cooperative stop.
+        SetEvent(g_stopRequested);
+        WaitForSingleObject(g_ownerStopped, CLOSE_STOP_WAIT_MILLISECONDS);
+        return TRUE;
+    default:
+        // Logoff and shutdown keep the default handling and read as an owner interruption.
+        return FALSE;
     }
-    return FALSE;
 }
+
+/** Route console stop events to the owner and report when it has fully stopped. */
+class ConsoleStopHandler {
+public:
+    ConsoleStopHandler() {
+        g_stopRequested = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        g_ownerStopped = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        // Ctrl+C must stop the owner even when a launcher passed down an inherited "ignore Ctrl+C" flag.
+        if (g_stopRequested == nullptr || g_ownerStopped == nullptr ||
+                SetConsoleCtrlHandler(nullptr, FALSE) == 0 || SetConsoleCtrlHandler(onConsoleCtrl, TRUE) == 0) {
+            throw std::runtime_error("Failed to register console control handler");
+        }
+    }
+    ~ConsoleStopHandler() {
+        SetEvent(g_ownerStopped);
+        SetConsoleCtrlHandler(onConsoleCtrl, FALSE);
+    }
+    ConsoleStopHandler(const ConsoleStopHandler&) = delete;
+    ConsoleStopHandler& operator=(const ConsoleStopHandler&) = delete;
+    void waitForStopRequest() const { WaitForSingleObject(g_stopRequested, INFINITE); }
+};
 
 void printUsage() {
     std::cerr << "Usage:\n"
@@ -70,33 +105,6 @@ void printUsage() {
     return argv[index];
 }
 
-[[nodiscard]] std::wstring wideArgument(const std::string& value) {
-    if (value.empty()) return {};
-    const int length = MultiByteToWideChar(CP_ACP, 0, value.data(),
-        static_cast<int>(value.size()), nullptr, 0);
-    if (length == 0) throw std::invalid_argument("Invalid command argument encoding");
-    std::wstring result(static_cast<std::size_t>(length), L'\0');
-    if (MultiByteToWideChar(CP_ACP, 0, value.data(), static_cast<int>(value.size()),
-            result.data(), length) == 0) {
-        throw std::invalid_argument("Invalid command argument encoding");
-    }
-    return result;
-}
-
-[[nodiscard]] std::string utf8Argument(const std::string& value) {
-    const std::wstring wide = wideArgument(value);
-    if (wide.empty()) return {};
-    const int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(),
-        static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
-    if (length == 0) throw std::invalid_argument("Invalid command argument encoding");
-    std::string result(static_cast<std::size_t>(length), '\0');
-    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(),
-            static_cast<int>(wide.size()), result.data(), length, nullptr, nullptr) == 0) {
-        throw std::invalid_argument("Invalid command argument encoding");
-    }
-    return result;
-}
-
 [[nodiscard]] int archiveCommand(int argc, char* argv[]) {
     if (argc < 5) { printUsage(); return 1; }
     const std::string_view action = argv[2];
@@ -113,7 +121,7 @@ void printUsage() {
         if (argc != 6 || std::string_view(argv[4]) != "--name") {
             printUsage(); return 1;
         }
-        archives.createProject(slug, utf8Argument(argv[5]));
+        archives.createProject(slug, sentinel::text::toUtf8(sentinel::text::fromAnsiCodePage(argv[5])));
         return 0;
     }
     if (action != "add") { printUsage(); return 1; }
@@ -132,7 +140,7 @@ void printUsage() {
             hasTo = true;
         } else if (option == "--app") {
             const std::string value = requireValue(index, argc, argv);
-            selection.applications.push_back(wideArgument(value));
+            selection.applications.push_back(sentinel::text::fromAnsiCodePage(value));
         } else if (option == "--events") {
             const std::string value = requireValue(index, argc, argv);
             std::size_t position = 0;
@@ -171,21 +179,16 @@ void printUsage() {
         }
     }
     config.validate();
-    if (SetConsoleCtrlHandler(onConsoleCtrl, TRUE) == 0) {
-        throw std::runtime_error("Failed to register console control handler");
-    }
+    // Declared first so the stop is reported only after the worker and pipe owner are gone.
+    const ConsoleStopHandler console;
     sentinel::monitoring::Monitor monitor(config, sentinel::paths::databasePath(),
         sentinel::paths::localDataDirectory() / "diagnostics.log");
     sentinel::monitoring::MonitoringOwner owner([&monitor] { return monitor.read(); });
     std::filesystem::create_directories(sentinel::paths::localDataDirectory());
-    std::filesystem::create_directories(sentinel::paths::exportsDirectory());
     std::jthread worker([&monitor](std::stop_token stop) { monitor.run(stop); });
-    while (g_running.load(std::memory_order_relaxed)) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
+    console.waitForStopRequest();
     worker.request_stop();
     worker.join();
-    SetConsoleCtrlHandler(onConsoleCtrl, FALSE);
     return 0;
 }
 
