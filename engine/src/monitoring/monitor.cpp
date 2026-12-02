@@ -23,6 +23,7 @@ constexpr std::size_t MESSAGE_LIMIT = 2048;
 constexpr std::chrono::seconds STABLE_INTERVAL{60};
 constexpr std::chrono::seconds COVERAGE_INTERVAL{60};
 constexpr std::chrono::hours RETENTION_INTERVAL{1};
+constexpr std::uint64_t BYTES_PER_MIB = 1024 * 1024;
 constexpr std::chrono::seconds RECOVERY_DELAYS[]{std::chrono::seconds(1),
     std::chrono::seconds(2), std::chrono::seconds(4)};
 
@@ -50,7 +51,7 @@ constexpr std::chrono::seconds RECOVERY_DELAYS[]{std::chrono::seconds(1),
 class WindowsEngine final : public detail::MonitoringEngine {
 public:
     WindowsEngine(const MonitoringConfig& config, const std::filesystem::path& databasePath)
-        : database_(databasePath, config.maxDatabaseSizeMiB * 1024 * 1024),
+        : database_(databasePath, config.maxDatabaseSizeMiB * BYTES_PER_MIB),
           retention_(database_, config.retentionPeriod) {}
     [[nodiscard]] detail::SamplingPass collect() override {
         return {system_.collectDetailed(), processes_.collectDetailed()};
@@ -285,11 +286,16 @@ struct Monitor::Impl {
         if (savePending()) finishSuccessfulPass();
     }
 
+    /** Prune now and schedule the next run. Throws so an engine that cannot prune at creation enters recovery. */
+    void applyRetention(SteadyClock::time_point now) {
+        nextRetention = now + RETENTION_INTERVAL;
+        engine->applyRetention(inputs.utcNow());
+    }
+
     /** Retention is maintenance: a failure is reported and retried later without recovery. */
     void applyPeriodicRetention(SteadyClock::time_point now) {
-        nextRetention = now + RETENTION_INTERVAL;
         try {
-            engine->applyRetention(inputs.utcNow());
+            applyRetention(now);
         } catch (const storage::SQLiteError& error) {
             report("persistence", "retention", error.what(), error.code(), true);
         } catch (const std::exception& error) {
@@ -321,8 +327,7 @@ struct Monitor::Impl {
                     report("owner", "start", "Monitoring started");
                 }
                 engine = inputs.createEngine();
-                engine->applyRetention(inputs.utcNow());
-                nextRetention = now + RETENTION_INTERVAL;
+                applyRetention(now);
                 allowRecoveryBaseline = status.health.state == MonitoringState::Recovering;
                 // Reconcile the original pending identity before collecting in the new generation.
                 if (pending && !savePending()) return;

@@ -45,6 +45,11 @@ public:
     void stepDone() {
         if (sqlite3_step(statement_) != SQLITE_DONE) throw SqliteError(db_, "execute statement");
     }
+    /** Read a UTF-8 text column of the current row as UTF-16; NULL reads as empty text. */
+    [[nodiscard]] std::wstring readWideText(int column) const {
+        const char* value = reinterpret_cast<const char*>(sqlite3_column_text(statement_, column));
+        return text::fromUtf8(value != nullptr ? value : "");
+    }
     [[nodiscard]] bool stepRow() {
         const int result = sqlite3_step(statement_);
         if (result == SQLITE_ROW) return true;
@@ -431,9 +436,8 @@ std::vector<StoredTick> SQLiteStore::readTicks(
             tick.processContext->time.utc = fromMillis(sqlite3_column_int64(ticks.get(), 6));
             tickGroups.bind(1, tick.id);
             while (tickGroups.stepRow()) {
-                const char* name = reinterpret_cast<const char*>(sqlite3_column_text(tickGroups.get(), 0));
                 telemetry::ProcessGroup item;
-                item.name = text::fromUtf8(name != nullptr ? name : "");
+                item.name = tickGroups.readWideText(0);
                 if (sqlite3_column_type(tickGroups.get(), 1) != SQLITE_NULL) {
                     item.cpuUsagePercent = sqlite3_column_double(tickGroups.get(), 1);
                 }
@@ -448,11 +452,10 @@ std::vector<StoredTick> SQLiteStore::readTicks(
                 legacy.time = tick.processContext->time;
                 legacyProcesses->bind(1, tick.id);
                 while (legacyProcesses->stepRow()) {
-                    const char* name = reinterpret_cast<const char*>(sqlite3_column_text(legacyProcesses->get(), 2));
                     telemetry::ProcessSample item;
                     item.identity.processId = static_cast<std::uint32_t>(sqlite3_column_int64(legacyProcesses->get(), 0));
                     item.identity.creationTime = static_cast<std::uint64_t>(sqlite3_column_int64(legacyProcesses->get(), 1));
-                    item.imageName = text::fromUtf8(name != nullptr ? name : "");
+                    item.imageName = legacyProcesses->readWideText(2);
                     if (sqlite3_column_type(legacyProcesses->get(), 3) != SQLITE_NULL) {
                         item.cpuUsagePercent = sqlite3_column_double(legacyProcesses->get(), 3);
                     }
@@ -482,9 +485,8 @@ std::vector<StoredTick> SQLiteStore::readTicks(
                 stored.processContext->sampledAt.utc = fromMillis(sqlite3_column_int64(context.get(), 0));
                 groups.bind(1, stored.id);
                 while (groups.stepRow()) {
-                    const char* name = reinterpret_cast<const char*>(sqlite3_column_text(groups.get(), 0));
                     telemetry::ProcessGroup item;
-                    item.name = text::fromUtf8(name != nullptr ? name : "");
+                    item.name = groups.readWideText(0);
                     if (sqlite3_column_type(groups.get(), 1) != SQLITE_NULL) {
                         item.cpuUsagePercent = sqlite3_column_double(groups.get(), 1);
                     }

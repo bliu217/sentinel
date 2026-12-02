@@ -469,19 +469,20 @@ TEST_F(MonitoringTest, OperatingOwnerAppliesRetentionHourlyWithoutRestarting) {
         std::vector<std::int64_t> minutes;
         for (const auto& tick : reader.readTicks(std::chrono::system_clock::time_point{},
                 std::chrono::system_clock::time_point{std::chrono::days(3)})) {
-            minutes.push_back(tick.utcMilliseconds / 60'000);
+            minutes.push_back(std::chrono::duration_cast<std::chrono::minutes>(
+                std::chrono::milliseconds(tick.utcMilliseconds)).count());
         }
         return minutes;
     };
-    constexpr std::chrono::minutes day = std::chrono::days(1);
+    constexpr std::chrono::minutes DAY = std::chrono::days(1);
     pollAt(0min);
     pollAt(30min);
     EXPECT_EQ(savedMinutes(), (std::vector<std::int64_t>{0, 30}));
-    pollAt(day + 10min); // An hour has passed: the tick from minute 0 expires.
+    pollAt(DAY + 10min); // An hour has passed: the tick from minute 0 expires.
     EXPECT_EQ(savedMinutes(), (std::vector<std::int64_t>{30, 1450}));
-    pollAt(day + 50min); // Minute 30 has expired, but retention is not due again yet.
+    pollAt(DAY + 50min); // Minute 30 has expired, but retention is not due again yet.
     EXPECT_EQ(savedMinutes(), (std::vector<std::int64_t>{30, 1450, 1490}));
-    pollAt(day + 70min);
+    pollAt(DAY + 70min);
     EXPECT_EQ(savedMinutes(), (std::vector<std::int64_t>{1450, 1490, 1510}));
     const MonitoringStatus status = monitor.read();
     EXPECT_EQ(status.generation, 1u);
