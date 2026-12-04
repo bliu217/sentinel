@@ -95,6 +95,7 @@ public:
         std::int64_t limit = 256) const;
     [[nodiscard]] std::int64_t countTicks() const;
     [[nodiscard]] const std::string& storeId() const noexcept { return storeId_; }
+    /** Report how this owner connection journals and syncs its writes. */
     [[nodiscard]] JournalSettings journalSettings() const;
 
 private:

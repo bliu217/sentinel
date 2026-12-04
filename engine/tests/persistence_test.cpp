@@ -417,6 +417,30 @@ TEST(SQLiteReader, ReadsAnUnmigratedDatabaseWithoutChangingIt) {
     EXPECT_EQ(contents(database), before);
 }
 
+TEST(SQLiteReader, ReadsTicksLeftInTheLogByAnInterruptedOwnerWithoutChangingFiles) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    { sentinel::storage::SQLiteStore created(database); }
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open16(database.c_str(), &db), SQLITE_OK);
+    // Close as an interrupted owner would: the last tick stays in the write-ahead log, never checkpointed.
+    ASSERT_EQ(sqlite3_db_config(db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, "INSERT INTO ticks(utc_ms) VALUES(12000);", nullptr, nullptr, nullptr), SQLITE_OK);
+    sqlite3_close(db);
+    auto log = database;
+    log += "-wal";
+    ASSERT_GT(std::filesystem::file_size(log), 0u);
+    const std::string databaseBefore = contents(database);
+    const std::string logBefore = contents(log);
+
+    {
+        const sentinel::storage::SQLiteReader reader(database);
+        EXPECT_EQ(reader.readTicks(at(12), at(13)).size(), 1u);
+    }
+    EXPECT_EQ(contents(database), databaseBefore);
+    EXPECT_EQ(contents(log), logBefore);
+}
+
 TEST(SQLiteReader, NeverCreatesADatabase) {
     TemporaryDirectory directory;
     const auto database = directory.path / "sentinel.db";

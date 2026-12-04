@@ -9,14 +9,14 @@
 
 namespace sentinel::detection {
 
-// Stored in history: never renumber or reuse a value, only add new ones.
+/** Stored in history: never renumber or reuse a value, only add new ones. */
 enum class EventType {
     HighCpu = 0,
     HighMemory = 1,
     SamplingDelay = 2,
 };
 
-// Stored in history: never renumber or reuse a value, only add new ones.
+/** Stored in history: never renumber or reuse a value, only add new ones. */
 enum class EventState {
     Started = 0,
     Stopped = 1,
