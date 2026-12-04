@@ -2,16 +2,44 @@
 
 Sentinel records Windows telemetry so resource pressure and incidents can be investigated afterward.
 
-## Language
+## Monitoring
 
 **Monitoring owner**:
 The single running Sentinel instance responsible for collecting and retaining telemetry for a Windows user, independently of connected viewers.
 _Avoid_: GUI-owned monitoring, per-client collector
 
+**Monitoring generation**:
+A continuous run of the monitoring engine between creations, across which collection baselines and anomaly detection state can be maintained. Recovery begins a new generation and interrupts anomaly episode continuity.
+_Avoid_: owner instance, monitoring session
+
+**Monitoring gap**:
+A recorded interval in which the **Monitoring owner** saved no **Ticks**, with its cause: recovery, **Suspension**, or the owner not running. Gaps are evidence, not merely missing data.
+_Avoid_: outage, hole, missing data
+
+**Suspension**:
+An interval during which the machine itself was asleep or hibernating, so no telemetry could exist. A suspension is never a **Sampling delay**.
+_Avoid_: sleep lag, pause
+
+## Telemetry
+
 **Sampling pass**:
 One attempt to collect system telemetry and process-group telemetry together. Either source can be unavailable for that pass.
 _Avoid_: merged latest values
 
-**Monitoring generation**:
-A continuous run of the monitoring engine between creations, across which collection baselines and anomaly detection state can be maintained. Recovery begins a new generation and interrupts anomaly episode continuity.
-_Avoid_: owner instance, monitoring session
+**Tick**:
+The saved record of one **Sampling pass**, together with the anomaly events detected on it.
+_Avoid_: sample row, snapshot (when meaning the saved record)
+
+**Process group**:
+The processes that share one application identity, such as all Cursor processes or the WSL virtual machine host, reported together. Its CPU covers only the members that had a measurement on that **Sampling pass**, and states how many members that was.
+_Avoid_: application, app (in telemetry), process family
+
+## Anomalies
+
+**Anomaly episode**:
+A continuous period in which a confirmed threshold condition, such as high CPU or high memory, held, bounded by its Started event and its Stopped event when one was observed. An episode never spans two **Monitoring generations**.
+_Avoid_: incident, spike, alert
+
+**Sampling delay**:
+An anomaly in which consecutive **Sampling passes** on an awake machine were further apart than intended, indicating that the machine or Sentinel was running late.
+_Avoid_: collection lag, sampling lag

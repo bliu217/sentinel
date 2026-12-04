@@ -1,5 +1,4 @@
 #include "sentinel/storage/archive_manager.h"
-#include "sentinel/storage/event_store.h"
 #include "sentinel/storage/sqlite_store.h"
 #include "sentinel/telemetry/process_aggregator.h"
 
@@ -154,10 +153,8 @@ TEST(SQLiteStore, PersistsSelectedProcessGroupsAndEventTimingAcrossRestart) {
     const auto database = directory.path / "sentinel.db";
     {
         sentinel::storage::SQLiteStore store(database);
-        sentinel::storage::EventStore events(&store);
-        events.append(event(12, 10));
-        events.commitTick(at(12), system(12), selectedProcessGroups(12));
-        events.commitTick(at(13), std::nullopt, selectedProcessGroups(13));
+        store.writeTick(at(12), system(12), selectedProcessGroups(12), {event(12, 10)});
+        store.writeTick(at(13), std::nullopt, selectedProcessGroups(13), {});
     }
     sentinel::storage::SQLiteStore reopened(database);
     const auto ticks = reopened.readTicks(at(10), at(14));
@@ -239,6 +236,77 @@ TEST(SQLiteStore, ReadsLegacyPidRowsAsSelectedGroups) {
     EXPECT_DOUBLE_EQ(*ticks[0].processContext->groups[0].cpuUsagePercent, 38.0);
     EXPECT_EQ(ticks[0].processContext->groups[0].workingSetBytes, 3000u);
     EXPECT_EQ(ticks[0].processContext->groups[0].processCount, 2u);
+    // Per-process rows keep each member's CPU, so their measured count is known, not unknown.
+    EXPECT_EQ(ticks[0].processContext->groups[0].measuredProcessCount, 2u);
+}
+
+TEST(SQLiteStore, MeasuredMemberCountsSurviveSaveAndReopen) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::telemetry::ProcessGroupSnapshot groups;
+    groups.time.utc = at(12);
+    groups.groups = {{.name = L"Cursor", .cpuUsagePercent = 38.0, .workingSetBytes = 3000,
+        .privateBytes = 2000, .processCount = 3, .measuredProcessCount = 2}};
+    auto anomaly = event(12, 10);
+    anomaly.processContext = sentinel::attribution::ProcessContext{.sampledAt = groups.time, .groups = groups.groups};
+    {
+        sentinel::storage::SQLiteStore store(database);
+        store.writeTick(at(12), system(12), groups, {anomaly});
+    }
+
+    sentinel::storage::SQLiteStore reopened(database);
+    const auto ticks = reopened.readTicks(at(12), at(13));
+    ASSERT_EQ(ticks.size(), 1u);
+    ASSERT_TRUE(ticks[0].processContext);
+    ASSERT_EQ(ticks[0].processContext->groups.size(), 1u);
+    EXPECT_EQ(ticks[0].processContext->groups[0].processCount, 3u);
+    EXPECT_EQ(ticks[0].processContext->groups[0].measuredProcessCount, 2u);
+    ASSERT_EQ(ticks[0].anomalies.size(), 1u);
+    ASSERT_TRUE(ticks[0].anomalies[0].processContext);
+    EXPECT_EQ(ticks[0].anomalies[0].processContext->groups[0].measuredProcessCount, 2u);
+}
+
+TEST(SQLiteStore, GroupsSavedBeforeMeasuredCountsReadAsCoverageUnknown) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open16(database.c_str(), &db), SQLITE_OK);
+    // The process group tables as they were before measured-member counts were recorded.
+    ASSERT_EQ(sqlite3_exec(db,
+        "CREATE TABLE ticks (id INTEGER PRIMARY KEY AUTOINCREMENT, utc_ms INTEGER NOT NULL,"
+        "system_utc_ms INTEGER, cpu_percent REAL, memory_used_bytes INTEGER,"
+        "memory_available_bytes INTEGER, process_utc_ms INTEGER, replay_identity TEXT);"
+        "CREATE TABLE tick_process_groups (tick_id INTEGER NOT NULL REFERENCES ticks(id) ON DELETE CASCADE,"
+        "group_order INTEGER NOT NULL, group_name TEXT NOT NULL, cpu_percent REAL,"
+        "working_set_bytes INTEGER NOT NULL, private_bytes INTEGER NOT NULL,"
+        "process_count INTEGER NOT NULL, PRIMARY KEY(tick_id,group_order));"
+        "CREATE TABLE anomalies (id INTEGER PRIMARY KEY AUTOINCREMENT, tick_id INTEGER NOT NULL "
+        "REFERENCES ticks(id) ON DELETE CASCADE, event_type INTEGER NOT NULL, state INTEGER NOT NULL,"
+        "value REAL NOT NULL, occurred_utc_ms INTEGER NOT NULL, observed_utc_ms INTEGER NOT NULL);"
+        "CREATE TABLE anomaly_process_context (anomaly_id INTEGER PRIMARY KEY REFERENCES anomalies(id) "
+        "ON DELETE CASCADE, sampled_utc_ms INTEGER NOT NULL);"
+        "CREATE TABLE anomaly_process_groups (anomaly_id INTEGER NOT NULL REFERENCES anomalies(id) "
+        "ON DELETE CASCADE, group_order INTEGER NOT NULL, group_name TEXT NOT NULL, cpu_percent REAL,"
+        "working_set_bytes INTEGER NOT NULL, private_bytes INTEGER NOT NULL,"
+        "process_count INTEGER NOT NULL, PRIMARY KEY(anomaly_id,group_order));"
+        "INSERT INTO ticks(utc_ms,process_utc_ms) VALUES(12000,12000);"
+        "INSERT INTO tick_process_groups VALUES(1,0,'Cursor',38,3000,2000,3);"
+        "INSERT INTO anomalies VALUES(1,1,0,0,97.2,10000,12000);"
+        "INSERT INTO anomaly_process_context VALUES(1,11000);"
+        "INSERT INTO anomaly_process_groups VALUES(1,0,'Cursor',38,3000,2000,3);",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+    sqlite3_close(db);
+
+    sentinel::storage::SQLiteStore upgraded(database);
+    const auto ticks = upgraded.readTicks(at(12), at(13));
+    ASSERT_EQ(ticks.size(), 1u);
+    ASSERT_TRUE(ticks[0].processContext);
+    ASSERT_EQ(ticks[0].processContext->groups.size(), 1u);
+    EXPECT_EQ(ticks[0].processContext->groups[0].processCount, 3u);
+    EXPECT_FALSE(ticks[0].processContext->groups[0].measuredProcessCount.has_value());
+    ASSERT_EQ(ticks[0].anomalies.size(), 1u);
+    ASSERT_TRUE(ticks[0].anomalies[0].processContext);
+    EXPECT_FALSE(ticks[0].anomalies[0].processContext->groups[0].measuredProcessCount.has_value());
 }
 
 TEST(SQLiteStore, PersistsAnomalyContextIndependentlyOfTickProcessGroups) {
@@ -305,25 +373,25 @@ TEST(SQLiteStore, PrunesCompleteOldTicksAndRespectsHalfOpenQueries) {
     EXPECT_TRUE(remaining[0].anomalies.empty());
 }
 
-TEST(SQLiteStore, AppliesThirtyDayStartupRetention) {
+TEST(SQLiteStore, AppliesThirtyDayRetention) {
     TemporaryDirectory directory;
     sentinel::storage::SQLiteStore store(directory.path / "sentinel.db");
     const auto now = at(40 * 24 * 60 * 60);
     store.writeTick(now - 31 * 24h, system(1), std::nullopt, {event(1, 1)});
     store.writeTick(now - 30 * 24h, system(2), std::nullopt, {});
     sentinel::storage::RetentionManager retention(store, std::chrono::days(30));
-    retention.pruneOnStartup(now);
+    retention.apply(now);
     EXPECT_EQ(store.countTicks(), 1);
 }
 
-TEST(SQLiteStore, UsesConfiguredStartupRetention) {
+TEST(SQLiteStore, UsesConfiguredRetention) {
     TemporaryDirectory directory;
     sentinel::storage::SQLiteStore store(directory.path / "sentinel.db");
     const auto now = at(40 * 24 * 60 * 60);
     store.writeTick(now - 8 * 24h, system(1), std::nullopt, {});
     store.writeTick(now - 7 * 24h, system(2), std::nullopt, {});
     sentinel::storage::RetentionManager retention(store, std::chrono::days(7));
-    retention.pruneOnStartup(now);
+    retention.apply(now);
     EXPECT_EQ(store.countTicks(), 1);
 }
 

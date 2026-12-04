@@ -1,8 +1,10 @@
 #pragma once
 
+#include "sentinel/monitoring_config.h"
 #include "sentinel/storage/sqlite_store.h"
 #include "sentinel/telemetry/process_sample.h"
 
+#include <filesystem>
 #include <functional>
 #include <memory>
 
@@ -28,7 +30,13 @@ public:
     virtual ~MonitoringEngine() = default;
     [[nodiscard]] virtual SamplingPass collect() = 0;
     [[nodiscard]] virtual storage::WriteResult save(const PendingTick& tick) = 0;
+    /** Remove saved history older than the retention period, measured back from `now`. */
+    virtual void applyRetention(std::chrono::system_clock::time_point now) = 0;
 };
+
+/** The production engine: Windows collectors and the SQLite store at `databasePath`. */
+[[nodiscard]] std::unique_ptr<MonitoringEngine> createWindowsEngine(
+    const MonitoringConfig& config, const std::filesystem::path& databasePath);
 
 struct RuntimeInputs {
     std::function<std::unique_ptr<MonitoringEngine>()> createEngine;

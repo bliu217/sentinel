@@ -1,20 +1,22 @@
 # Tests
 
-Tests cover the pure telemetry math, storage, anomaly detection, and v3 process grouping. One v3 smoke test checks that the Windows collector can sample its own process.
+Tests cover the pure telemetry math, storage, anomaly detection, process grouping, text encoding, and the monitoring owner and client. Real-Windows smoke tests check that the process collector samples its own process with the same creation time as `GetProcessTimes`, reads substantially every running process without elevation, and reports the WSL virtual machine host as the WSL group when it runs (skipped otherwise).
 
-Framework: **GoogleTest** (v1.15.2 via CMake FetchContent) plus **CTest**. The test binary is `sentinel_tests`.
+Framework: **GoogleTest** (v1.15.2 via CMake FetchContent) plus **CTest**. The test binary is `sentinel_tests`; it starts the helper executables `sentinel_test_owner`, `sentinel_test_cli`, and `sentinel` from the same build directory.
 
 ## Layout
 
 | File | What it checks |
 | --- | --- |
 | `cpu_math_test.cpp` | `fileTimeToU64` dword packing; CPU % for idle-only, busy-only, mixed load, zero delta, backwards counters, idle exceeding total |
-| `ring_buffer_test.cpp` | `RingBuffer` push/snapshot order, capacity-one and overflow behavior, snapshot copies, concurrent snapshots, and multiple writers |
 | `anomaly_detector_test.cpp` | CPU/memory episode confirmation, threshold boundaries, simultaneous anomalies, and sampling-delay detection |
-| `event_store_test.cpp` | In-memory event ordering and empty-store behavior |
-| `persistence_test.cpp` | SQLite restart, selected process-group persistence, legacy PID reads, retention, size cap, archive filtering, deduplication, and interrupted-append recovery |
+| `persistence_test.cpp` | SQLite restart, selected process-group persistence, measured-member counts and their upgrade to coverage unknown, legacy PID reads, retention, size cap, archive filtering, deduplication, and interrupted-append recovery |
 | `event_attribution_test.cpp` | CPU events with Cursor/WSL context, missing process snapshots, and selected-group retention |
-| `process_telemetry_test.cpp` | Process CPU math and invalid deltas, first-sample baselines, PID reuse, disappearance, Cursor/WSL grouping, top-group selection, bounded history, and summary formatting |
+| `process_telemetry_test.cpp` | Configuration validation, system process list decoding (idle process, malformed entries), real-Windows collector smoke tests, process CPU math and invalid deltas, first-sample baselines, PID reuse, disappearance, Cursor/WSL grouping, partial group CPU with measured-member counts, and top-group selection |
+| `text_encoding_test.cpp` | UTF-8/UTF-16 round trips, empty text, and rejection of invalid UTF-8 and unpaired surrogates |
+| `monitoring_test.cpp` | The monitoring owner and shared client; see below |
+| `monitoring_test_owner.cpp` | `sentinel_test_owner`: a separate-process owner, plus helpers that send Ctrl+C to or close another process's console |
+| `monitoring_cli_paths.cpp` | Data-path substitutes linked into `sentinel_test_cli`, so the production CLI entry point never touches the user's data |
 
 `SystemCollector` stays out of unit tests. Its CPU transform logic is tested separately; the Win32 reads are thin wrappers.
 
@@ -53,8 +55,10 @@ fixture proves process independence and cleanup. Real `sentinel status` processe
 and duplicate `sentinel start` rejection are exercised without opening the user's
 telemetry database. Production endpoint tests skip if an owner already exists. A test executable built
 from the unchanged production CLI entrypoint substitutes only data-path functions;
-it receives real Ctrl+C events in a hidden console, exits cleanly, and restarts
-without touching the user's database.
+it receives real Ctrl+C events and real console-window close events in a hidden
+console, records the cooperative stop, releases ownership, and restarts without
+touching the user's database. Hourly retention is verified through the production
+SQLite engine with controlled clocks, without restarting the owner.
 The existing process collector smoke check remains enabled.
 
 `persistence_test.cpp` additionally covers stable tick replay after reopen,

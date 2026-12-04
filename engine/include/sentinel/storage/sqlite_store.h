@@ -106,7 +106,8 @@ class RetentionManager {
 public:
     RetentionManager(SQLiteStore& store, std::chrono::days retentionPeriod)
         : store_(store), retentionPeriod_(retentionPeriod) {}
-    void pruneOnStartup(std::chrono::system_clock::time_point now);
+    /** Delete ticks older than the retention period before `now`, then enforce the size cap. */
+    void apply(std::chrono::system_clock::time_point now);
 
 private:
     SQLiteStore& store_;

@@ -1,4 +1,5 @@
 #include "sentinel/storage/archive_manager.h"
+#include "sentinel/text_encoding.h"
 
 #include <nlohmann/json.hpp>
 #include <windows.h>
@@ -34,19 +35,6 @@ public:
 private:
     HANDLE handle_{INVALID_HANDLE_VALUE};
 };
-
-[[nodiscard]] std::string utf8(const std::wstring& value) {
-    if (value.empty()) return {};
-    const int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
-        static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
-    if (length == 0) throw std::runtime_error("Invalid application name encoding");
-    std::string result(static_cast<std::size_t>(length), '\0');
-    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
-            static_cast<int>(value.size()), result.data(), length, nullptr, nullptr) == 0) {
-        throw std::runtime_error("Invalid application name encoding");
-    }
-    return result;
-}
 
 [[nodiscard]] std::wstring lower(std::wstring value) {
     std::transform(value.begin(), value.end(), value.begin(), [](wchar_t character) {
@@ -111,18 +99,20 @@ private:
     Json groups = Json::array();
     for (const telemetry::ProcessGroup& group : processGroups) {
         if (!matchesApp(group, selection)) continue;
-        groups.push_back(Json{{"name", utf8(group.name)},
+        groups.push_back(Json{{"name", text::toUtf8(group.name)},
             {"cpu_percent", group.cpuUsagePercent ? Json(*group.cpuUsagePercent) : Json(nullptr)},
             {"working_set_bytes", group.workingSetBytes},
             {"private_bytes", group.privateBytes},
-            {"process_count", group.processCount}});
+            {"process_count", group.processCount},
+            {"measured_process_count", group.measuredProcessCount ?
+                Json(*group.measuredProcessCount) : Json(nullptr)}});
     }
     return groups;
 }
 
 [[nodiscard]] std::string applicationKey(const ArchiveSelection& selection) {
     std::vector<std::string> names;
-    for (const std::wstring& app : selection.applications) names.push_back(utf8(lower(app)));
+    for (const std::wstring& app : selection.applications) names.push_back(text::toUtf8(lower(app)));
     std::sort(names.begin(), names.end());
     names.erase(std::unique(names.begin(), names.end()), names.end());
     std::string result;
@@ -318,7 +308,7 @@ void ArchiveManager::addToProject(const std::string& slug, const ArchiveSelectio
         flushDurable(samplesPath);
     }
     for (const std::wstring& app : selection.applications) {
-        const std::string name = utf8(lower(app));
+        const std::string name = text::toUtf8(lower(app));
         if (std::find(manifest["applications"].begin(), manifest["applications"].end(), name) ==
             manifest["applications"].end()) manifest["applications"].push_back(name);
     }

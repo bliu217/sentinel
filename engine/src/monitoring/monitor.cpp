@@ -2,8 +2,6 @@
 
 #include "runtime_inputs.h"
 #include "sentinel/detection/anomaly_detector.h"
-#include "sentinel/storage/process_history.h"
-#include "sentinel/storage/ring_buffer.h"
 #include "sentinel/telemetry/process_collector.h"
 
 #include <nlohmann/json.hpp>
@@ -24,6 +22,8 @@ constexpr std::uintmax_t LOG_BYTES = 64 * 1024;
 constexpr std::size_t MESSAGE_LIMIT = 2048;
 constexpr std::chrono::seconds STABLE_INTERVAL{60};
 constexpr std::chrono::seconds COVERAGE_INTERVAL{60};
+constexpr std::chrono::hours RETENTION_INTERVAL{1};
+constexpr std::uint64_t BYTES_PER_MIB = 1024 * 1024;
 constexpr std::chrono::seconds RECOVERY_DELAYS[]{std::chrono::seconds(1),
     std::chrono::seconds(2), std::chrono::seconds(4)};
 
@@ -43,7 +43,7 @@ constexpr std::chrono::seconds RECOVERY_DELAYS[]{std::chrono::seconds(1),
     switch (operation) {
     case telemetry::CollectionOperation::GetSystemTimes: return "GetSystemTimes";
     case telemetry::CollectionOperation::GlobalMemoryStatusEx: return "GlobalMemoryStatusEx";
-    case telemetry::CollectionOperation::EnumerateProcesses: return "EnumProcesses";
+    case telemetry::CollectionOperation::ReadProcessList: return "NtQuerySystemInformation";
     default: return "collect";
     }
 }
@@ -51,17 +51,18 @@ constexpr std::chrono::seconds RECOVERY_DELAYS[]{std::chrono::seconds(1),
 class WindowsEngine final : public detail::MonitoringEngine {
 public:
     WindowsEngine(const MonitoringConfig& config, const std::filesystem::path& databasePath)
-        : database_(databasePath, config.maxDatabaseSizeMiB * 1024 * 1024) {
-        storage::RetentionManager(database_, config.retentionPeriod).pruneOnStartup(UtcClock::now());
-    }
+        : database_(databasePath, config.maxDatabaseSizeMiB * BYTES_PER_MIB),
+          retention_(database_, config.retentionPeriod) {}
     [[nodiscard]] detail::SamplingPass collect() override {
         return {system_.collectDetailed(), processes_.collectDetailed()};
     }
     [[nodiscard]] storage::WriteResult save(const detail::PendingTick& tick) override {
         return database_.saveTick(tick.identity, tick.utc, tick.system, tick.processes, tick.anomalies);
     }
+    void applyRetention(UtcClock::time_point now) override { retention_.apply(now); }
 private:
     storage::SQLiteStore database_;
+    storage::RetentionManager retention_;
     telemetry::SystemCollector system_;
     telemetry::ProcessCollector processes_;
 };
@@ -95,6 +96,11 @@ void retainDiagnostic(MonitoringStatus& status, Diagnostic diagnostic) {
 
 }  // namespace
 
+std::unique_ptr<detail::MonitoringEngine> detail::createWindowsEngine(
+    const MonitoringConfig& config, const std::filesystem::path& databasePath) {
+    return std::make_unique<WindowsEngine>(config, databasePath);
+}
+
 struct Monitor::Impl {
     MonitoringConfig config;
     std::filesystem::path logPath;
@@ -104,21 +110,19 @@ struct Monitor::Impl {
     MonitoringStatus status;
     std::unique_ptr<detail::MonitoringEngine> engine;
     detection::AnomalyDetector detector;
-    storage::RingBuffer samples;
-    storage::ProcessHistory processHistory;
     std::optional<detail::PendingTick> pending;
     std::optional<SteadyClock::time_point> successfulSince;
     std::optional<SteadyClock::time_point> gapStarted;
     std::optional<SteadyClock::time_point> lastCoverageReport;
     SteadyClock::time_point nextWork{};
+    SteadyClock::time_point nextRetention{};
     std::uint64_t tickNumber{};
     std::uint64_t sequence{};
     bool hasStarted{false};
     bool allowRecoveryBaseline{false};
 
     Impl(MonitoringConfig value, std::filesystem::path log, detail::RuntimeInputs runtime)
-        : config(std::move(value)), logPath(std::move(log)), inputs(std::move(runtime)),
-          samples(config.inMemoryHistorySize), processHistory(config.inMemoryHistorySize) {
+        : config(std::move(value)), logPath(std::move(log)), inputs(std::move(runtime)) {
         config.validate();
         if (!inputs.createEngine || !inputs.steadyNow || !inputs.utcNow) {
             throw std::invalid_argument("Monitoring requires engine and clock inputs");
@@ -260,11 +264,9 @@ struct Monitor::Impl {
         tick.generation = status.generation;
         tick.utc = inputs.utcNow();
         tick.system = pass.system.sample;
-        if (tick.system) samples.push(*tick.system);
         if (pass.processes.sample) {
             tick.processes = telemetry::selectProcessGroups(telemetry::aggregateProcesses(*pass.processes.sample),
                 config.topProcessGroupsPerMetric, config.pinnedProcessGroups);
-            processHistory.push(*tick.processes);
         }
         if (tick.system) {
             const telemetry::SampleTime observedAt{tick.system->timestamp, tick.system->utcTimestamp};
@@ -282,6 +284,23 @@ struct Monitor::Impl {
         }
         pending = std::move(tick);
         if (savePending()) finishSuccessfulPass();
+    }
+
+    /** Prune now and schedule the next run. Throws so an engine that cannot prune at creation enters recovery. */
+    void applyRetention(SteadyClock::time_point now) {
+        nextRetention = now + RETENTION_INTERVAL;
+        engine->applyRetention(inputs.utcNow());
+    }
+
+    /** Retention is maintenance: a failure is reported and retried later without recovery. */
+    void applyPeriodicRetention(SteadyClock::time_point now) {
+        try {
+            applyRetention(now);
+        } catch (const storage::SQLiteError& error) {
+            report("persistence", "retention", error.what(), error.code(), true);
+        } catch (const std::exception& error) {
+            report("persistence", "retention", error.what(), std::nullopt, true);
+        }
     }
 
     void poll() {
@@ -308,11 +327,13 @@ struct Monitor::Impl {
                     report("owner", "start", "Monitoring started");
                 }
                 engine = inputs.createEngine();
+                applyRetention(now);
                 allowRecoveryBaseline = status.health.state == MonitoringState::Recovering;
                 // Reconcile the original pending identity before collecting in the new generation.
                 if (pending && !savePending()) return;
             }
             collectPass();
+            if (engine && now >= nextRetention) applyPeriodicRetention(now);
         } catch (const storage::SQLiteError& error) {
             scheduleRecovery(error.what(), error.code());
         } catch (const std::exception& error) {
@@ -325,7 +346,7 @@ Monitor::Monitor(MonitoringConfig config, std::filesystem::path databasePath,
     std::filesystem::path diagnosticLog)
     : Monitor(config, std::move(diagnosticLog), detail::RuntimeInputs{
         [config, databasePath = std::move(databasePath)] {
-            return std::make_unique<WindowsEngine>(config, databasePath);
+            return detail::createWindowsEngine(config, databasePath);
         }}) {}
 
 Monitor::Monitor(MonitoringConfig config, std::filesystem::path diagnosticLog, detail::RuntimeInputs inputs)

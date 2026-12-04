@@ -9,7 +9,7 @@ description: >-
 
 # Sentinel collector
 
-Collector = Win32 fetch + transform. Do not write to the ring buffer or stdout from a collector.
+Collector = Win32 fetch + transform. Do not write to storage or stdout from a collector.
 
 ## Counters vs gauges
 

@@ -2,8 +2,6 @@
 
 #include <algorithm>
 #include <cwctype>
-#include <iomanip>
-#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -21,40 +19,35 @@ namespace {
 }  // namespace
 
 std::wstring processGroupName(const std::wstring& imageName) {
-    const std::wstring normalized = lower(imageName);
-    if (normalized == L"cursor.exe") {
-        return L"Cursor";
-    }
-    if (normalized == L"vmmemwsl.exe" || normalized == L"vmmem.exe") {
-        return L"WSL";
-    }
-    return normalized;
+    // The system process list names the WSL virtual machine host without an extension.
+    static const std::unordered_map<std::wstring, std::wstring> CANONICAL_NAMES{
+        {L"cursor.exe", L"Cursor"},
+        {L"vmmemwsl", L"WSL"}, {L"vmmemwsl.exe", L"WSL"}, {L"vmmem", L"WSL"}, {L"vmmem.exe", L"WSL"}};
+    std::wstring normalized = lower(imageName);
+    const auto canonical = CANONICAL_NAMES.find(normalized);
+    return canonical == CANONICAL_NAMES.end() ? normalized : canonical->second;
 }
 
 ProcessGroupSnapshot aggregateProcesses(const ProcessSnapshot& snapshot) {
     ProcessGroupSnapshot result{.time = snapshot.time};
     std::unordered_map<std::wstring, std::size_t> indexes;
-    std::unordered_set<std::wstring> incompleteCpu;
     for (const ProcessSample& process : snapshot.processes) {
         const std::wstring name = processGroupName(process.imageName);
         const auto [position, inserted] = indexes.try_emplace(name, result.groups.size());
         if (inserted) {
-            result.groups.push_back(ProcessGroup{.name = name});
+            result.groups.push_back(ProcessGroup{.name = name, .measuredProcessCount = 0});
         }
         ProcessGroup& group = result.groups[position->second];
         if (process.cpuUsagePercent.has_value()) {
             group.cpuUsagePercent = group.cpuUsagePercent.value_or(0.0) + *process.cpuUsagePercent;
-        } else {
-            incompleteCpu.insert(name);
+            ++*group.measuredProcessCount;
         }
         group.workingSetBytes += process.workingSetBytes;
         group.privateBytes += process.privateBytes;
         ++group.processCount;
     }
     for (ProcessGroup& group : result.groups) {
-        if (incompleteCpu.contains(group.name)) {
-            group.cpuUsagePercent.reset();
-        } else if (group.cpuUsagePercent) {
+        if (group.cpuUsagePercent) {
             group.cpuUsagePercent = std::clamp(*group.cpuUsagePercent, 0.0, 100.0);
         }
     }
@@ -94,40 +87,6 @@ ProcessGroupSnapshot selectProcessGroups(ProcessGroupSnapshot snapshot, std::siz
         return !keep.contains(lower(group.name));
     });
     return snapshot;
-}
-
-std::wstring formatProcessSummary(
-    const ProcessGroupSnapshot& snapshot,
-    const std::vector<std::wstring>& names) {
-    std::wostringstream output;
-    output << std::fixed << std::setprecision(1);
-    bool first = true;
-    for (const std::wstring& name : names) {
-        const auto found = std::find_if(snapshot.groups.begin(), snapshot.groups.end(), [&](const auto& group) {
-            return group.name == name;
-        });
-        if (found == snapshot.groups.end()) {
-            continue;
-        }
-        if (!first) {
-            output << L"; ";
-        }
-        first = false;
-        output << found->name << L" consumed ";
-        if (found->cpuUsagePercent) {
-            output << *found->cpuUsagePercent << L"% CPU";
-        } else {
-            output << L"CPU unavailable";
-        }
-        output << L" and "
-               << static_cast<double>(found->workingSetBytes) / (1024.0 * 1024.0 * 1024.0)
-               << L" GiB resident memory";
-    }
-    if (first) {
-        return L"No matching processes were sampled.";
-    }
-    output << L'.';
-    return output.str();
 }
 
 }  // namespace sentinel::telemetry

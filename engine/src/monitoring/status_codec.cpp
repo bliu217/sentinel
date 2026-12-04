@@ -1,7 +1,7 @@
 #include "sentinel/monitoring/monitor.h"
+#include "sentinel/text_encoding.h"
 
 #include <nlohmann/json.hpp>
-#include <windows.h>
 
 namespace sentinel::monitoring {
 namespace {
@@ -25,32 +25,6 @@ void decodeOptional(const Json& value, std::optional<T>& result) {
 
 [[nodiscard]] std::chrono::system_clock::time_point utc(std::int64_t value) {
     return std::chrono::system_clock::time_point{std::chrono::milliseconds(value)};
-}
-
-[[nodiscard]] std::string utf8(const std::wstring& value) {
-    if (value.empty()) return {};
-    const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
-        static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
-    if (size == 0) throw std::runtime_error("Invalid group name encoding");
-    std::string result(static_cast<std::size_t>(size), '\0');
-    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
-            static_cast<int>(value.size()), result.data(), size, nullptr, nullptr) == 0) {
-        throw std::runtime_error("Invalid group name encoding");
-    }
-    return result;
-}
-
-[[nodiscard]] std::wstring wide(const std::string& value) {
-    if (value.empty()) return {};
-    const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
-        static_cast<int>(value.size()), nullptr, 0);
-    if (size == 0) throw std::runtime_error("Invalid UTF-8 group name");
-    std::wstring result(static_cast<std::size_t>(size), L'\0');
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
-            static_cast<int>(value.size()), result.data(), size) == 0) {
-        throw std::runtime_error("Invalid UTF-8 group name");
-    }
-    return result;
 }
 
 }  // namespace
@@ -110,9 +84,10 @@ void to_json(Json& json, const SavedSnapshot& value) {
     if (value.processes) {
         Json groups = Json::array();
         for (const telemetry::ProcessGroup& group : value.processes->groups) {
-            groups.push_back({{"name", utf8(group.name)}, {"cpuUsagePercent", encodeOptional(group.cpuUsagePercent)},
+            groups.push_back({{"name", text::toUtf8(group.name)}, {"cpuUsagePercent", encodeOptional(group.cpuUsagePercent)},
                 {"workingSetBytes", group.workingSetBytes}, {"privateBytes", group.privateBytes},
-                {"processCount", group.processCount}});
+                {"processCount", group.processCount},
+                {"measuredProcessCount", encodeOptional(group.measuredProcessCount)}});
         }
         json["processes"] = {{"utcMs", millis(value.processes->time.utc)}, {"groups", std::move(groups)}};
     }
@@ -136,11 +111,14 @@ void from_json(const Json& json, SavedSnapshot& value) {
         value.processes->time.utc = utc(processes.at("utcMs").get<std::int64_t>());
         for (const Json& group : processes.at("groups")) {
             telemetry::ProcessGroup item;
-            item.name = wide(group.at("name").get<std::string>());
+            item.name = text::fromUtf8(group.at("name").get<std::string>());
             decodeOptional(group.at("cpuUsagePercent"), item.cpuUsagePercent);
             group.at("workingSetBytes").get_to(item.workingSetBytes);
             group.at("privateBytes").get_to(item.privateBytes);
             group.at("processCount").get_to(item.processCount);
+            if (const auto measured = group.find("measuredProcessCount"); measured != group.end()) {
+                decodeOptional(*measured, item.measuredProcessCount);
+            }
             value.processes->groups.push_back(std::move(item));
         }
     }

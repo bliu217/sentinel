@@ -100,6 +100,7 @@ protected:
             return {sentinel::storage::CommitOutcome::Committed, {}, {},
                 test.hasMaintenanceFailure ? "maintenance unavailable" : ""};
         }
+        void applyRetention(std::chrono::system_clock::time_point) override {}
     };
     detail::RuntimeInputs inputs() {
         return {[this]() -> std::unique_ptr<detail::MonitoringEngine> {
@@ -174,7 +175,7 @@ TEST_F(MonitoringTest, SourceWarmupFailureAndRecoveryRemainDistinctFromSavedData
     EXPECT_EQ(recovered.health.processes.report.skipped, 2u);
     ASSERT_TRUE(recovered.snapshot->processes);
     pass.processes.sample.reset();
-    pass.processes.report.operation = sentinel::telemetry::CollectionOperation::EnumerateProcesses;
+    pass.processes.report.operation = sentinel::telemetry::CollectionOperation::ReadProcessList;
     now += 1s;
     monitor.poll();
     EXPECT_FALSE(client.read().snapshot->processes);
@@ -290,7 +291,7 @@ TEST_F(MonitoringTest, RecoveryWithoutSavableCollectionExhaustsBudgetAndKeepsHea
     hasWriteFailure = false;
     pass.system.sample.reset();
     pass.system.report.operation = sentinel::telemetry::CollectionOperation::GetSystemTimes;
-    pass.processes.report.operation = sentinel::telemetry::CollectionOperation::EnumerateProcesses;
+    pass.processes.report.operation = sentinel::telemetry::CollectionOperation::ReadProcessList;
     now += 1s;
     monitor.poll();
     const auto first = client.read();
@@ -381,6 +382,7 @@ TEST_F(MonitoringTest, RealSqliteRecoveryReplaysOnceAndDoesNotInventAnEpisodeEnd
             }
             return result;
         }
+        void applyRetention(std::chrono::system_clock::time_point) override {}
     };
     const auto database = directory / "sentinel.db";
     bool loseAcknowledgement = false;
@@ -436,6 +438,57 @@ TEST_F(MonitoringTest, RealSqliteRecoveryReplaysOnceAndDoesNotInventAnEpisodeEnd
         [](const Diagnostic& item) {
             return item.operation == "recreate" && item.message.find("continuity interrupted") != std::string::npos;
         }));
+}
+
+TEST_F(MonitoringTest, OperatingOwnerAppliesRetentionHourlyWithoutRestarting) {
+    // Persist through the production engine; only collection is replaced with a controlled pass.
+    struct ControlledCollection final : detail::MonitoringEngine {
+        std::unique_ptr<detail::MonitoringEngine> production;
+        const detail::SamplingPass& pass;
+        ControlledCollection(std::unique_ptr<detail::MonitoringEngine> engine, const detail::SamplingPass& input)
+            : production(std::move(engine)), pass(input) {}
+        detail::SamplingPass collect() override { return pass; }
+        sentinel::storage::WriteResult save(const detail::PendingTick& tick) override { return production->save(tick); }
+        void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
+    };
+    sentinel::MonitoringConfig config;
+    config.retentionPeriod = std::chrono::days(1);
+    const auto database = directory / "sentinel.db";
+    auto runtime = inputs();
+    runtime.createEngine = [&] {
+        return std::make_unique<ControlledCollection>(detail::createWindowsEngine(config, database), pass);
+    };
+    Monitor monitor(config, directory / "diagnostics.log", std::move(runtime));
+    const auto pollAt = [&](std::chrono::minutes elapsed) {
+        now = std::chrono::steady_clock::time_point{elapsed};
+        monitor.poll();
+        ASSERT_EQ(monitor.read().health.state, MonitoringState::Operating);
+    };
+    const auto savedMinutes = [&] {
+        sentinel::storage::SQLiteStore reader(database);
+        std::vector<std::int64_t> minutes;
+        for (const auto& tick : reader.readTicks(std::chrono::system_clock::time_point{},
+                std::chrono::system_clock::time_point{std::chrono::days(3)})) {
+            minutes.push_back(std::chrono::duration_cast<std::chrono::minutes>(
+                std::chrono::milliseconds(tick.utcMilliseconds)).count());
+        }
+        return minutes;
+    };
+    constexpr std::chrono::minutes DAY = std::chrono::days(1);
+    pollAt(0min);
+    pollAt(30min);
+    EXPECT_EQ(savedMinutes(), (std::vector<std::int64_t>{0, 30}));
+    pollAt(DAY + 10min); // An hour has passed: the tick from minute 0 expires.
+    EXPECT_EQ(savedMinutes(), (std::vector<std::int64_t>{30, 1450}));
+    pollAt(DAY + 50min); // Minute 30 has expired, but retention is not due again yet.
+    EXPECT_EQ(savedMinutes(), (std::vector<std::int64_t>{30, 1450, 1490}));
+    pollAt(DAY + 70min);
+    EXPECT_EQ(savedMinutes(), (std::vector<std::int64_t>{1450, 1490, 1510}));
+    const MonitoringStatus status = monitor.read();
+    EXPECT_EQ(status.generation, 1u);
+    EXPECT_EQ(status.snapshot->sequence, 5u);
+    EXPECT_FALSE(std::any_of(status.diagnostics.begin(), status.diagnostics.end(),
+        [](const Diagnostic& item) { return item.source == "recovery"; }));
 }
 
 TEST_F(MonitoringTest, MaintenanceFailuresPublishButUnresolvedCommitsDoNot) {
@@ -596,6 +649,7 @@ TEST_F(MonitoringTest, MaintenanceFailureExposesAvailableCodeWithoutLosingSavedT
         sentinel::storage::WriteResult save(const detail::PendingTick& tick) override {
             return store.saveTick(tick.identity, tick.utc, tick.system, tick.processes, tick.anomalies);
         }
+        void applyRetention(std::chrono::system_clock::time_point) override {}
     };
     auto runtime = inputs();
     runtime.createEngine = [&] { return std::make_unique<MaintenanceEngine>(directory / "sentinel.db"); };
@@ -745,6 +799,41 @@ TEST_F(MonitoringTest, RealStatusCommandsReadOwnerAndDuplicateStartIsRejected) {
     EXPECT_EQ(MonitoringClient().read().snapshot->sequence, 2u);
 }
 
+TEST_F(MonitoringTest, StatusReportsMeasuredMembersOfEachProcessGroup) {
+    // A new Cursor helper has no CPU measurement yet; the group still reports its measured member.
+    pass.processes.sample.emplace();
+    pass.processes.sample->processes = {
+        {.identity = {42, 100}, .imageName = L"Cursor.exe", .cpuUsagePercent = 10, .workingSetBytes = 1000},
+        {.identity = {43, 200}, .imageName = L"Cursor.exe", .cpuUsagePercent = std::nullopt, .workingSetBytes = 500}};
+    std::unique_ptr<MonitoringOwner> owner;
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    try { owner = std::make_unique<MonitoringOwner>([&] { return monitor.read(); }); }
+    catch (const std::runtime_error&) { GTEST_SKIP() << "A monitoring owner already exists"; }
+    monitor.poll();
+
+    const auto status = MonitoringClient().read();
+    ASSERT_TRUE(status.snapshot);
+    ASSERT_TRUE(status.snapshot->processes);
+    ASSERT_EQ(status.snapshot->processes->groups.size(), 1u);
+    const auto& cursor = status.snapshot->processes->groups[0];
+    EXPECT_EQ(cursor.name, L"Cursor");
+    ASSERT_TRUE(cursor.cpuUsagePercent);
+    EXPECT_DOUBLE_EQ(*cursor.cpuUsagePercent, 10.0);
+    EXPECT_EQ(cursor.processCount, 2u);
+    EXPECT_EQ(cursor.measuredProcessCount, 1u);
+
+    const auto output = directory / "status.json";
+    ChildProcess command(L"cmd.exe /d /c \"" + quote(executableDirectory() / "sentinel.exe") +
+        L" status > " + quote(output) + L"\"");
+    ASSERT_EQ(command.wait(), 0u);
+    std::ifstream printed(output);
+    const auto json = nlohmann::json::parse(printed);
+    const auto& group = json.at("snapshot").at("processes").at("groups").at(0);
+    EXPECT_EQ(group.at("name"), "Cursor");
+    EXPECT_EQ(group.at("processCount"), 2);
+    EXPECT_EQ(group.at("measuredProcessCount"), 1);
+}
+
 TEST_F(MonitoringTest, RealStatusCommandsReadDuringRecoveryAndAfterBudgetExhaustion) {
     std::unique_ptr<MonitoringOwner> owner;
     Monitor monitor({}, directory / "diagnostics.log", inputs());
@@ -828,6 +917,39 @@ TEST_F(MonitoringTest, ProductionCliEntryPointStopsOnCtrlCAndCanRestart) {
         EXPECT_THROW(static_cast<void>(MonitoringClient().read()), ConnectionError);
         std::filesystem::remove_all(std::filesystem::temp_directory_path() /
             (L"sentinel-cli-test-" + std::to_wstring(child.getId())));
+    }
+}
+
+TEST_F(MonitoringTest, ProductionCliEntryPointStopsCleanlyWhenItsConsoleCloses) {
+    try {
+        static_cast<void>(MonitoringClient().read());
+        GTEST_SKIP() << "A monitoring owner already exists";
+    } catch (const ConnectionError&) {}
+    for (int restart = 0; restart < 2; ++restart) {
+        ChildProcess child(quote(executableDirectory() / "sentinel_test_cli.exe") + L" start", true);
+        const std::filesystem::path dataDirectory = std::filesystem::temp_directory_path() /
+            (L"sentinel-cli-test-" + std::to_wstring(child.getId()));
+        std::optional<MonitoringStatus> status;
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            try { status = MonitoringClient().read(); if (status->snapshot) break; }
+            catch (const ConnectionError&) {}
+            std::this_thread::sleep_for(10ms);
+        }
+        ASSERT_TRUE(status);
+        ASSERT_TRUE(status->snapshot);
+        ChildProcess close(quote(executableDirectory() / "sentinel_test_owner.exe") + L" --close-console " +
+            std::to_wstring(child.getId()));
+        EXPECT_EQ(close.wait(), 0u);
+        // Windows ends the process itself after a close event, so only the evidence is asserted.
+        static_cast<void>(child.wait());
+        EXPECT_THROW(static_cast<void>(MonitoringClient().read()), ConnectionError);
+        std::ifstream log(dataDirectory / "diagnostics.log");
+        const std::string contents{std::istreambuf_iterator<char>(log), std::istreambuf_iterator<char>()};
+        log.close();
+        EXPECT_NE(contents.find("Monitoring stopped cooperatively"), std::string::npos) << contents;
+        std::error_code ignored;
+        std::filesystem::remove_all(dataDirectory, ignored);
     }
 }
 
