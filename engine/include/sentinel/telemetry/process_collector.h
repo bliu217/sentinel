@@ -20,7 +20,7 @@ public:
 private:
     std::mutex mutex_;
     ProcessTracker tracker_;
-    /** Reused system process list buffer, so a steady pass allocates nothing for the read. */
+    /** Reused system process list buffer, so a steady pass does not reallocate it. */
     std::vector<std::uint64_t> listBuffer_;
 };
 

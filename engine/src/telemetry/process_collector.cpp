@@ -37,17 +37,16 @@ CollectionResult<ProcessSnapshot> ProcessCollector::collectDetailed() {
 
     CollectionResult<ProcessSnapshot> result;
     result.report.attemptedAt = std::chrono::system_clock::now();
-    const SystemProcessListRead read = readSystemProcessList(listBuffer_);
-    if (read.errorCode != 0) {
+    const SystemProcessListRead listRead = readSystemProcessList(listBuffer_);
+    if (listRead.errorCode != 0) {
         result.report.operation = CollectionOperation::ReadProcessList;
-        result.report.errorCode = read.errorCode;
+        result.report.errorCode = listRead.errorCode;
         return result;
     }
-    SystemProcessList list = parseSystemProcessList(read.bytes);
+    SystemProcessList list = parseSystemProcessList(listRead.bytes);
     result.report.read = list.processes.size();
-    result.report.skipped = list.unreadable;
+    result.report.skipped = list.skipped;
     result.report.enumerated = result.report.read + result.report.skipped;
-
     std::uint64_t systemCpuTime{};
     if (!readSystemCpuTime(systemCpuTime)) {
         result.report.operation = CollectionOperation::GetSystemTimes;

@@ -78,6 +78,22 @@ ProcessSample process(
     };
 }
 
+[[nodiscard]] bool isElevated() {
+    HANDLE token{};
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == 0) return false;
+    TOKEN_ELEVATION elevation{};
+    DWORD size{};
+    const BOOL isRead = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size);
+    CloseHandle(token);
+    return isRead != 0 && elevation.TokenIsElevated != 0;
+}
+
+// The published SYSTEM_PROCESS_INFORMATION layout that winternl.h hides inside Reserved1.
+constexpr std::size_t CREATE_TIME_OFFSET = 32;
+constexpr std::size_t USER_TIME_OFFSET = 40;
+constexpr std::size_t KERNEL_TIME_OFFSET = 48;
+constexpr std::size_t ENTRY_ALIGNMENT = 8;
+
 struct ListedProcess {
     std::uintptr_t processId{};
     std::wstring imageName;
@@ -94,7 +110,7 @@ public:
     explicit ProcessListBuffer(const std::vector<ListedProcess>& processes) {
         std::size_t total = 0;
         for (const ListedProcess& process : processes) total += entrySize(process);
-        storage_.resize((total + 7) / 8);
+        storage_.resize((total + ENTRY_ALIGNMENT - 1) / ENTRY_ALIGNMENT);
         auto* base = reinterpret_cast<std::byte*>(storage_.data());
         std::size_t offset = 0;
         for (std::size_t index = 0; index < processes.size(); ++index) {
@@ -103,10 +119,9 @@ public:
             auto* info = reinterpret_cast<SYSTEM_PROCESS_INFORMATION*>(entry);
             const std::size_t size = entrySize(process);
             info->NextEntryOffset = index + 1 == processes.size() ? 0 : static_cast<ULONG>(size);
-            // Published layout: CreateTime, UserTime, KernelTime at entry offsets 32, 40, 48.
-            std::memcpy(entry + 32, &process.created, sizeof(std::uint64_t));
-            std::memcpy(entry + 40, &process.userTime, sizeof(std::uint64_t));
-            std::memcpy(entry + 48, &process.kernelTime, sizeof(std::uint64_t));
+            std::memcpy(entry + CREATE_TIME_OFFSET, &process.created, sizeof(std::uint64_t));
+            std::memcpy(entry + USER_TIME_OFFSET, &process.userTime, sizeof(std::uint64_t));
+            std::memcpy(entry + KERNEL_TIME_OFFSET, &process.kernelTime, sizeof(std::uint64_t));
             info->UniqueProcessId = reinterpret_cast<HANDLE>(process.processId);
             info->WorkingSetSize = process.workingSet;
             info->PagefileUsage = process.privateBytes;
@@ -127,7 +142,8 @@ public:
         return *reinterpret_cast<SYSTEM_PROCESS_INFORMATION*>(reinterpret_cast<std::byte*>(storage_.data()) + byteOffset);
     }
     [[nodiscard]] static std::size_t entrySize(const ListedProcess& process) {
-        return (sizeof(SYSTEM_PROCESS_INFORMATION) + process.imageName.size() * sizeof(wchar_t) + 7) / 8 * 8;
+        const std::size_t bytes = sizeof(SYSTEM_PROCESS_INFORMATION) + process.imageName.size() * sizeof(wchar_t);
+        return (bytes + ENTRY_ALIGNMENT - 1) / ENTRY_ALIGNMENT * ENTRY_ALIGNMENT;
     }
 
 private:
@@ -148,7 +164,7 @@ TEST(SystemProcessList, ReadsEveryListedProcessExceptTheIdleProcess) {
 
     const auto list = sentinel::telemetry::parseSystemProcessList(buffer.bytes());
 
-    EXPECT_EQ(list.unreadable, 0u);
+    EXPECT_EQ(list.skipped, 0u);
     ASSERT_EQ(list.processes.size(), 2u);
     EXPECT_EQ(list.processes[0].identity, (ProcessIdentity{4, 11}));
     EXPECT_EQ(list.processes[0].imageName, L"System");
@@ -162,7 +178,7 @@ TEST(SystemProcessList, ReadsEveryListedProcessExceptTheIdleProcess) {
     EXPECT_EQ(list.processes[1].privateBytes, 1ull << 20);
 }
 
-TEST(SystemProcessList, CountsMalformedEntriesAsUnreadableInsteadOfReadingOutsideTheList) {
+TEST(SystemProcessList, CountsMalformedEntriesAsSkippedInsteadOfReadingOutsideTheList) {
     const std::vector<ListedProcess> processes{
         {.processId = 10, .imageName = L"good.exe"},
         {.processId = 11, .imageName = L"stray.exe"},
@@ -180,7 +196,7 @@ TEST(SystemProcessList, CountsMalformedEntriesAsUnreadableInsteadOfReadingOutsid
     ASSERT_EQ(list.processes.size(), 2u);
     EXPECT_EQ(list.processes[0].imageName, L"good.exe");
     EXPECT_EQ(list.processes[1].imageName, L"cut.exe");
-    EXPECT_EQ(list.unreadable, 1u);
+    EXPECT_EQ(list.skipped, 1u);
 }
 
 TEST(ProcessCpuMath, DistinguishesZeroUsageFromInvalidDeltas) {
@@ -235,6 +251,7 @@ TEST(ProcessCollector, SamplesItsOwnProcessAcrossTwoTicks) {
 }
 
 TEST(ProcessCollector, ReadsSubstantiallyAllRunningProcessesWithoutElevation) {
+    if (isElevated()) GTEST_SKIP() << "Coverage without elevation needs a non-elevated test run";
     std::vector<DWORD> processIds(4096);
     DWORD bytes{};
     ASSERT_NE(EnumProcesses(processIds.data(), static_cast<DWORD>(processIds.size() * sizeof(DWORD)), &bytes), 0);
@@ -260,6 +277,7 @@ TEST(ProcessCollector, ReportsTheWslHostAsTheWslGroupWhenItRuns) {
     }
     CloseHandle(snapshot);
     if (!wslHostRunning) GTEST_SKIP() << "The WSL virtual machine host is not running";
+    if (isElevated()) GTEST_SKIP() << "Visibility without elevation needs a non-elevated test run";
 
     ProcessCollector collector;
     const auto sample = collector.collect();

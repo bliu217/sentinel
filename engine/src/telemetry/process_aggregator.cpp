@@ -19,16 +19,13 @@ namespace {
 }  // namespace
 
 std::wstring processGroupName(const std::wstring& imageName) {
-    const std::wstring normalized = lower(imageName);
-    if (normalized == L"cursor.exe") {
-        return L"Cursor";
-    }
     // The system process list names the WSL virtual machine host without an extension.
-    if (normalized == L"vmmemwsl" || normalized == L"vmmemwsl.exe" || normalized == L"vmmem" ||
-        normalized == L"vmmem.exe") {
-        return L"WSL";
-    }
-    return normalized;
+    static const std::unordered_map<std::wstring, std::wstring> CANONICAL_NAMES{
+        {L"cursor.exe", L"Cursor"},
+        {L"vmmemwsl", L"WSL"}, {L"vmmemwsl.exe", L"WSL"}, {L"vmmem", L"WSL"}, {L"vmmem.exe", L"WSL"}};
+    std::wstring normalized = lower(imageName);
+    const auto canonical = CANONICAL_NAMES.find(normalized);
+    return canonical == CANONICAL_NAMES.end() ? normalized : canonical->second;
 }
 
 ProcessGroupSnapshot aggregateProcesses(const ProcessSnapshot& snapshot) {

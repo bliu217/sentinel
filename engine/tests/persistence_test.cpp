@@ -236,6 +236,8 @@ TEST(SQLiteStore, ReadsLegacyPidRowsAsSelectedGroups) {
     EXPECT_DOUBLE_EQ(*ticks[0].processContext->groups[0].cpuUsagePercent, 38.0);
     EXPECT_EQ(ticks[0].processContext->groups[0].workingSetBytes, 3000u);
     EXPECT_EQ(ticks[0].processContext->groups[0].processCount, 2u);
+    // Per-process rows keep each member's CPU, so their measured count is known, not unknown.
+    EXPECT_EQ(ticks[0].processContext->groups[0].measuredProcessCount, 2u);
 }
 
 TEST(SQLiteStore, MeasuredMemberCountsSurviveSaveAndReopen) {

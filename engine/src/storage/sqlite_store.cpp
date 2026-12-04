@@ -107,10 +107,38 @@ void addMeasuredProcessCount(sqlite3* db, const std::string& table) {
     execute(db, sql.c_str());
 }
 
-[[nodiscard]] std::optional<std::size_t> readOptionalCount(sqlite3_stmt* statement, int column) {
-    if (sqlite3_column_type(statement, column) == SQLITE_NULL) return std::nullopt;
-    return static_cast<std::size_t>(sqlite3_column_int64(statement, column));
+/** Bind one process group row; the owner id is a tick id or an anomaly id. */
+void bindProcessGroup(Statement& statement, std::int64_t ownerId, std::size_t order,
+    const telemetry::ProcessGroup& group) {
+    statement.bind(1, ownerId);
+    statement.bind(2, static_cast<std::int64_t>(order));
+    statement.bind(3, text::toUtf8(group.name));
+    if (group.cpuUsagePercent) statement.bind(4, *group.cpuUsagePercent);
+    statement.bind(5, static_cast<std::int64_t>(group.workingSetBytes));
+    statement.bind(6, static_cast<std::int64_t>(group.privateBytes));
+    statement.bind(7, static_cast<std::int64_t>(group.processCount));
+    if (group.measuredProcessCount) statement.bind(8, static_cast<std::int64_t>(*group.measuredProcessCount));
+    statement.stepDone();
+    statement.reset();
 }
+
+/** Read a row selected with PROCESS_GROUP_COLUMNS. */
+[[nodiscard]] telemetry::ProcessGroup readProcessGroup(const Statement& statement) {
+    sqlite3_stmt* const row = statement.get();
+    telemetry::ProcessGroup group;
+    group.name = statement.readWideText(0);
+    if (sqlite3_column_type(row, 1) != SQLITE_NULL) group.cpuUsagePercent = sqlite3_column_double(row, 1);
+    group.workingSetBytes = static_cast<std::uint64_t>(sqlite3_column_int64(row, 2));
+    group.privateBytes = static_cast<std::uint64_t>(sqlite3_column_int64(row, 3));
+    group.processCount = static_cast<std::size_t>(sqlite3_column_int64(row, 4));
+    if (sqlite3_column_type(row, 5) != SQLITE_NULL) {
+        group.measuredProcessCount = static_cast<std::size_t>(sqlite3_column_int64(row, 5));
+    }
+    return group;
+}
+
+#define PROCESS_GROUP_COLUMNS \
+    "group_name,cpu_percent,working_set_bytes,private_bytes,process_count,measured_process_count"
 
 [[nodiscard]] std::string newStoreId() {
     std::random_device source;
@@ -320,32 +348,18 @@ void SQLiteStore::writeTickOnce(
         tick.bind(7, identity);
         tick.stepDone();
         const std::int64_t tickId = sqlite3_last_insert_rowid(db_);
-        Statement processGroup(db_, "INSERT INTO tick_process_groups(tick_id,group_order,group_name,"
-            "cpu_percent,working_set_bytes,private_bytes,process_count,measured_process_count) "
-            "VALUES(?1,?2,?3,?4,?5,?6,?7,?8)");
+        Statement processGroup(db_, "INSERT INTO tick_process_groups(tick_id,group_order,"
+            PROCESS_GROUP_COLUMNS ") VALUES(?1,?2,?3,?4,?5,?6,?7,?8)");
         if (processContext) {
             for (std::size_t index = 0; index < processContext->groups.size(); ++index) {
-                const telemetry::ProcessGroup& item = processContext->groups[index];
-                processGroup.bind(1, tickId);
-                processGroup.bind(2, static_cast<std::int64_t>(index));
-                processGroup.bind(3, text::toUtf8(item.name));
-                if (item.cpuUsagePercent) processGroup.bind(4, *item.cpuUsagePercent);
-                processGroup.bind(5, static_cast<std::int64_t>(item.workingSetBytes));
-                processGroup.bind(6, static_cast<std::int64_t>(item.privateBytes));
-                processGroup.bind(7, static_cast<std::int64_t>(item.processCount));
-                if (item.measuredProcessCount) {
-                    processGroup.bind(8, static_cast<std::int64_t>(*item.measuredProcessCount));
-                }
-                processGroup.stepDone();
-                processGroup.reset();
+                bindProcessGroup(processGroup, tickId, index, processContext->groups[index]);
             }
         }
         Statement event(db_, "INSERT INTO anomalies(tick_id,event_type,state,value,occurred_utc_ms,"
             "observed_utc_ms) VALUES(?1,?2,?3,?4,?5,?6)");
         Statement context(db_, "INSERT INTO anomaly_process_context VALUES(?1,?2)");
-        Statement group(db_, "INSERT INTO anomaly_process_groups(anomaly_id,group_order,group_name,"
-            "cpu_percent,working_set_bytes,private_bytes,process_count,measured_process_count) "
-            "VALUES(?1,?2,?3,?4,?5,?6,?7,?8)");
+        Statement group(db_, "INSERT INTO anomaly_process_groups(anomaly_id,group_order,"
+            PROCESS_GROUP_COLUMNS ") VALUES(?1,?2,?3,?4,?5,?6,?7,?8)");
         for (const attribution::AnomalyEvent& item : anomalies) {
             const auto elapsed = item.observedAt.steady - item.detection.timestamp;
             const auto occurred = item.detection.occurredAtUtc.value_or(
@@ -364,19 +378,7 @@ void SQLiteStore::writeTickOnce(
                 context.stepDone();
                 context.reset();
                 for (std::size_t index = 0; index < item.processContext->groups.size(); ++index) {
-                    const telemetry::ProcessGroup& itemGroup = item.processContext->groups[index];
-                    group.bind(1, anomalyId);
-                    group.bind(2, static_cast<std::int64_t>(index));
-                    group.bind(3, text::toUtf8(itemGroup.name));
-                    if (itemGroup.cpuUsagePercent) group.bind(4, *itemGroup.cpuUsagePercent);
-                    group.bind(5, static_cast<std::int64_t>(itemGroup.workingSetBytes));
-                    group.bind(6, static_cast<std::int64_t>(itemGroup.privateBytes));
-                    group.bind(7, static_cast<std::int64_t>(itemGroup.processCount));
-                    if (itemGroup.measuredProcessCount) {
-                        group.bind(8, static_cast<std::int64_t>(*itemGroup.measuredProcessCount));
-                    }
-                    group.stepDone();
-                    group.reset();
+                    bindProcessGroup(group, anomalyId, index, item.processContext->groups[index]);
                 }
             }
             event.reset();
@@ -434,8 +436,7 @@ std::vector<StoredTick> SQLiteStore::readTicks(
     ticks.bind(3, afterUtcMilliseconds);
     ticks.bind(4, afterId);
     ticks.bind(5, limit);
-    Statement tickGroups(db_, "SELECT group_name,cpu_percent,working_set_bytes,private_bytes,process_count,"
-        "measured_process_count "
+    Statement tickGroups(db_, "SELECT " PROCESS_GROUP_COLUMNS " "
         "FROM tick_process_groups WHERE tick_id=?1 ORDER BY group_order");
     std::unique_ptr<Statement> legacyProcesses;
     if (scalar(db_, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='process_samples'") != 0) {
@@ -446,8 +447,7 @@ std::vector<StoredTick> SQLiteStore::readTicks(
     Statement anomalies(db_, "SELECT id,event_type,state,value,occurred_utc_ms,observed_utc_ms "
         "FROM anomalies WHERE tick_id=?1 ORDER BY id");
     Statement context(db_, "SELECT sampled_utc_ms FROM anomaly_process_context WHERE anomaly_id=?1");
-    Statement groups(db_, "SELECT group_name,cpu_percent,working_set_bytes,private_bytes,process_count,"
-        "measured_process_count "
+    Statement groups(db_, "SELECT " PROCESS_GROUP_COLUMNS " "
         "FROM anomaly_process_groups WHERE anomaly_id=?1 ORDER BY group_order");
     while (ticks.stepRow()) {
         StoredTick tick;
@@ -464,18 +464,7 @@ std::vector<StoredTick> SQLiteStore::readTicks(
             tick.processContext.emplace();
             tick.processContext->time.utc = fromMillis(sqlite3_column_int64(ticks.get(), 6));
             tickGroups.bind(1, tick.id);
-            while (tickGroups.stepRow()) {
-                telemetry::ProcessGroup item;
-                item.name = tickGroups.readWideText(0);
-                if (sqlite3_column_type(tickGroups.get(), 1) != SQLITE_NULL) {
-                    item.cpuUsagePercent = sqlite3_column_double(tickGroups.get(), 1);
-                }
-                item.workingSetBytes = static_cast<std::uint64_t>(sqlite3_column_int64(tickGroups.get(), 2));
-                item.privateBytes = static_cast<std::uint64_t>(sqlite3_column_int64(tickGroups.get(), 3));
-                item.processCount = static_cast<std::size_t>(sqlite3_column_int64(tickGroups.get(), 4));
-                item.measuredProcessCount = readOptionalCount(tickGroups.get(), 5);
-                tick.processContext->groups.push_back(std::move(item));
-            }
+            while (tickGroups.stepRow()) tick.processContext->groups.push_back(readProcessGroup(tickGroups));
             tickGroups.reset();
             if (tick.processContext->groups.empty() && legacyProcesses) {
                 telemetry::ProcessSnapshot legacy;
@@ -514,18 +503,7 @@ std::vector<StoredTick> SQLiteStore::readTicks(
                 stored.processContext.emplace();
                 stored.processContext->sampledAt.utc = fromMillis(sqlite3_column_int64(context.get(), 0));
                 groups.bind(1, stored.id);
-                while (groups.stepRow()) {
-                    telemetry::ProcessGroup item;
-                    item.name = groups.readWideText(0);
-                    if (sqlite3_column_type(groups.get(), 1) != SQLITE_NULL) {
-                        item.cpuUsagePercent = sqlite3_column_double(groups.get(), 1);
-                    }
-                    item.workingSetBytes = static_cast<std::uint64_t>(sqlite3_column_int64(groups.get(), 2));
-                    item.privateBytes = static_cast<std::uint64_t>(sqlite3_column_int64(groups.get(), 3));
-                    item.processCount = static_cast<std::size_t>(sqlite3_column_int64(groups.get(), 4));
-                    item.measuredProcessCount = readOptionalCount(groups.get(), 5);
-                    stored.processContext->groups.push_back(std::move(item));
-                }
+                while (groups.stepRow()) stored.processContext->groups.push_back(readProcessGroup(groups));
                 groups.reset();
             }
             context.reset();
