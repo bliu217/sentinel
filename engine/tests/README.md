@@ -10,7 +10,7 @@ Framework: **GoogleTest** (v1.15.2 via CMake FetchContent) plus **CTest**. The t
 | --- | --- |
 | `cpu_math_test.cpp` | `fileTimeToU64` dword packing; CPU % for idle-only, busy-only, mixed load, zero delta, backwards counters, idle exceeding total |
 | `anomaly_detector_test.cpp` | CPU/memory episode confirmation, threshold boundaries, simultaneous anomalies, and sampling-delay detection |
-| `persistence_test.cpp` | SQLite restart, selected process-group persistence, measured-member counts and their upgrade to coverage unknown, legacy PID reads, retention, size cap, archive filtering, deduplication, and interrupted-append recovery |
+| `persistence_test.cpp` | Write-ahead logging and conversion of rollback-journal databases, fixed stored event values, read-only reads of unmigrated databases, SQLite restart, selected process-group persistence, measured-member counts and their upgrade to coverage unknown, legacy PID reads, retention, size cap, archive filtering, deduplication, and interrupted-append recovery |
 | `event_attribution_test.cpp` | CPU events with Cursor/WSL context, missing process snapshots, and selected-group retention |
 | `process_telemetry_test.cpp` | Configuration validation, system process list decoding (idle process, malformed entries), real-Windows collector smoke tests, process CPU math and invalid deltas, first-sample baselines, PID reuse, disappearance, Cursor/WSL grouping, partial group CPU with measured-member counts, and top-group selection |
 | `text_encoding_test.cpp` | UTF-8/UTF-16 round trips, empty text, and rejection of invalid UTF-8 and unpaired surrogates |
@@ -57,7 +57,10 @@ telemetry database. Production endpoint tests skip if an owner already exists. A
 from the unchanged production CLI entrypoint substitutes only data-path functions;
 it receives real Ctrl+C events and real console-window close events in a hidden
 console, records the cooperative stop, releases ownership, and restarts without
-touching the user's database. Hourly retention is verified through the production
+touching the user's database. With `SENTINEL_TEST_DATA_DIRECTORY` set, CLI processes
+share one data directory: `archive add` runs repeatedly beside a real CLI owner, which
+stays Operating with no persistence diagnostics, and `archive` with no owner leaves the
+database byte-for-byte unchanged. Hourly retention is verified through the production
 SQLite engine with controlled clocks, without restarting the owner.
 The existing process collector smoke check remains enabled.
 
