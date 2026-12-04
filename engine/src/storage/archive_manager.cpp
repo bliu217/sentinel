@@ -228,8 +228,8 @@ void appendLine(std::ofstream& output, const Json& record, std::unordered_set<st
 
 }  // namespace
 
-ArchiveManager::ArchiveManager(SQLiteStore& store, std::filesystem::path archiveRoot)
-    : store_(store), archiveRoot_(std::move(archiveRoot)) {}
+ArchiveManager::ArchiveManager(std::filesystem::path archiveRoot)
+    : archiveRoot_(std::move(archiveRoot)) {}
 
 std::filesystem::path ArchiveManager::projectPath(const std::string& slug) const {
     if (slug.empty() || slug.size() > 64 || slug.front() == '-' || slug.back() == '-' ||
@@ -259,7 +259,8 @@ void ArchiveManager::createProject(const std::string& slug, const std::string& n
     writeManifest(project / "manifest.json", manifest);
 }
 
-void ArchiveManager::addToProject(const std::string& slug, const ArchiveSelection& selection) {
+void ArchiveManager::addToProject(const std::string& slug, const ArchiveSelection& selection,
+    const SQLiteReader& history) {
     if (selection.from >= selection.to) throw std::invalid_argument("Archive time range must be increasing");
     ArchiveLock lock(archiveRoot_);
     const std::filesystem::path project = projectPath(slug);
@@ -280,15 +281,15 @@ void ArchiveManager::addToProject(const std::string& slug, const ArchiveSelectio
     std::int64_t cursorUtc = INT64_MIN;
     std::int64_t cursorId = 0;
     for (;;) {
-        const std::vector<StoredTick> page = store_.readTicks(selection.from, selection.to, cursorUtc, cursorId);
+        const std::vector<StoredTick> page = history.readTicks(selection.from, selection.to, cursorUtc, cursorId);
         if (page.empty()) break;
         for (const StoredTick& tick : page) {
             if (selection.includeSamples) {
-                appendLine(sampleOutput, sampleJson(tick, selection, store_.storeId()), sampleIds);
+                appendLine(sampleOutput, sampleJson(tick, selection, history.storeId()), sampleIds);
             }
             for (const StoredAnomaly& event : tick.anomalies) {
                 if (!eventMatches(event, selection)) continue;
-                appendLine(anomalyOutput, anomalyJson(tick, event, selection, store_.storeId()), anomalyIds);
+                appendLine(anomalyOutput, anomalyJson(tick, event, selection, history.storeId()), anomalyIds);
                 const std::string type = eventName(event.type);
                 if (std::find(manifest["contains"].begin(), manifest["contains"].end(), type) ==
                     manifest["contains"].end()) manifest["contains"].push_back(type);

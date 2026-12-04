@@ -19,14 +19,14 @@ struct ArchiveSelection {
 
 class ArchiveManager {
 public:
-    ArchiveManager(SQLiteStore& store, std::filesystem::path archiveRoot);
+    explicit ArchiveManager(std::filesystem::path archiveRoot);
     void createProject(const std::string& slug, const std::string& name);
-    void addToProject(const std::string& slug, const ArchiveSelection& selection);
+    /** Append the selected history, read through `history`, to an existing project. */
+    void addToProject(const std::string& slug, const ArchiveSelection& selection, const SQLiteReader& history);
 
 private:
     [[nodiscard]] std::filesystem::path projectPath(const std::string& slug) const;
 
-    SQLiteStore& store_;
     std::filesystem::path archiveRoot_;
 };
 

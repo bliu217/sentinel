@@ -38,6 +38,15 @@ struct WriteResult {
     std::optional<int> maintenanceCode;
 };
 
+/** SQLite's own `PRAGMA synchronous` levels. */
+enum class Synchronous { Off = 0, Normal = 1, Full = 2, Extra = 3 };
+
+/** How a connection journals and syncs its writes. */
+struct JournalSettings {
+    std::string mode;
+    Synchronous synchronous{};
+};
+
 struct StoredAnomaly {
     std::int64_t id{};
     detection::EventType type{};
@@ -86,6 +95,7 @@ public:
         std::int64_t limit = 256) const;
     [[nodiscard]] std::int64_t countTicks() const;
     [[nodiscard]] const std::string& storeId() const noexcept { return storeId_; }
+    [[nodiscard]] JournalSettings journalSettings() const;
 
 private:
     [[nodiscard]] bool deleteOldest(std::int64_t count);
@@ -100,6 +110,30 @@ private:
     std::uint64_t maxBytes_{};
     std::string storeId_;
     std::function<void(WriteStage)> writeCheckpoint_;
+};
+
+/**
+ * A read-only connection to an existing database. It never creates, migrates, vacuums, or writes, so
+ * it cannot change history or delay the owner's commits, and it works whether or not an owner runs.
+ */
+class SQLiteReader {
+public:
+    explicit SQLiteReader(const std::filesystem::path& path);
+    ~SQLiteReader();
+    SQLiteReader(const SQLiteReader&) = delete;
+    SQLiteReader& operator=(const SQLiteReader&) = delete;
+
+    [[nodiscard]] std::vector<StoredTick> readTicks(
+        std::chrono::system_clock::time_point from,
+        std::chrono::system_clock::time_point to,
+        std::int64_t afterUtcMilliseconds = INT64_MIN,
+        std::int64_t afterId = 0,
+        std::int64_t limit = 256) const;
+    [[nodiscard]] const std::string& storeId() const noexcept { return storeId_; }
+
+private:
+    sqlite3* db_{};
+    std::string storeId_;
 };
 
 class RetentionManager {

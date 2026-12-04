@@ -90,6 +90,16 @@ void execute(sqlite3* db, const char* sql) {
     return sqlite3_column_int64(query.get(), 0);
 }
 
+// After a checkpoint, a write-ahead log that grew past this is truncated back to it.
+#define WAL_SIZE_LIMIT_BYTES "4194304"
+
+/** Run a `PRAGMA journal_mode` query or assignment and return the resulting mode. */
+[[nodiscard]] std::string journalMode(sqlite3* db, const char* sql) {
+    Statement query(db, sql);
+    if (!query.stepRow()) throw std::runtime_error("Missing SQLite journal mode");
+    return reinterpret_cast<const char*>(sqlite3_column_text(query.get(), 0));
+}
+
 [[nodiscard]] bool hasColumn(sqlite3* db, const std::string& table, const std::string& column) {
     const std::string sql = "PRAGMA table_info(" + table + ")";
     Statement columns(db, sql.c_str());
@@ -167,7 +177,12 @@ SQLiteStore::SQLiteStore(const std::filesystem::path& path, std::uint64_t maxByt
     }
     try {
         execute(db_, "PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA auto_vacuum=INCREMENTAL;");
-        execute(db_, "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;");
+        // Write-ahead logging lets readers run beside the owner's commits. Normal sync can lose the last
+        // commits on power loss but never corrupts the database.
+        if (journalMode(db_, "PRAGMA journal_mode=WAL") != "wal") {
+            throw SQLiteError(SQLITE_BUSY, "Unable to switch SQLite database to write-ahead logging");
+        }
+        execute(db_, "PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=" WAL_SIZE_LIMIT_BYTES ";");
         execute(db_, "BEGIN IMMEDIATE");
         execute(db_, "CREATE TABLE IF NOT EXISTS ticks ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, utc_ms INTEGER NOT NULL, system_utc_ms INTEGER,"
@@ -424,9 +439,24 @@ void SQLiteStore::enforceCap() {
 
 std::int64_t SQLiteStore::countTicks() const { return scalar(db_, "SELECT count(*) FROM ticks;"); }
 
-std::vector<StoredTick> SQLiteStore::readTicks(
+JournalSettings SQLiteStore::journalSettings() const {
+    return {journalMode(db_, "PRAGMA journal_mode"),
+        static_cast<Synchronous>(scalar(db_, "PRAGMA synchronous"))};
+}
+
+namespace {
+
+/** Select columns read by readProcessGroup; groups saved before measured counts read as coverage unknown. */
+[[nodiscard]] std::string processGroupQuery(sqlite3* db, const std::string& table, const char* owner) {
+    const std::string measured = hasColumn(db, table, "measured_process_count") ? "measured_process_count" : "NULL";
+    return "SELECT group_name,cpu_percent,working_set_bytes,private_bytes,process_count," + measured +
+        " FROM " + table + " WHERE " + owner + "=?1 ORDER BY group_order";
+}
+
+/** Read one page of ticks without writing, so it serves both the owner and read-only connections. */
+[[nodiscard]] std::vector<StoredTick> readStoredTicks(sqlite3* db_,
     Clock::time_point from, Clock::time_point to,
-    std::int64_t afterUtcMilliseconds, std::int64_t afterId, std::int64_t limit) const {
+    std::int64_t afterUtcMilliseconds, std::int64_t afterId, std::int64_t limit) {
     std::vector<StoredTick> output;
     Statement ticks(db_, "SELECT id,utc_ms,system_utc_ms,cpu_percent,memory_used_bytes,"
         "memory_available_bytes,process_utc_ms FROM ticks WHERE utc_ms>=?1 AND utc_ms<?2 "
@@ -436,8 +466,7 @@ std::vector<StoredTick> SQLiteStore::readTicks(
     ticks.bind(3, afterUtcMilliseconds);
     ticks.bind(4, afterId);
     ticks.bind(5, limit);
-    Statement tickGroups(db_, "SELECT " PROCESS_GROUP_COLUMNS " "
-        "FROM tick_process_groups WHERE tick_id=?1 ORDER BY group_order");
+    Statement tickGroups(db_, processGroupQuery(db_, "tick_process_groups", "tick_id").c_str());
     std::unique_ptr<Statement> legacyProcesses;
     if (scalar(db_, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='process_samples'") != 0) {
         legacyProcesses = std::make_unique<Statement>(db_,
@@ -447,8 +476,7 @@ std::vector<StoredTick> SQLiteStore::readTicks(
     Statement anomalies(db_, "SELECT id,event_type,state,value,occurred_utc_ms,observed_utc_ms "
         "FROM anomalies WHERE tick_id=?1 ORDER BY id");
     Statement context(db_, "SELECT sampled_utc_ms FROM anomaly_process_context WHERE anomaly_id=?1");
-    Statement groups(db_, "SELECT " PROCESS_GROUP_COLUMNS " "
-        "FROM anomaly_process_groups WHERE anomaly_id=?1 ORDER BY group_order");
+    Statement groups(db_, processGroupQuery(db_, "anomaly_process_groups", "anomaly_id").c_str());
     while (ticks.stepRow()) {
         StoredTick tick;
         tick.id = sqlite3_column_int64(ticks.get(), 0);
@@ -512,6 +540,47 @@ std::vector<StoredTick> SQLiteStore::readTicks(
         output.push_back(std::move(tick));
     }
     return output;
+}
+
+}  // namespace
+
+std::vector<StoredTick> SQLiteStore::readTicks(
+    Clock::time_point from, Clock::time_point to,
+    std::int64_t afterUtcMilliseconds, std::int64_t afterId, std::int64_t limit) const {
+    return readStoredTicks(db_, from, to, afterUtcMilliseconds, afterId, limit);
+}
+
+SQLiteReader::SQLiteReader(const std::filesystem::path& path) {
+    // Read-only: no file creation, schema migration, vacuum, or write of any kind.
+    if (sqlite3_open_v2(text::toUtf8(path.wstring()).c_str(), &db_, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+        const int code = db_ != nullptr ? sqlite3_errcode(db_) : SQLITE_NOMEM;
+        const std::string detail = db_ != nullptr ? sqlite3_errmsg(db_) : "open failed";
+        sqlite3_close(db_);
+        db_ = nullptr;
+        throw SQLiteError(code, "Open SQLite database read-only: " + detail);
+    }
+    try {
+        execute(db_, "PRAGMA busy_timeout=5000;");
+        if (scalar(db_, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='metadata'") != 0) {
+            Statement readId(db_, "SELECT value FROM metadata WHERE key='store_id'");
+            if (readId.stepRow()) storeId_ = reinterpret_cast<const char*>(sqlite3_column_text(readId.get(), 0));
+        }
+        if (storeId_.empty()) {
+            throw SQLiteError(SQLITE_ERROR, "The Sentinel database has no store id; start Sentinel once first");
+        }
+    } catch (...) {
+        sqlite3_close(db_);
+        db_ = nullptr;
+        throw;
+    }
+}
+
+SQLiteReader::~SQLiteReader() { sqlite3_close(db_); }
+
+std::vector<StoredTick> SQLiteReader::readTicks(
+    Clock::time_point from, Clock::time_point to,
+    std::int64_t afterUtcMilliseconds, std::int64_t afterId, std::int64_t limit) const {
+    return readStoredTicks(db_, from, to, afterUtcMilliseconds, afterId, limit);
 }
 
 void RetentionManager::apply(Clock::time_point now) {
