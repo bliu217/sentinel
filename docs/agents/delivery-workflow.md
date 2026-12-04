@@ -4,9 +4,17 @@
 
 - Default to one short-lived branch and PR per implementation ticket, for example
   `issue/8-diagnostic-retention`, based on the current `main`.
-- When several tickets must land together, use one integration branch and PR for
-  the spec. Identify every included ticket and assess each one's acceptance
-  criteria separately.
+- Use this even when the tickets belong to one spec. Branch from `main` after the
+  ticket's blockers have merged. If a ticket must start before a blocker merges,
+  stack its branch on the blocker's branch and retarget it to `main` once the
+  blocker lands.
+- Use one branch and PR for several tickets only when they cannot land
+  separately without breaking `main`. Identify every included ticket and assess
+  each one's acceptance criteria separately.
+- A PR merges only after an explicit review of spec compliance and coding
+  standards, and the user's approval. Address review findings on the same branch
+  before merging.
+- Squash-merge ticket PRs so each ticket lands on `main` as one commit.
 - Keep `main` as the reviewed, passing integration point. Land implementation
   through PRs unless the user explicitly requests a direct commit.
 
