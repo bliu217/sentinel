@@ -7,6 +7,7 @@ add_library(sentinel_engine STATIC
     src/paths.cpp
     src/telemetry/system_collector.cpp
     src/telemetry/process_collector.cpp
+    src/telemetry/system_process_list.cpp
     src/telemetry/process_tracker.cpp
     src/telemetry/process_aggregator.cpp
     src/storage/sqlite_store.cpp
@@ -14,10 +15,11 @@ add_library(sentinel_engine STATIC
     src/attribution/anomaly_event.cpp
     src/detection/anomaly_detector.cpp
 )
-target_include_directories(sentinel_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(sentinel_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(sentinel_engine PUBLIC sentinel_text sentinel_sqlite nlohmann_json::nlohmann_json)
 if(WIN32)
-    target_link_libraries(sentinel_engine PUBLIC Psapi Shell32 Ole32 Advapi32)
+    target_link_libraries(sentinel_engine PUBLIC ntdll Shell32 Ole32 Advapi32)
 endif()
 
 # The reusable client has no SQLite/collector dependency.

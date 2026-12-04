@@ -23,7 +23,9 @@ std::wstring processGroupName(const std::wstring& imageName) {
     if (normalized == L"cursor.exe") {
         return L"Cursor";
     }
-    if (normalized == L"vmmemwsl.exe" || normalized == L"vmmem.exe") {
+    // The system process list names the WSL virtual machine host without an extension.
+    if (normalized == L"vmmemwsl" || normalized == L"vmmemwsl.exe" || normalized == L"vmmem" ||
+        normalized == L"vmmem.exe") {
         return L"WSL";
     }
     return normalized;
@@ -32,27 +34,23 @@ std::wstring processGroupName(const std::wstring& imageName) {
 ProcessGroupSnapshot aggregateProcesses(const ProcessSnapshot& snapshot) {
     ProcessGroupSnapshot result{.time = snapshot.time};
     std::unordered_map<std::wstring, std::size_t> indexes;
-    std::unordered_set<std::wstring> incompleteCpu;
     for (const ProcessSample& process : snapshot.processes) {
         const std::wstring name = processGroupName(process.imageName);
         const auto [position, inserted] = indexes.try_emplace(name, result.groups.size());
         if (inserted) {
-            result.groups.push_back(ProcessGroup{.name = name});
+            result.groups.push_back(ProcessGroup{.name = name, .measuredProcessCount = 0});
         }
         ProcessGroup& group = result.groups[position->second];
         if (process.cpuUsagePercent.has_value()) {
             group.cpuUsagePercent = group.cpuUsagePercent.value_or(0.0) + *process.cpuUsagePercent;
-        } else {
-            incompleteCpu.insert(name);
+            ++*group.measuredProcessCount;
         }
         group.workingSetBytes += process.workingSetBytes;
         group.privateBytes += process.privateBytes;
         ++group.processCount;
     }
     for (ProcessGroup& group : result.groups) {
-        if (incompleteCpu.contains(group.name)) {
-            group.cpuUsagePercent.reset();
-        } else if (group.cpuUsagePercent) {
+        if (group.cpuUsagePercent) {
             group.cpuUsagePercent = std::clamp(*group.cpuUsagePercent, 0.0, 100.0);
         }
     }

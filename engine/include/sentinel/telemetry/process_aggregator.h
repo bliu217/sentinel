@@ -12,10 +12,13 @@ namespace sentinel::telemetry {
 
 struct ProcessGroup {
     std::wstring name;
+    /** Clamped sum over measured members; unavailable only when no member was measured. */
     std::optional<double> cpuUsagePercent;
     std::uint64_t workingSetBytes{};
     std::uint64_t privateBytes{};
     std::size_t processCount{};
+    /** Members with a CPU measurement on this pass; unknown for history saved before it was recorded. */
+    std::optional<std::size_t> measuredProcessCount;
 };
 
 struct ProcessGroupSnapshot {

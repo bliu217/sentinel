@@ -1,6 +1,6 @@
 # Tests
 
-Tests cover the pure telemetry math, storage, anomaly detection, process grouping, text encoding, and the monitoring owner and client. One smoke test checks that the Windows process collector can sample its own process.
+Tests cover the pure telemetry math, storage, anomaly detection, process grouping, text encoding, and the monitoring owner and client. Real-Windows smoke tests check that the process collector samples its own process with the same creation time as `GetProcessTimes`, reads substantially every running process without elevation, and reports the WSL virtual machine host as the WSL group when it runs (skipped otherwise).
 
 Framework: **GoogleTest** (v1.15.2 via CMake FetchContent) plus **CTest**. The test binary is `sentinel_tests`; it starts the helper executables `sentinel_test_owner`, `sentinel_test_cli`, and `sentinel` from the same build directory.
 
@@ -10,9 +10,9 @@ Framework: **GoogleTest** (v1.15.2 via CMake FetchContent) plus **CTest**. The t
 | --- | --- |
 | `cpu_math_test.cpp` | `fileTimeToU64` dword packing; CPU % for idle-only, busy-only, mixed load, zero delta, backwards counters, idle exceeding total |
 | `anomaly_detector_test.cpp` | CPU/memory episode confirmation, threshold boundaries, simultaneous anomalies, and sampling-delay detection |
-| `persistence_test.cpp` | SQLite restart, selected process-group persistence, legacy PID reads, retention, size cap, archive filtering, deduplication, and interrupted-append recovery |
+| `persistence_test.cpp` | SQLite restart, selected process-group persistence, measured-member counts and their upgrade to coverage unknown, legacy PID reads, retention, size cap, archive filtering, deduplication, and interrupted-append recovery |
 | `event_attribution_test.cpp` | CPU events with Cursor/WSL context, missing process snapshots, and selected-group retention |
-| `process_telemetry_test.cpp` | Configuration validation, process CPU math and invalid deltas, first-sample baselines, PID reuse, disappearance, Cursor/WSL grouping, and top-group selection |
+| `process_telemetry_test.cpp` | Configuration validation, system process list decoding (idle process, malformed entries), real-Windows collector smoke tests, process CPU math and invalid deltas, first-sample baselines, PID reuse, disappearance, Cursor/WSL grouping, partial group CPU with measured-member counts, and top-group selection |
 | `text_encoding_test.cpp` | UTF-8/UTF-16 round trips, empty text, and rejection of invalid UTF-8 and unpaired surrogates |
 | `monitoring_test.cpp` | The monitoring owner and shared client; see below |
 | `monitoring_test_owner.cpp` | `sentinel_test_owner`: a separate-process owner, plus helpers that send Ctrl+C to or close another process's console |

@@ -103,7 +103,9 @@ private:
             {"cpu_percent", group.cpuUsagePercent ? Json(*group.cpuUsagePercent) : Json(nullptr)},
             {"working_set_bytes", group.workingSetBytes},
             {"private_bytes", group.privateBytes},
-            {"process_count", group.processCount}});
+            {"process_count", group.processCount},
+            {"measured_process_count", group.measuredProcessCount ?
+                Json(*group.measuredProcessCount) : Json(nullptr)}});
     }
     return groups;
 }

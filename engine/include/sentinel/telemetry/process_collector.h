@@ -4,8 +4,10 @@
 #include "sentinel/telemetry/process_tracker.h"
 #include "sentinel/telemetry/collection_result.h"
 
+#include <cstdint>
 #include <mutex>
 #include <optional>
+#include <vector>
 
 namespace sentinel::telemetry {
 
@@ -18,6 +20,8 @@ public:
 private:
     std::mutex mutex_;
     ProcessTracker tracker_;
+    /** Reused system process list buffer, so a steady pass allocates nothing for the read. */
+    std::vector<std::uint64_t> listBuffer_;
 };
 
 }  // namespace sentinel::telemetry

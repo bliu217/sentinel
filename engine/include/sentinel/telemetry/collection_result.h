@@ -6,7 +6,7 @@
 
 namespace sentinel::telemetry {
 
-enum class CollectionOperation { None, GetSystemTimes, GlobalMemoryStatusEx, EnumerateProcesses };
+enum class CollectionOperation { None, GetSystemTimes, GlobalMemoryStatusEx, ReadProcessList };
 
 /** Source-level evidence; per-process exclusions are summarized once per pass. */
 struct CollectionReport {

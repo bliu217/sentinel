@@ -238,6 +238,75 @@ TEST(SQLiteStore, ReadsLegacyPidRowsAsSelectedGroups) {
     EXPECT_EQ(ticks[0].processContext->groups[0].processCount, 2u);
 }
 
+TEST(SQLiteStore, MeasuredMemberCountsSurviveSaveAndReopen) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::telemetry::ProcessGroupSnapshot groups;
+    groups.time.utc = at(12);
+    groups.groups = {{.name = L"Cursor", .cpuUsagePercent = 38.0, .workingSetBytes = 3000,
+        .privateBytes = 2000, .processCount = 3, .measuredProcessCount = 2}};
+    auto anomaly = event(12, 10);
+    anomaly.processContext = sentinel::attribution::ProcessContext{.sampledAt = groups.time, .groups = groups.groups};
+    {
+        sentinel::storage::SQLiteStore store(database);
+        store.writeTick(at(12), system(12), groups, {anomaly});
+    }
+
+    sentinel::storage::SQLiteStore reopened(database);
+    const auto ticks = reopened.readTicks(at(12), at(13));
+    ASSERT_EQ(ticks.size(), 1u);
+    ASSERT_TRUE(ticks[0].processContext);
+    ASSERT_EQ(ticks[0].processContext->groups.size(), 1u);
+    EXPECT_EQ(ticks[0].processContext->groups[0].processCount, 3u);
+    EXPECT_EQ(ticks[0].processContext->groups[0].measuredProcessCount, 2u);
+    ASSERT_EQ(ticks[0].anomalies.size(), 1u);
+    ASSERT_TRUE(ticks[0].anomalies[0].processContext);
+    EXPECT_EQ(ticks[0].anomalies[0].processContext->groups[0].measuredProcessCount, 2u);
+}
+
+TEST(SQLiteStore, GroupsSavedBeforeMeasuredCountsReadAsCoverageUnknown) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open16(database.c_str(), &db), SQLITE_OK);
+    // The process group tables as they were before measured-member counts were recorded.
+    ASSERT_EQ(sqlite3_exec(db,
+        "CREATE TABLE ticks (id INTEGER PRIMARY KEY AUTOINCREMENT, utc_ms INTEGER NOT NULL,"
+        "system_utc_ms INTEGER, cpu_percent REAL, memory_used_bytes INTEGER,"
+        "memory_available_bytes INTEGER, process_utc_ms INTEGER, replay_identity TEXT);"
+        "CREATE TABLE tick_process_groups (tick_id INTEGER NOT NULL REFERENCES ticks(id) ON DELETE CASCADE,"
+        "group_order INTEGER NOT NULL, group_name TEXT NOT NULL, cpu_percent REAL,"
+        "working_set_bytes INTEGER NOT NULL, private_bytes INTEGER NOT NULL,"
+        "process_count INTEGER NOT NULL, PRIMARY KEY(tick_id,group_order));"
+        "CREATE TABLE anomalies (id INTEGER PRIMARY KEY AUTOINCREMENT, tick_id INTEGER NOT NULL "
+        "REFERENCES ticks(id) ON DELETE CASCADE, event_type INTEGER NOT NULL, state INTEGER NOT NULL,"
+        "value REAL NOT NULL, occurred_utc_ms INTEGER NOT NULL, observed_utc_ms INTEGER NOT NULL);"
+        "CREATE TABLE anomaly_process_context (anomaly_id INTEGER PRIMARY KEY REFERENCES anomalies(id) "
+        "ON DELETE CASCADE, sampled_utc_ms INTEGER NOT NULL);"
+        "CREATE TABLE anomaly_process_groups (anomaly_id INTEGER NOT NULL REFERENCES anomalies(id) "
+        "ON DELETE CASCADE, group_order INTEGER NOT NULL, group_name TEXT NOT NULL, cpu_percent REAL,"
+        "working_set_bytes INTEGER NOT NULL, private_bytes INTEGER NOT NULL,"
+        "process_count INTEGER NOT NULL, PRIMARY KEY(anomaly_id,group_order));"
+        "INSERT INTO ticks(utc_ms,process_utc_ms) VALUES(12000,12000);"
+        "INSERT INTO tick_process_groups VALUES(1,0,'Cursor',38,3000,2000,3);"
+        "INSERT INTO anomalies VALUES(1,1,0,0,97.2,10000,12000);"
+        "INSERT INTO anomaly_process_context VALUES(1,11000);"
+        "INSERT INTO anomaly_process_groups VALUES(1,0,'Cursor',38,3000,2000,3);",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+    sqlite3_close(db);
+
+    sentinel::storage::SQLiteStore upgraded(database);
+    const auto ticks = upgraded.readTicks(at(12), at(13));
+    ASSERT_EQ(ticks.size(), 1u);
+    ASSERT_TRUE(ticks[0].processContext);
+    ASSERT_EQ(ticks[0].processContext->groups.size(), 1u);
+    EXPECT_EQ(ticks[0].processContext->groups[0].processCount, 3u);
+    EXPECT_FALSE(ticks[0].processContext->groups[0].measuredProcessCount.has_value());
+    ASSERT_EQ(ticks[0].anomalies.size(), 1u);
+    ASSERT_TRUE(ticks[0].anomalies[0].processContext);
+    EXPECT_FALSE(ticks[0].anomalies[0].processContext->groups[0].measuredProcessCount.has_value());
+}
+
 TEST(SQLiteStore, PersistsAnomalyContextIndependentlyOfTickProcessGroups) {
     TemporaryDirectory directory;
     const auto database = directory.path / "sentinel.db";

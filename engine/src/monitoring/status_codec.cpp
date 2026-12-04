@@ -86,7 +86,8 @@ void to_json(Json& json, const SavedSnapshot& value) {
         for (const telemetry::ProcessGroup& group : value.processes->groups) {
             groups.push_back({{"name", text::toUtf8(group.name)}, {"cpuUsagePercent", encodeOptional(group.cpuUsagePercent)},
                 {"workingSetBytes", group.workingSetBytes}, {"privateBytes", group.privateBytes},
-                {"processCount", group.processCount}});
+                {"processCount", group.processCount},
+                {"measuredProcessCount", encodeOptional(group.measuredProcessCount)}});
         }
         json["processes"] = {{"utcMs", millis(value.processes->time.utc)}, {"groups", std::move(groups)}};
     }
@@ -115,6 +116,9 @@ void from_json(const Json& json, SavedSnapshot& value) {
             group.at("workingSetBytes").get_to(item.workingSetBytes);
             group.at("privateBytes").get_to(item.privateBytes);
             group.at("processCount").get_to(item.processCount);
+            if (const auto measured = group.find("measuredProcessCount"); measured != group.end()) {
+                decodeOptional(*measured, item.measuredProcessCount);
+            }
             value.processes->groups.push_back(std::move(item));
         }
     }

@@ -43,7 +43,7 @@ constexpr std::chrono::seconds RECOVERY_DELAYS[]{std::chrono::seconds(1),
     switch (operation) {
     case telemetry::CollectionOperation::GetSystemTimes: return "GetSystemTimes";
     case telemetry::CollectionOperation::GlobalMemoryStatusEx: return "GlobalMemoryStatusEx";
-    case telemetry::CollectionOperation::EnumerateProcesses: return "EnumProcesses";
+    case telemetry::CollectionOperation::ReadProcessList: return "NtQuerySystemInformation";
     default: return "collect";
     }
 }

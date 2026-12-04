@@ -1,17 +1,26 @@
 #include "sentinel/monitoring_config.h"
 #include "sentinel/telemetry/process_aggregator.h"
+#include "sentinel/telemetry/cpu_math.h"
 #include "sentinel/telemetry/process_collector.h"
 #include "sentinel/telemetry/process_math.h"
 #include "sentinel/telemetry/process_tracker.h"
+#include "telemetry/system_process_list.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
 #include <gtest/gtest.h>
 #include <windows.h>
+#include <winternl.h>
+#include <psapi.h>
+#include <tlhelp32.h>
 
 using sentinel::telemetry::ProcessCollector;
 using sentinel::telemetry::ProcessGroup;
@@ -69,7 +78,110 @@ ProcessSample process(
     };
 }
 
+struct ListedProcess {
+    std::uintptr_t processId{};
+    std::wstring imageName;
+    std::uint64_t created{};
+    std::uint64_t userTime{};
+    std::uint64_t kernelTime{};
+    std::size_t workingSet{};
+    std::size_t privateBytes{};
+};
+
+/** Lay out entries the way NtQuerySystemInformation(SystemProcessInformation) returns them. */
+class ProcessListBuffer {
+public:
+    explicit ProcessListBuffer(const std::vector<ListedProcess>& processes) {
+        std::size_t total = 0;
+        for (const ListedProcess& process : processes) total += entrySize(process);
+        storage_.resize((total + 7) / 8);
+        auto* base = reinterpret_cast<std::byte*>(storage_.data());
+        std::size_t offset = 0;
+        for (std::size_t index = 0; index < processes.size(); ++index) {
+            const ListedProcess& process = processes[index];
+            std::byte* entry = base + offset;
+            auto* info = reinterpret_cast<SYSTEM_PROCESS_INFORMATION*>(entry);
+            const std::size_t size = entrySize(process);
+            info->NextEntryOffset = index + 1 == processes.size() ? 0 : static_cast<ULONG>(size);
+            // Published layout: CreateTime, UserTime, KernelTime at entry offsets 32, 40, 48.
+            std::memcpy(entry + 32, &process.created, sizeof(std::uint64_t));
+            std::memcpy(entry + 40, &process.userTime, sizeof(std::uint64_t));
+            std::memcpy(entry + 48, &process.kernelTime, sizeof(std::uint64_t));
+            info->UniqueProcessId = reinterpret_cast<HANDLE>(process.processId);
+            info->WorkingSetSize = process.workingSet;
+            info->PagefileUsage = process.privateBytes;
+            auto* name = reinterpret_cast<wchar_t*>(entry + sizeof(SYSTEM_PROCESS_INFORMATION));
+            std::memcpy(name, process.imageName.data(), process.imageName.size() * sizeof(wchar_t));
+            info->ImageName.Length = static_cast<USHORT>(process.imageName.size() * sizeof(wchar_t));
+            info->ImageName.MaximumLength = info->ImageName.Length;
+            info->ImageName.Buffer = process.imageName.empty() ? nullptr : name;
+            offset += size;
+        }
+        size_ = total;
+    }
+
+    [[nodiscard]] std::span<const std::byte> bytes() const {
+        return {reinterpret_cast<const std::byte*>(storage_.data()), size_};
+    }
+    [[nodiscard]] SYSTEM_PROCESS_INFORMATION& entry(std::size_t byteOffset) {
+        return *reinterpret_cast<SYSTEM_PROCESS_INFORMATION*>(reinterpret_cast<std::byte*>(storage_.data()) + byteOffset);
+    }
+    [[nodiscard]] static std::size_t entrySize(const ListedProcess& process) {
+        return (sizeof(SYSTEM_PROCESS_INFORMATION) + process.imageName.size() * sizeof(wchar_t) + 7) / 8 * 8;
+    }
+
+private:
+    std::vector<std::uint64_t> storage_;
+    std::size_t size_{};
+};
+
 }  // namespace
+
+TEST(SystemProcessList, ReadsEveryListedProcessExceptTheIdleProcess) {
+    const ProcessListBuffer buffer({
+        {.processId = 0, .imageName = L""},
+        {.processId = 4, .imageName = L"System", .created = 11, .userTime = 0, .kernelTime = 900,
+            .workingSet = 4096, .privateBytes = 2048},
+        {.processId = 9120, .imageName = L"VmmemWSL", .created = 133000000000000000ull,
+            .userTime = 700, .kernelTime = 300, .workingSet = 8ull << 30, .privateBytes = 1ull << 20},
+    });
+
+    const auto list = sentinel::telemetry::parseSystemProcessList(buffer.bytes());
+
+    EXPECT_EQ(list.unreadable, 0u);
+    ASSERT_EQ(list.processes.size(), 2u);
+    EXPECT_EQ(list.processes[0].identity, (ProcessIdentity{4, 11}));
+    EXPECT_EQ(list.processes[0].imageName, L"System");
+    EXPECT_EQ(list.processes[0].cpuTime, 900u);
+    EXPECT_EQ(list.processes[0].workingSetBytes, 4096u);
+    EXPECT_EQ(list.processes[0].privateBytes, 2048u);
+    EXPECT_EQ(list.processes[1].identity, (ProcessIdentity{9120, 133000000000000000ull}));
+    EXPECT_EQ(list.processes[1].imageName, L"VmmemWSL");
+    EXPECT_EQ(list.processes[1].cpuTime, 1000u);
+    EXPECT_EQ(list.processes[1].workingSetBytes, 8ull << 30);
+    EXPECT_EQ(list.processes[1].privateBytes, 1ull << 20);
+}
+
+TEST(SystemProcessList, CountsMalformedEntriesAsUnreadableInsteadOfReadingOutsideTheList) {
+    const std::vector<ListedProcess> processes{
+        {.processId = 10, .imageName = L"good.exe"},
+        {.processId = 11, .imageName = L"stray.exe"},
+        {.processId = 12, .imageName = L"cut.exe"},
+    };
+    ProcessListBuffer buffer(processes);
+    const std::size_t second = ProcessListBuffer::entrySize(processes[0]);
+    const std::size_t third = second + ProcessListBuffer::entrySize(processes[1]);
+    static const wchar_t outside[] = L"outside.exe";
+    buffer.entry(second).ImageName.Buffer = const_cast<wchar_t*>(outside);
+    buffer.entry(third).NextEntryOffset = 0x7fff0000;
+
+    const auto list = sentinel::telemetry::parseSystemProcessList(buffer.bytes());
+
+    ASSERT_EQ(list.processes.size(), 2u);
+    EXPECT_EQ(list.processes[0].imageName, L"good.exe");
+    EXPECT_EQ(list.processes[1].imageName, L"cut.exe");
+    EXPECT_EQ(list.unreadable, 1u);
+}
 
 TEST(ProcessCpuMath, DistinguishesZeroUsageFromInvalidDeltas) {
     EXPECT_EQ(processCpuUsagePercent(10, 48, 100, 200), 38.0);
@@ -103,6 +215,14 @@ TEST(ProcessCollector, SamplesItsOwnProcessAcrossTwoTicks) {
     EXPECT_EQ(firstSelf->imageName, fullPath.substr(
         separator == std::wstring_view::npos ? 0 : separator + 1));
 
+    FILETIME created{};
+    FILETIME exited{};
+    FILETIME kernel{};
+    FILETIME user{};
+    ASSERT_NE(GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user), 0);
+    EXPECT_EQ(firstSelf->identity.creationTime,
+        sentinel::telemetry::fileTimeToU64(created.dwHighDateTime, created.dwLowDateTime));
+
     Sleep(20);
     const auto second = collector.collect();
     ASSERT_TRUE(second.has_value());
@@ -112,6 +232,42 @@ TEST(ProcessCollector, SamplesItsOwnProcessAcrossTwoTicks) {
     EXPECT_TRUE(secondSelf->cpuUsagePercent.has_value());
     EXPECT_GT(secondSelf->workingSetBytes, 0u);
     EXPECT_GT(second->time.utc.time_since_epoch().count(), 0);
+}
+
+TEST(ProcessCollector, ReadsSubstantiallyAllRunningProcessesWithoutElevation) {
+    std::vector<DWORD> processIds(4096);
+    DWORD bytes{};
+    ASSERT_NE(EnumProcesses(processIds.data(), static_cast<DWORD>(processIds.size() * sizeof(DWORD)), &bytes), 0);
+    const auto runningExceptIdle = static_cast<double>(bytes / sizeof(DWORD) - 1);
+
+    ProcessCollector collector;
+    const auto result = collector.collectDetailed();
+
+    ASSERT_TRUE(result.sample.has_value());
+    EXPECT_EQ(result.report.operation, sentinel::telemetry::CollectionOperation::None);
+    EXPECT_EQ(result.report.skipped, 0u);
+    EXPECT_EQ(result.report.read, result.sample->processes.size());
+    EXPECT_NEAR(static_cast<double>(result.report.read), runningExceptIdle, runningExceptIdle * 0.05);
+}
+
+TEST(ProcessCollector, ReportsTheWslHostAsTheWslGroupWhenItRuns) {
+    bool wslHostRunning = false;
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    ASSERT_NE(snapshot, INVALID_HANDLE_VALUE);
+    PROCESSENTRY32W entry{.dwSize = sizeof(PROCESSENTRY32W)};
+    for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
+        if (_wcsnicmp(entry.szExeFile, L"vmmem", 5) == 0) wslHostRunning = true;
+    }
+    CloseHandle(snapshot);
+    if (!wslHostRunning) GTEST_SKIP() << "The WSL virtual machine host is not running";
+
+    ProcessCollector collector;
+    const auto sample = collector.collect();
+    ASSERT_TRUE(sample.has_value());
+    const auto grouped = aggregateProcesses(*sample);
+    EXPECT_TRUE(std::any_of(grouped.groups.begin(), grouped.groups.end(), [](const ProcessGroup& group) {
+        return group.name == L"WSL";
+    }));
 }
 
 TEST(ProcessTracker, NewProcessNeedsBaselineAndPidReuseStartsNewBaseline) {
@@ -166,6 +322,7 @@ TEST(ProcessAggregator, GroupsCursorAndWslWithoutLosingOtherProcesses) {
         process(3, L"VmmemWSL.exe", 4.0, 4096),
         process(4, L"vmmem.exe", 1.0, 1024),
         process(5, L"Other.exe", 2.0, 512),
+        process(6, L"vmmemWSL", 0.5, 512),
     };
 
     const auto grouped = aggregateProcesses(snapshot);
@@ -175,23 +332,55 @@ TEST(ProcessAggregator, GroupsCursorAndWslWithoutLosingOtherProcesses) {
     EXPECT_DOUBLE_EQ(*grouped.groups[0].cpuUsagePercent, 38.0);
     EXPECT_EQ(grouped.groups[0].workingSetBytes, 3072u);
     EXPECT_EQ(grouped.groups[1].name, L"WSL");
-    EXPECT_DOUBLE_EQ(*grouped.groups[1].cpuUsagePercent, 5.0);
-    EXPECT_EQ(grouped.groups[1].workingSetBytes, 5120u);
+    EXPECT_DOUBLE_EQ(*grouped.groups[1].cpuUsagePercent, 5.5);
+    EXPECT_EQ(grouped.groups[1].workingSetBytes, 5632u);
+    EXPECT_EQ(grouped.groups[1].processCount, 3u);
     EXPECT_EQ(grouped.groups[2].name, L"other.exe");
 }
 
-TEST(ProcessAggregator, MixedCpuBaselinesDoNotUnderreportAnApplication) {
+TEST(ProcessAggregator, NewMemberLeavesGroupCpuAsTheMeasuredSum) {
     ProcessSnapshot snapshot;
     snapshot.processes = {
         process(1, L"Cursor.exe", 20.0, 1024),
-        process(2, L"Cursor.exe", 0.0, 2048),
+        process(2, L"Cursor.exe", 18.0, 2048),
+        process(3, L"Cursor.exe", 0.0, 512),
     };
+    snapshot.processes[2].cpuUsagePercent.reset();
+
+    const auto grouped = aggregateProcesses(snapshot);
+    ASSERT_EQ(grouped.groups.size(), 1u);
+    ASSERT_TRUE(grouped.groups[0].cpuUsagePercent.has_value());
+    EXPECT_DOUBLE_EQ(*grouped.groups[0].cpuUsagePercent, 38.0);
+    EXPECT_EQ(grouped.groups[0].processCount, 3u);
+    EXPECT_EQ(grouped.groups[0].measuredProcessCount, 2u);
+    EXPECT_EQ(grouped.groups[0].workingSetBytes, 3584u);
+}
+
+TEST(ProcessAggregator, GroupWithNoMeasuredMemberHasNoCpu) {
+    ProcessSnapshot snapshot;
+    snapshot.processes = {process(1, L"VmmemWSL.exe", 0.0, 4096), process(2, L"vmmem.exe", 0.0, 1024)};
+    snapshot.processes[0].cpuUsagePercent.reset();
     snapshot.processes[1].cpuUsagePercent.reset();
 
     const auto grouped = aggregateProcesses(snapshot);
     ASSERT_EQ(grouped.groups.size(), 1u);
     EXPECT_FALSE(grouped.groups[0].cpuUsagePercent.has_value());
-    EXPECT_EQ(grouped.groups[0].workingSetBytes, 3072u);
+    EXPECT_EQ(grouped.groups[0].processCount, 2u);
+    EXPECT_EQ(grouped.groups[0].measuredProcessCount, 0u);
+}
+
+TEST(ProcessAggregator, TopByCpuSelectionUsesPartialGroupCpu) {
+    ProcessSnapshot snapshot;
+    snapshot.processes = {
+        process(1, L"Cursor.exe", 30.0, 1),
+        process(2, L"Cursor.exe", 0.0, 1),
+        process(3, L"busy.exe", 10.0, 1),
+    };
+    snapshot.processes[1].cpuUsagePercent.reset();
+
+    const auto selected = selectProcessGroups(aggregateProcesses(snapshot), 1, {});
+    ASSERT_EQ(selected.groups.size(), 1u);
+    EXPECT_EQ(selected.groups[0].name, L"Cursor");
 }
 
 TEST(ProcessAggregator, RetainsPinnedGroupsAndTopCpuAndMemory) {

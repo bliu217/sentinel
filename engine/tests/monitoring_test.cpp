@@ -175,7 +175,7 @@ TEST_F(MonitoringTest, SourceWarmupFailureAndRecoveryRemainDistinctFromSavedData
     EXPECT_EQ(recovered.health.processes.report.skipped, 2u);
     ASSERT_TRUE(recovered.snapshot->processes);
     pass.processes.sample.reset();
-    pass.processes.report.operation = sentinel::telemetry::CollectionOperation::EnumerateProcesses;
+    pass.processes.report.operation = sentinel::telemetry::CollectionOperation::ReadProcessList;
     now += 1s;
     monitor.poll();
     EXPECT_FALSE(client.read().snapshot->processes);
@@ -291,7 +291,7 @@ TEST_F(MonitoringTest, RecoveryWithoutSavableCollectionExhaustsBudgetAndKeepsHea
     hasWriteFailure = false;
     pass.system.sample.reset();
     pass.system.report.operation = sentinel::telemetry::CollectionOperation::GetSystemTimes;
-    pass.processes.report.operation = sentinel::telemetry::CollectionOperation::EnumerateProcesses;
+    pass.processes.report.operation = sentinel::telemetry::CollectionOperation::ReadProcessList;
     now += 1s;
     monitor.poll();
     const auto first = client.read();
@@ -797,6 +797,41 @@ TEST_F(MonitoringTest, RealStatusCommandsReadOwnerAndDuplicateStartIsRejected) {
     now += 1s;
     monitor.poll();
     EXPECT_EQ(MonitoringClient().read().snapshot->sequence, 2u);
+}
+
+TEST_F(MonitoringTest, StatusReportsMeasuredMembersOfEachProcessGroup) {
+    // A new Cursor helper has no CPU measurement yet; the group still reports its measured member.
+    pass.processes.sample.emplace();
+    pass.processes.sample->processes = {
+        {.identity = {42, 100}, .imageName = L"Cursor.exe", .cpuUsagePercent = 10, .workingSetBytes = 1000},
+        {.identity = {43, 200}, .imageName = L"Cursor.exe", .cpuUsagePercent = std::nullopt, .workingSetBytes = 500}};
+    std::unique_ptr<MonitoringOwner> owner;
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    try { owner = std::make_unique<MonitoringOwner>([&] { return monitor.read(); }); }
+    catch (const std::runtime_error&) { GTEST_SKIP() << "A monitoring owner already exists"; }
+    monitor.poll();
+
+    const auto status = MonitoringClient().read();
+    ASSERT_TRUE(status.snapshot);
+    ASSERT_TRUE(status.snapshot->processes);
+    ASSERT_EQ(status.snapshot->processes->groups.size(), 1u);
+    const auto& cursor = status.snapshot->processes->groups[0];
+    EXPECT_EQ(cursor.name, L"Cursor");
+    ASSERT_TRUE(cursor.cpuUsagePercent);
+    EXPECT_DOUBLE_EQ(*cursor.cpuUsagePercent, 10.0);
+    EXPECT_EQ(cursor.processCount, 2u);
+    EXPECT_EQ(cursor.measuredProcessCount, 1u);
+
+    const auto output = directory / "status.json";
+    ChildProcess command(L"cmd.exe /d /c \"" + quote(executableDirectory() / "sentinel.exe") +
+        L" status > " + quote(output) + L"\"");
+    ASSERT_EQ(command.wait(), 0u);
+    std::ifstream printed(output);
+    const auto json = nlohmann::json::parse(printed);
+    const auto& group = json.at("snapshot").at("processes").at("groups").at(0);
+    EXPECT_EQ(group.at("name"), "Cursor");
+    EXPECT_EQ(group.at("processCount"), 2);
+    EXPECT_EQ(group.at("measuredProcessCount"), 1);
 }
 
 TEST_F(MonitoringTest, RealStatusCommandsReadDuringRecoveryAndAfterBudgetExhaustion) {
