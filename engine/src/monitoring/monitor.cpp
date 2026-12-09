@@ -57,9 +57,11 @@ public:
         return {system_.collectDetailed(), processes_.collectDetailed()};
     }
     [[nodiscard]] storage::WriteResult save(const detail::PendingTick& tick) override {
-        return database_.saveTick(tick.identity, tick.utc, tick.system, tick.processes, tick.anomalies);
+        return database_.saveTick(tick.identity, tick.utc, tick.system, tick.processes, tick.anomalies, tick.gap);
     }
     void applyRetention(UtcClock::time_point now) override { retention_.apply(now); }
+    void recordOwnerStart(UtcClock::time_point now) override { database_.recordOwnerStart(now); }
+    void recordCleanStop(UtcClock::time_point now) override { database_.recordCleanStop(now); }
 private:
     storage::SQLiteStore database_;
     storage::RetentionManager retention_;
@@ -120,6 +122,12 @@ struct Monitor::Impl {
     std::uint64_t sequence{};
     bool hasStarted{false};
     bool allowRecoveryBaseline{false};
+    /** Whether this owner's start, with the downtime before it, has been recorded in the database. */
+    bool hasRecordedOwnerStart{false};
+    /** Persistence failed since the last tick was saved, so the next new tick ends a recovery gap. */
+    bool hasRecoveryGap{false};
+    /** The latest saved tick of this owner, or its recorded start before any. */
+    std::optional<UtcClock::time_point> lastSavedUtc;
 
     Impl(MonitoringConfig value, std::filesystem::path log, detail::RuntimeInputs runtime)
         : config(std::move(value)), logPath(std::move(log)), inputs(std::move(runtime)) {
@@ -191,6 +199,7 @@ struct Monitor::Impl {
     void scheduleRecovery(const std::string& error, std::optional<int> code = {}) {
         engine.reset();
         successfulSince.reset();
+        hasRecoveryGap = true;
         report("persistence", "save/open", error, code, true);
         const SteadyClock::time_point now = inputs.steadyNow();
         if (!gapStarted) gapStarted = now;
@@ -215,6 +224,7 @@ struct Monitor::Impl {
         const std::lock_guard lock(statusMutex);
         status.snapshot = SavedSnapshot{status.ownerId, pending->generation, ++sequence,
             toMilliseconds(pending->utc), pending->system, pending->processes};
+        if (!lastSavedUtc || *lastSavedUtc < pending->utc) lastSavedUtc = pending->utc;
         // A pass replayed from an earlier generation cannot reopen an episode in this one.
         if (pending->generation == status.generation) trackEpisodes(pending->anomalies, pending->utc);
         pending.reset();
@@ -296,6 +306,11 @@ struct Monitor::Impl {
             }
             return;
         }
+        // The first new tick after a persistence failure ends the gap since the last saved one.
+        // A replayed tick from before the failure is saved first, so it never ends the gap.
+        if (std::exchange(hasRecoveryGap, false) && lastSavedUtc && *lastSavedUtc < tick.utc) {
+            tick.gap = storage::MonitoringGap{*lastSavedUtc, tick.utc, storage::GapCause::Recovery};
+        }
         pending = std::move(tick);
         if (savePending()) finishSuccessfulPass();
     }
@@ -342,6 +357,14 @@ struct Monitor::Impl {
                     report("owner", "start", "Monitoring started");
                 }
                 engine = inputs.createEngine();
+                if (!hasRecordedOwnerStart) {
+                    // The downtime gap ends now, so it also covers any failure to start before this.
+                    const UtcClock::time_point started = inputs.utcNow();
+                    engine->recordOwnerStart(started);
+                    hasRecordedOwnerStart = true;
+                    hasRecoveryGap = false;
+                    lastSavedUtc = started;
+                }
                 applyRetention(now);
                 allowRecoveryBaseline = status.health.state == MonitoringState::Recovering;
                 // Reconcile the original pending identity before collecting in the new generation.
@@ -353,6 +376,23 @@ struct Monitor::Impl {
             scheduleRecovery(error.what(), error.code());
         } catch (const std::exception& error) {
             scheduleRecovery(error.what());
+        }
+    }
+
+    /**
+     * Record this owner's clean stop so the next owner reads the downtime as stopped, not
+     * interrupted. While recovering or failed there is no engine, so one is opened for it.
+     */
+    void recordCleanStop() {
+        const std::lock_guard workLock(pollMutex);
+        if (!hasStarted) return;
+        try {
+            if (!engine) engine = inputs.createEngine();
+            engine->recordCleanStop(inputs.utcNow());
+        } catch (const storage::SQLiteError& error) {
+            report("persistence", "record stop", error.what(), error.code(), true);
+        } catch (const std::exception& error) {
+            report("persistence", "record stop", error.what(), std::nullopt, true);
         }
     }
 };
@@ -389,6 +429,7 @@ void Monitor::run(std::stop_token stop) {
         std::unique_lock lock(waitMutex);
         wake.wait_for(lock, stop, std::chrono::milliseconds(20), [] { return false; });
     }
+    impl_->recordCleanStop();
     impl_->report("owner", "stop", "Monitoring stopped cooperatively");
     const std::lock_guard lock(impl_->statusMutex);
     impl_->status.health.state = MonitoringState::Stopped;

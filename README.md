@@ -47,7 +47,17 @@ System and process samples include a UTC timestamp for persistence while keeping
 
 ## Persistence
 
-The monitor writes each available system sample, the selected process groups, and every anomaly event with its captured process-group context to SQLite in one transaction per tick. Selection keeps the top 10 by CPU, the top 10 by working set, and any configured pinned groups, with duplicates stored once. New ticks do not store per-PID process rows. Events keep both the original episode timestamp and the later observation timestamp. The owner's database uses write-ahead logging with normal synchronisation: readers never block its saves, and a power loss can lose roughly the last second of telemetry but cannot corrupt history. Existing databases convert on the owner's next start. Stored event types and states have fixed integer values. The permanent project archive uses compact JSONL, with one anomaly or sample per line and a manifest describing the project.
+The monitor writes each available system sample, the selected process groups, and every anomaly event with its captured process-group context to SQLite in one transaction per tick. Selection keeps the top 10 by CPU, the top 10 by working set, and any configured pinned groups, with duplicates stored once. New ticks do not store per-PID process rows. Events keep both the original episode timestamp and the later observation timestamp. The owner's database uses write-ahead logging with normal synchronisation: readers never block its saves, and a power loss can lose roughly the last second of telemetry but cannot corrupt history. Existing databases convert on the owner's next start. Stored event types and states have fixed integer values.
+
+The database also records **monitoring gaps**: intervals in which the owner saved no ticks, with their cause, so missing ticks are explained rather than silent:
+
+| Cause | Recorded when | Interval |
+| --- | --- | --- |
+| `Recovery` | The first new tick saves after a persistence failure, in the same transaction | From the last tick saved before the failure to that new tick |
+| `OwnerStopped` | An owner starts after the previous owner recorded a clean stop (Ctrl+C, Ctrl+Break, or closing the console window) | From the last saved tick to the new owner's start |
+| `OwnerInterrupted` | An owner starts after the previous owner ended without a clean stop | From the last saved tick to the new owner's start |
+
+Sentinel never guesses whether an interruption was a crash, power loss, logoff, or Windows shutdown. Gaps are not backfilled: gap tracking begins when an owner of this version first starts on a database, and that time is reported as `recordedSince`. Gap causes are stored as fixed integers. The permanent project archive uses compact JSONL, with one anomaly or sample per line and a manifest describing the project.
 
 ## Repository layout
 
@@ -87,12 +97,13 @@ build\sentinel.exe query anomalies --params "{\"from\":1790000000000,\"to\":1790
 build\sentinel.exe query systemSeries --params "{\"from\":1790000000000,\"to\":1790086400000,\"bucket\":300000}"
 build\sentinel.exe query processGroupSeries --params "{\"from\":1790000000000,\"to\":1790003600000,\"bucket\":60000,\"groups\":[\"cursor.exe\",\"wsl\"]}"
 build\sentinel.exe query topProcessGroups --params "{\"from\":1790000000000,\"to\":1790003600000,\"metric\":\"Cpu\",\"limit\":10}"
+build\sentinel.exe query gaps --params "{\"from\":1790000000000,\"to\":1790086400000}"
 build\sentinel.exe start --max-db-size-mib 4096
 build\sentinel.exe archive create cursor-investigation --name "Cursor lag investigation"
 build\sentinel.exe archive add cursor-investigation --from 2026-09-24T18:00:00Z --to 2026-09-24T19:00:00Z --app cursor.exe --events cpu,memory,collection-lag --include-samples
 ```
 
-Sentinel stores runtime data under `%LOCALAPPDATA%\Sentinel\`, using Windows known folders rather than an environment variable lookup. `sentinel.db` holds system samples, selected process groups, and anomaly events, and `diagnostics.log` holds monitoring diagnostics. Existing per-PID rows from older versions remain readable. Records older than 30 days are removed at startup and then hourly while the owner runs; a 2 GiB default database cap may remove older records sooner. The cap covers `sentinel.db` itself; its write-ahead log, `sentinel.db-wal`, is kept to about 4 MiB beyond it. A retention failure while operating is reported as a diagnostic and retried an hour later without interrupting monitoring. The `--max-db-size-mib` option changes that cap for a monitoring run. Persistence failures pause collection and trigger up to three engine recovery attempts after 1, 2, and 4 seconds. The budget replenishes after 60 seconds of successful persistence. Exhaustion leaves the owner reachable in `Failed` until Ctrl+C and an explicit restart.
+Sentinel stores runtime data under `%LOCALAPPDATA%\Sentinel\`, using Windows known folders rather than an environment variable lookup. `sentinel.db` holds system samples, selected process groups, and anomaly events, and `diagnostics.log` holds monitoring diagnostics. Existing per-PID rows from older versions remain readable. Records older than 30 days are removed at startup and then hourly while the owner runs; a 2 GiB default database cap may remove older records sooner. Monitoring gaps go with the ticks around them: a gap that ended before the oldest kept record is removed, one spanning it keeps only its later part, and `recordedSince` advances to that point. The cap covers `sentinel.db` itself; its write-ahead log, `sentinel.db-wal`, is kept to about 4 MiB beyond it. A retention failure while operating is reported as a diagnostic and retried an hour later without interrupting monitoring. The `--max-db-size-mib` option changes that cap for a monitoring run. Persistence failures pause collection and trigger up to three engine recovery attempts after 1, 2, and 4 seconds. The budget replenishes after 60 seconds of successful persistence. Exhaustion leaves the owner reachable in `Failed` until Ctrl+C and an explicit restart.
 
 `archive create` makes a permanent project folder under the Windows Documents known folder at `Sentinel\investigations\`. `archive add` copies records from the half-open UTC range `[from, to)` into `anomalies.jsonl` and, when requested, `samples.jsonl`. Repeating the same selection does not duplicate records. Application names match case-insensitively. An anomaly record contains its captured process groups, while a sample record contains the selected process groups for that tick. An application filter selects matching groups; known executable names such as `cursor.exe` also match their group names. System samples remain in the chosen range. The manifest records project metadata, contents, and committed file lengths so an interrupted append can be repaired on the next add. `archive add` opens the database read-only, without migrating, vacuuming, or writing it, so it works with or without a running owner and never delays the owner's saves. It may leave SQLite's empty `sentinel.db-wal` and `sentinel.db-shm` side files, which the next owner reuses. If an older version of Sentinel was interrupted mid-save, `archive add` asks you to start Sentinel once so the owner can roll that save back. Archives are not pruned with SQLite. Automatic archive rules and generated project READMEs are future work.
 
@@ -103,10 +114,11 @@ See [engine/tests/README.md](engine/tests/README.md) for how tests are organized
 `sentinel start` owns monitoring for the current Windows user. A second owner is
 rejected, and closing a status client does not stop monitoring. Ctrl+C, Ctrl+Break,
 or closing the console window stops the owner cooperatively, including during
-recovery backoff, and records the stop in diagnostics. When the console window
+recovery backoff, and records the stop in diagnostics and, as a clean stop, in the
+database, so the next owner reports the downtime as an `OwnerStopped` gap. When the console window
 closes, Windows allows only a few seconds, so the owner waits at most 3 seconds for
 the monitoring worker to stop. Logoff and shutdown end the owner without a
-cooperative stop.
+cooperative stop, so the next owner reports that downtime as `OwnerInterrupted`.
 
 Clients talk to the owner through a local named pipe restricted to the same user.
 Each connection carries one length-prefixed JSON request
@@ -242,6 +254,22 @@ statistics of a `processGroupSeries` bucket over the whole range. A group that w
 never measured ranks last by CPU. An average covers only the ticks that saved the
 group, so compare `tickCount` with `expectedTickCount`: a group saved on few ticks
 may rank high from a brief burst.
+
+`gaps` lists the monitoring gaps in a time range, in pages of 200:
+
+| Parameter | Meaning |
+| --- | --- |
+| `from`, `to` | Required. UTC milliseconds since the Unix epoch. A gap is listed when any part of it lies in the half-open range `[from, to)`, including one that started earlier. |
+| `cursor` | Optional. The `nextCursor` of the previous page. |
+
+Unknown or malformed parameters are `InvalidParams`. The result is
+`{monitoringState, recordedSince, gaps, nextCursor}`. Gaps are ordered by start time,
+and each has `startUtcMs`, `endUtcMs`, and `cause` (`Recovery`, `OwnerStopped`, or
+`OwnerInterrupted`, described under Persistence). `recordedSince` is the UTC
+millisecond time gaps have been recorded since: no gap is recorded before it, so
+missing ticks earlier than it are unexplained rather than evidence of an idle machine.
+It is `null` only for a database no gap-recording owner has started on. `nextCursor`
+is `null` on the last page; following it returns every gap in the range exactly once.
 
 C++ consumers link `sentinel_client` and include `sentinel/monitoring/client.h`.
 `MonitoringClient::request(method, params)` returns a `Response` with a result or a

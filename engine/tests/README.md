@@ -10,7 +10,7 @@ Framework: **GoogleTest** (v1.15.2 via CMake FetchContent) plus **CTest**. The t
 | --- | --- |
 | `cpu_math_test.cpp` | `fileTimeToU64` dword packing; CPU % for idle-only, busy-only, mixed load, zero delta, backwards counters, idle exceeding total |
 | `anomaly_detector_test.cpp` | CPU/memory episode confirmation, threshold boundaries, simultaneous anomalies, and sampling-delay detection |
-| `persistence_test.cpp` | Write-ahead logging and conversion of rollback-journal databases, fixed stored event values, read-only reads of unmigrated and per-process databases and of ticks left in the write-ahead log, refusal of an interrupted rollback-journal save, SQLite restart, selected process-group persistence, measured-member counts and their upgrade to coverage unknown, legacy PID reads, retention, size cap, archive filtering, deduplication, and interrupted-append recovery |
+| `persistence_test.cpp` | Write-ahead logging and conversion of rollback-journal databases, fixed stored event values, read-only reads of unmigrated and per-process databases and of ticks left in the write-ahead log, refusal of an interrupted rollback-journal save, SQLite restart, selected process-group persistence, measured-member counts and their upgrade to coverage unknown, legacy PID reads, retention, size cap, monitoring gaps with their fixed stored causes, retention, and recorded-since time, archive filtering, deduplication, and interrupted-append recovery |
 | `event_attribution_test.cpp` | CPU events with Cursor/WSL context, missing process snapshots, and selected-group retention |
 | `process_telemetry_test.cpp` | Configuration validation, system process list decoding (idle process, malformed entries), real-Windows collector smoke tests, process CPU math and invalid deltas, first-sample baselines, PID reuse, disappearance, Cursor/WSL grouping, partial group CPU with measured-member counts, and top-group selection |
 | `text_encoding_test.cpp` | UTF-8/UTF-16 round trips, empty text, and rejection of invalid UTF-8 and unpaired surrogates |
@@ -112,6 +112,21 @@ parameters and for more than 20 group names, answers while `Failed`, and `Unavai
 be read. `sentinel query processGroupSeries` and `sentinel query topProcessGroups`
 read a real CLI owner's saved ticks. `persistence_test.cpp` reads both from an
 unmigrated database as coverage unknown.
+
+Monitoring gaps and the `gaps` history query are exercised against owners saving to a
+real temporary SQLite database: after an injected persistence failure and recovery, one
+`Recovery` gap covering exactly the interval without saved ticks; owner downtime as
+`OwnerStopped` after a cooperative stop and `OwnerInterrupted` after an owner ended
+without one; a database created before gap tracking reporting `recordedSince` as the
+upgrade time with no backfilled gaps; gaps overlapping the half-open range, including
+one that started earlier; pages of 200 returning every gap exactly once; `InvalidParams`
+for malformed or unknown parameters; answers while `Failed`; and `Unavailable` when the
+database cannot be read. Through the production CLI entry point, an owner stopped with
+Ctrl+C and then restarted yields an `OwnerStopped` gap, and a killed owner then restarted
+yields an `OwnerInterrupted` gap, read with `sentinel query gaps`. `persistence_test.cpp`
+checks that stored gap causes keep their meaning, that gaps older than retention or
+removed by the size cap disappear with their ticks while `recordedSince` advances, and
+that an unmigrated database has no gaps and no `recordedSince` until an owner starts.
 
 `persistence_test.cpp` additionally covers stable tick replay after reopen,
 rollback, and failures after commit or during maintenance.

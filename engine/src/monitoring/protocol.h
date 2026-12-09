@@ -24,7 +24,7 @@ inline constexpr std::size_t MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 inline constexpr std::chrono::milliseconds HISTORY_TIME_LIMIT{2000};
 /** How long a client waits for an answer to begin: a history query's limit, then time to encode and send it. */
 inline constexpr std::chrono::milliseconds ANSWER_WAIT = HISTORY_TIME_LIMIT + std::chrono::milliseconds{3000};
-/** The most anomalies in one history page. */
+/** The most anomalies or gaps in one history page. */
 inline constexpr std::int64_t HISTORY_PAGE_SIZE = 200;
 /** The most buckets in one series; a request for more is `InvalidParams`. */
 inline constexpr std::int64_t HISTORY_MAX_BUCKETS = 1000;

@@ -23,6 +23,8 @@ struct PendingTick {
     std::optional<telemetry::SystemSample> system;
     std::optional<telemetry::ProcessGroupSnapshot> processes;
     std::vector<attribution::AnomalyEvent> anomalies;
+    /** The recovery gap this tick ends, saved with it. */
+    std::optional<storage::MonitoringGap> gap;
 };
 
 /** One boundary for external collection and persistence inputs. Not a wire API. */
@@ -33,6 +35,10 @@ public:
     [[nodiscard]] virtual storage::WriteResult save(const PendingTick& tick) = 0;
     /** Remove saved history older than the retention period, measured back from `now`. */
     virtual void applyRetention(std::chrono::system_clock::time_point now) = 0;
+    /** Record that this owner started at `now`, with the downtime since the last saved tick as a gap. */
+    virtual void recordOwnerStart(std::chrono::system_clock::time_point /*now*/) {}
+    /** Record that this owner stopped cleanly at `now`. */
+    virtual void recordCleanStop(std::chrono::system_clock::time_point /*now*/) {}
 };
 
 /** The production engine: Windows collectors and the SQLite store at `databasePath`. */

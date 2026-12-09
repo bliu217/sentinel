@@ -2546,4 +2546,326 @@ TEST_F(MonitoringTest, ProcessGroupQueriesAnswerWhileFailedAndAreUnavailableWhen
     }
 }
 
+/** The production engine with collection controlled and every save refused while `refuseSaves` holds. */
+struct ProductionEngineWithFailingSaves final : detail::MonitoringEngine {
+    std::unique_ptr<detail::MonitoringEngine> production;
+    const detail::SamplingPass& pass;
+    const bool& refuseSaves;
+    ProductionEngineWithFailingSaves(std::unique_ptr<detail::MonitoringEngine> engine,
+        const detail::SamplingPass& input, const bool& refuse)
+        : production(std::move(engine)), pass(input), refuseSaves(refuse) {}
+    detail::SamplingPass collect() override { return pass; }
+    sentinel::storage::WriteResult save(const detail::PendingTick& tick) override {
+        if (refuseSaves) return {sentinel::storage::CommitOutcome::Uncommitted, "disk unavailable"};
+        return production->save(tick);
+    }
+    void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
+    void recordOwnerStart(std::chrono::system_clock::time_point time) override { production->recordOwnerStart(time); }
+    void recordCleanStop(std::chrono::system_clock::time_point time) override { production->recordCleanStop(time); }
+};
+
+TEST_F(MonitoringTest, GapsQueryReturnsOneRecoveryGapCoveringTheIntervalWithoutSavedTicks) {
+    const auto database = directory / "sentinel.db";
+    const sentinel::MonitoringConfig config;
+    auto runtime = inputs();
+    runtime.createEngine = [&] {
+        return std::make_unique<ProductionEngineWithFailingSaves>(detail::createWindowsEngine(config, database), pass,
+            hasWriteFailure);
+    };
+    Monitor monitor(config, directory / "diagnostics.log", std::move(runtime));
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const auto pollAt = [&](std::chrono::seconds second) {
+        now = std::chrono::steady_clock::time_point{second};
+        monitor.poll();
+    };
+    pollAt(0s);
+    pollAt(1s);
+    hasWriteFailure = true; // Injected persistence failure: the pass at 2s is not saved yet.
+    pollAt(2s);
+    ASSERT_EQ(monitor.read().health.state, MonitoringState::Recovering);
+    pollAt(3s); // The first recovery attempt still cannot save.
+    ASSERT_EQ(monitor.read().health.state, MonitoringState::Recovering);
+    hasWriteFailure = false;
+    pollAt(5s); // The second attempt saves the pass from 2s, then a new pass.
+    ASSERT_EQ(monitor.read().health.state, MonitoringState::Operating);
+    pollAt(6s);
+
+    const MonitoringClient client(channel);
+    const Response series = client.request("systemSeries", {{"from", 0}, {"to", 7'000}, {"bucket", 1'000}});
+    ASSERT_TRUE(series.result) << series.raw;
+    std::vector<std::int64_t> ticks;
+    for (const auto& bucket : series.result->at("buckets")) ticks.push_back(bucket.at("tickCount").get<std::int64_t>());
+    ASSERT_EQ(ticks, (std::vector<std::int64_t>{1, 1, 1, 0, 0, 1, 1}));
+
+    // No tick was saved after the one at 2s until 5s, and the gap says why.
+    const Response gaps = client.request("gaps", {{"from", 0}, {"to", 7'000}});
+    ASSERT_TRUE(gaps.result) << gaps.raw;
+    EXPECT_EQ(*gaps.result, nlohmann::json::parse(R"({
+        "monitoringState": "Operating",
+        "recordedSince": 0,
+        "gaps": [{"startUtcMs": 2000, "endUtcMs": 5000, "cause": "Recovery"}],
+        "nextCursor": null})"));
+}
+
+/** Gap tracking begun at 0, then each gap saved with the tick that ended it. */
+void saveGaps(const std::filesystem::path& database, const std::vector<sentinel::storage::MonitoringGap>& gaps) {
+    sentinel::storage::SQLiteStore store(database);
+    store.recordOwnerStart(std::chrono::system_clock::time_point{});
+    for (const sentinel::storage::MonitoringGap& gap : gaps) store.writeTick(gap.end, std::nullopt, std::nullopt, {}, gap);
+}
+
+[[nodiscard]] sentinel::storage::MonitoringGap gapBetween(std::int64_t startMs, std::int64_t endMs,
+    sentinel::storage::GapCause cause = sentinel::storage::GapCause::Recovery) {
+    return {std::chrono::system_clock::time_point{std::chrono::milliseconds(startMs)},
+        std::chrono::system_clock::time_point{std::chrono::milliseconds(endMs)}, cause};
+}
+
+TEST_F(MonitoringTest, GapsQueryReturnsGapsOverlappingTheRangeAndRefusesMalformedParams) {
+    const auto database = directory / "sentinel.db";
+    using sentinel::storage::GapCause;
+    saveGaps(database, {gapBetween(1'000, 3'000), gapBetween(5'000, 8'000, GapCause::OwnerStopped),
+        gapBetween(10'000, 12'000, GapCause::OwnerInterrupted)});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    monitor.poll();
+    const MonitoringClient client(channel);
+    const auto starts = [&](std::int64_t from, std::int64_t to) {
+        const Response response = client.request("gaps", {{"from", from}, {"to", to}});
+        EXPECT_TRUE(response.result) << response.raw;
+        std::vector<std::int64_t> found;
+        if (!response.result) return found;
+        for (const auto& gap : response.result->at("gaps")) found.push_back(gap.at("startUtcMs").get<std::int64_t>());
+        return found;
+    };
+    using Starts = std::vector<std::int64_t>;
+    // A gap is listed when any part of it lies in the half-open range, even one starting before it.
+    EXPECT_EQ(starts(2'000, 6'000), (Starts{1'000, 5'000}));
+    EXPECT_EQ(starts(0, 20'000), (Starts{1'000, 5'000, 10'000}));
+    EXPECT_EQ(starts(11'000, 11'001), Starts{10'000});
+    EXPECT_EQ(starts(3'000, 5'000), Starts{});
+    EXPECT_EQ(starts(8'000, 10'000), Starts{});
+    EXPECT_EQ(starts(6'000, 6'000), Starts{});
+
+    const Response stopped = client.request("gaps", {{"from", 4'000}, {"to", 9'000}});
+    ASSERT_TRUE(stopped.result) << stopped.raw;
+    EXPECT_EQ(stopped.result->at("gaps"), nlohmann::json::parse(
+        R"([{"startUtcMs": 5000, "endUtcMs": 8000, "cause": "OwnerStopped"}])"));
+
+    for (const nlohmann::json& params : {nlohmann::json{{"from", 0}}, nlohmann::json{{"to", 10}},
+            nlohmann::json{{"from", 10}, {"to", 0}}, nlohmann::json{{"from", "0"}, {"to", 10}},
+            nlohmann::json{{"from", 0}, {"to", 10}, {"cause", "Recovery"}},
+            nlohmann::json{{"from", 0}, {"to", 10}, {"cursor", 5}},
+            nlohmann::json{{"from", 0}, {"to", 10}, {"cursor", "not-a-cursor"}},
+            nlohmann::json{{"from", 0}, {"to", 9'223'372'036'854'775'807LL}}}) {
+        const Response refused = client.request("gaps", params);
+        ASSERT_TRUE(refused.error) << params.dump() << ": " << refused.raw;
+        EXPECT_EQ(refused.error->kind, ErrorKind::InvalidParams) << params.dump();
+    }
+}
+
+TEST_F(MonitoringTest, GapsQueryPagesOf200ReturnEveryGapInTheRangeExactlyOnce) {
+    std::vector<sentinel::storage::MonitoringGap> gaps;
+    for (std::int64_t index = 0; index < 205; ++index) gaps.push_back(gapBetween(index * 10 + 1, index * 10 + 9));
+    const auto database = directory / "sentinel.db";
+    saveGaps(database, gaps);
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const MonitoringClient client(channel);
+
+    std::vector<std::int64_t> starts;
+    std::vector<std::size_t> pageSizes;
+    nlohmann::json cursor = nullptr;
+    do {
+        const Response page = client.request("gaps", {{"from", 0}, {"to", 1'000'000}, {"cursor", cursor}});
+        ASSERT_TRUE(page.result) << page.raw;
+        EXPECT_EQ(page.result->at("recordedSince"), 0);
+        pageSizes.push_back(page.result->at("gaps").size());
+        for (const auto& gap : page.result->at("gaps")) starts.push_back(gap.at("startUtcMs").get<std::int64_t>());
+        cursor = page.result->at("nextCursor");
+        ASSERT_LE(pageSizes.size(), 3u);
+    } while (!cursor.is_null());
+
+    EXPECT_EQ(pageSizes, (std::vector<std::size_t>{200, 5}));
+    ASSERT_EQ(starts.size(), 205u);
+    for (std::size_t index = 0; index < starts.size(); ++index) {
+        EXPECT_EQ(starts[index], static_cast<std::int64_t>(index) * 10 + 1);
+    }
+}
+
+TEST_F(MonitoringTest, GapsQueryAnswersWhileFailedAndIsUnavailableWhenUnreadable) {
+    const auto database = directory / "sentinel.db";
+    saveGaps(database, {gapBetween(1'000, 3'000)});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    monitor.poll();
+    hasWriteFailure = true; // Injected persistence failure: every save is refused.
+    for (const auto delay : {1s, 1s, 2s, 4s}) {
+        now += delay;
+        monitor.poll();
+    }
+    ASSERT_EQ(monitor.read().health.state, MonitoringState::Failed);
+    const Response failed = MonitoringClient(channel).request("gaps", {{"from", 0}, {"to", 10'000}});
+    ASSERT_TRUE(failed.result) << failed.raw;
+    EXPECT_EQ(failed.result->at("monitoringState"), "Failed");
+    EXPECT_EQ(failed.result->at("gaps").size(), 1u);
+
+    // A database that cannot be read is Unavailable, never an empty list of gaps.
+    const HistoryQueries missing(directory / "missing.db", [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner missingOwner([&] { return monitor.read(); }, channel + L"-missing", historyMethods(missing));
+    const Response unreadable = MonitoringClient(channel + L"-missing").request("gaps", {{"from", 0}, {"to", 10'000}});
+    ASSERT_TRUE(unreadable.error) << unreadable.raw;
+    EXPECT_EQ(unreadable.error->kind, ErrorKind::Unavailable);
+    EXPECT_EQ(unreadable.error->reason, ErrorReason::Unreadable);
+}
+
+TEST_F(MonitoringTest, OwnerDowntimeIsAStoppedGapAfterACleanStopAndAnInterruptedGapOtherwise) {
+    const auto database = directory / "sentinel.db";
+    const sentinel::MonitoringConfig config;
+    const auto ownerInputs = [&] {
+        auto runtime = inputs();
+        runtime.createEngine = [&] {
+            return std::make_unique<ProductionEngineWithFailingSaves>(detail::createWindowsEngine(config, database),
+                pass, hasWriteFailure);
+        };
+        return runtime;
+    };
+    const auto pollAt = [&](Monitor& monitor, std::chrono::seconds second) {
+        now = std::chrono::steady_clock::time_point{second};
+        monitor.poll();
+        ASSERT_EQ(monitor.read().health.state, MonitoringState::Operating);
+    };
+    {
+        Monitor first(config, directory / "diagnostics.log", ownerInputs());
+        pollAt(first, 0s);
+        pollAt(first, 1s);
+        // A cooperative stop, as Ctrl+C or closing the console requests.
+        std::jthread worker([&](std::stop_token stop) { first.run(stop); });
+        worker.request_stop();
+    }
+    {
+        // Ends without a cooperative stop, as a crash, power loss, or Windows shutdown would.
+        Monitor second(config, directory / "diagnostics.log", ownerInputs());
+        pollAt(second, 10s);
+        pollAt(second, 11s);
+    }
+    Monitor third(config, directory / "diagnostics.log", ownerInputs());
+    pollAt(third, 20s);
+    const HistoryQueries history(database, [&] { return third.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return third.read(); }, channel, historyMethods(history));
+
+    const Response gaps = MonitoringClient(channel).request("gaps", {{"from", 0}, {"to", 30'000}});
+    ASSERT_TRUE(gaps.result) << gaps.raw;
+    EXPECT_EQ(*gaps.result, nlohmann::json::parse(R"({
+        "monitoringState": "Operating",
+        "recordedSince": 0,
+        "gaps": [{"startUtcMs": 1000, "endUtcMs": 10000, "cause": "OwnerStopped"},
+                 {"startUtcMs": 11000, "endUtcMs": 20000, "cause": "OwnerInterrupted"}],
+        "nextCursor": null})"));
+}
+
+TEST_F(MonitoringTest, GapsOfADatabaseCreatedBeforeGapTrackingAreRecordedSinceTheUpgradeWithNoneBefore) {
+    const auto database = directory / "sentinel.db";
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open16(database.c_str(), &db), SQLITE_OK);
+    // History saved by an owner from before gap tracking, ending at 3s and resumed long after.
+    ASSERT_EQ(sqlite3_exec(db,
+        "CREATE TABLE ticks (id INTEGER PRIMARY KEY AUTOINCREMENT, utc_ms INTEGER NOT NULL,"
+        "system_utc_ms INTEGER, cpu_percent REAL, memory_used_bytes INTEGER,"
+        "memory_available_bytes INTEGER, process_utc_ms INTEGER, replay_identity TEXT);"
+        "CREATE TABLE anomalies (id INTEGER PRIMARY KEY AUTOINCREMENT, tick_id INTEGER NOT NULL,"
+        "event_type INTEGER NOT NULL, state INTEGER NOT NULL, value REAL NOT NULL,"
+        "occurred_utc_ms INTEGER NOT NULL, observed_utc_ms INTEGER NOT NULL);"
+        "CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;"
+        "INSERT INTO metadata VALUES('store_id','before-gaps');"
+        "INSERT INTO ticks(utc_ms) VALUES(1000),(2000),(3000);",
+        nullptr, nullptr, nullptr), SQLITE_OK) << sqlite3_errmsg(db);
+    sqlite3_close(db);
+    const sentinel::MonitoringConfig config;
+    auto runtime = inputs();
+    runtime.createEngine = [&] {
+        return std::make_unique<ProductionEngineWithFailingSaves>(detail::createWindowsEngine(config, database), pass,
+            hasWriteFailure);
+    };
+    Monitor monitor(config, directory / "diagnostics.log", std::move(runtime));
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    now = std::chrono::steady_clock::time_point{100s}; // The upgraded owner starts.
+    monitor.poll();
+    now += 1s;
+    monitor.poll();
+    ASSERT_EQ(monitor.read().health.state, MonitoringState::Operating);
+
+    // The downtime from 3s to 100s predates gap tracking, so it is not backfilled as a gap.
+    const Response gaps = MonitoringClient(channel).request("gaps", {{"from", 0}, {"to", 200'000}});
+    ASSERT_TRUE(gaps.result) << gaps.raw;
+    EXPECT_EQ(*gaps.result, nlohmann::json::parse(R"({
+        "monitoringState": "Operating", "recordedSince": 100000, "gaps": [], "nextCursor": null})"));
+}
+
+TEST_F(MonitoringTest, ProductionCliOwnerRestartAfterCtrlCIsAStoppedGapAndAfterBeingKilledAnInterruptedGap) {
+    try {
+        static_cast<void>(MonitoringClient().read());
+        GTEST_SKIP() << "A monitoring owner already exists";
+    } catch (const ConnectionError&) {}
+    const SharedCliDataDirectory shared(directory);
+    const auto startOwner = [&] {
+        auto owner = std::make_unique<ChildProcess>(quote(executableDirectory() / "sentinel_test_cli.exe") + L" start",
+            true);
+        std::optional<MonitoringStatus> status;
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            try { status = MonitoringClient().read(); if (status->snapshot) break; }
+            catch (const ConnectionError&) {}
+            std::this_thread::sleep_for(10ms);
+        }
+        EXPECT_TRUE(status && status->snapshot) << "The owner never saved a tick";
+        return owner;
+    };
+    {
+        const auto first = startOwner();
+        ChildProcess interrupt(quote(executableDirectory() / "sentinel_test_owner.exe") + L" --interrupt " +
+            std::to_wstring(first->getId()));
+        ASSERT_EQ(interrupt.wait(), 0u);
+        ASSERT_EQ(first->wait(), 0u);
+    }
+    {
+        const auto second = startOwner();
+        // Ending the process gives the owner no chance to stop cooperatively.
+        const HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, second->getId());
+        ASSERT_NE(process, nullptr);
+        EXPECT_TRUE(TerminateProcess(process, 99));
+        EXPECT_EQ(WaitForSingleObject(process, 5000), WAIT_OBJECT_0);
+        CloseHandle(process);
+    }
+    const auto third = startOwner();
+
+    const std::int64_t utcNow = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const auto [code, printed] = runCliPrinting(L"query gaps --params " +
+        jsonArgument({{"from", utcNow - 3'600'000}, {"to", utcNow + 3'600'000}}), directory / "gaps.json");
+    ASSERT_EQ(code, 0u) << printed;
+    const nlohmann::json response = nlohmann::json::parse(printed);
+    const auto& result = response.at("result");
+    EXPECT_EQ(result.at("monitoringState"), "Operating");
+    const auto& gaps = result.at("gaps");
+    ASSERT_EQ(gaps.size(), 2u) << printed;
+    EXPECT_EQ(gaps.at(0).at("cause"), "OwnerStopped");
+    EXPECT_EQ(gaps.at(1).at("cause"), "OwnerInterrupted");
+    // Gap tracking began with the first owner, and each gap runs from a last saved tick to the next owner's start.
+    EXPECT_LE(result.at("recordedSince").get<std::int64_t>(), gaps.at(0).at("startUtcMs").get<std::int64_t>());
+    EXPECT_LT(gaps.at(0).at("startUtcMs").get<std::int64_t>(), gaps.at(0).at("endUtcMs").get<std::int64_t>());
+    EXPECT_LT(gaps.at(0).at("endUtcMs").get<std::int64_t>(), gaps.at(1).at("startUtcMs").get<std::int64_t>());
+    EXPECT_LT(gaps.at(1).at("startUtcMs").get<std::int64_t>(), gaps.at(1).at("endUtcMs").get<std::int64_t>());
+    EXPECT_LE(gaps.at(1).at("endUtcMs").get<std::int64_t>(), utcNow);
+
+    ChildProcess interrupt(quote(executableDirectory() / "sentinel_test_owner.exe") + L" --interrupt " +
+        std::to_wstring(third->getId()));
+    EXPECT_EQ(interrupt.wait(), 0u);
+    EXPECT_EQ(third->wait(), 0u);
+}
+
 }  // namespace

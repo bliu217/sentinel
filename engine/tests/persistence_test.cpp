@@ -152,6 +152,107 @@ TEST(SQLiteStore, StoredEventTypesAndStatesKeepTheirMeaning) {
     EXPECT_EQ(ticks[0].anomalies[2].state, EventState::Occurred);
 }
 
+TEST(SQLiteStore, UpgradedDatabaseRecordsGapsSinceTheFirstOwnerStartWithoutBackfill) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    {
+        sentinel::storage::SQLiteStore store(database);
+        // History from before gap tracking: no owner start was ever recorded.
+        store.writeTick(at(1), system(1), std::nullopt, {});
+        store.writeTick(at(2), system(2), std::nullopt, {});
+    }
+    {
+        sentinel::storage::SQLiteStore upgraded(database);
+        upgraded.recordOwnerStart(at(50));
+    }
+    const sentinel::storage::SQLiteReader reader(database);
+    EXPECT_EQ(reader.gapsRecordedSince(), at(50));
+    EXPECT_TRUE(reader.readGaps({at(0), at(100), std::nullopt, 10}).empty());
+}
+
+TEST(SQLiteStore, StoredGapCausesKeepTheirMeaning) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    { sentinel::storage::SQLiteStore created(database); }
+    // Gaps already on disk: these integers are a storage contract, not an enum order.
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open16(database.c_str(), &db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db,
+        "INSERT INTO monitoring_gaps(start_utc_ms,end_utc_ms,cause) VALUES(1000,2000,0),(3000,4000,1),(5000,6000,2);",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+    sqlite3_close(db);
+
+    const sentinel::storage::SQLiteReader reader(database);
+    const auto gaps = reader.readGaps({at(0), at(10), std::nullopt, 10});
+    ASSERT_EQ(gaps.size(), 3u);
+    using sentinel::storage::GapCause;
+    EXPECT_EQ(gaps[0].gap.cause, GapCause::Recovery);
+    EXPECT_EQ(gaps[1].gap.cause, GapCause::OwnerStopped);
+    EXPECT_EQ(gaps[2].gap.cause, GapCause::OwnerInterrupted);
+}
+
+TEST(SQLiteStore, GapsBeforeRetentionDisappearWithTheirTicksAndRecordedSinceAdvances) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    using sentinel::storage::GapCause;
+    using sentinel::storage::MonitoringGap;
+    {
+        sentinel::storage::SQLiteStore store(database);
+        store.recordOwnerStart(at(0));
+        store.writeTick(at(1), system(1), std::nullopt, {});
+        store.writeTick(at(5), system(5), std::nullopt, {}, MonitoringGap{at(1), at(5), GapCause::Recovery});
+        store.writeTick(at(6), system(6), std::nullopt, {});
+        store.writeTick(at(10), system(10), std::nullopt, {}, MonitoringGap{at(6), at(10), GapCause::Recovery});
+        // A day's retention, applied a day after 7s: ticks before 7s expire.
+        sentinel::storage::RetentionManager retention(store, std::chrono::days(1));
+        retention.apply(at(7) + std::chrono::days(1));
+        EXPECT_EQ(store.countTicks(), 1);
+    }
+    const sentinel::storage::SQLiteReader reader(database);
+    EXPECT_EQ(reader.gapsRecordedSince(), at(7));
+    // The gap that ended before the cutoff is gone; the one spanning it keeps its part from the cutoff on.
+    const auto gaps = reader.readGaps({at(0), at(20), std::nullopt, 10});
+    ASSERT_EQ(gaps.size(), 1u);
+    EXPECT_EQ(gaps[0].gap.start, at(7));
+    EXPECT_EQ(gaps[0].gap.end, at(10));
+    EXPECT_EQ(gaps[0].gap.cause, GapCause::Recovery);
+}
+
+TEST(SQLiteStore, GapsRemovedByTheSizeCapGoWithTheirTicksAndRecordedSinceAdvances) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    using sentinel::storage::GapCause;
+    using sentinel::storage::MonitoringGap;
+    {
+        sentinel::storage::SQLiteStore store(database, 128 * 1024);
+        store.recordOwnerStart(at(0));
+        // Every tenth tick ends a five-second recovery gap.
+        for (int second = 1; second <= 400; ++second) {
+            std::optional<MonitoringGap> gap;
+            if (second % 10 == 0) gap = MonitoringGap{at(second - 5), at(second), GapCause::Recovery};
+            store.writeTick(at(second), system(second), selectedProcessGroups(second), {}, gap);
+        }
+        ASSERT_LT(store.countTicks(), 400);
+    }
+    const sentinel::storage::SQLiteReader reader(database);
+    const auto oldest = reader.readTicks(at(0), at(500), INT64_MIN, 0, 1);
+    ASSERT_EQ(oldest.size(), 1u);
+    const auto kept = std::chrono::system_clock::time_point{std::chrono::milliseconds(oldest[0].utcMilliseconds)};
+    ASSERT_GT(kept, at(10)) << "The cap removed too few ticks to remove a gap";
+    ASSERT_LT(kept, at(390)) << "The cap removed every gap";
+    EXPECT_EQ(reader.gapsRecordedSince(), kept);
+    // Gaps that ended by the oldest kept tick are gone, and none starts before it.
+    const auto gaps = reader.readGaps({at(0), at(500), std::nullopt, 100});
+    ASSERT_FALSE(gaps.empty());
+    for (const auto& gap : gaps) {
+        EXPECT_GT(gap.gap.end, kept);
+        EXPECT_GE(gap.gap.start, kept);
+    }
+    const auto oldestTen = std::chrono::duration_cast<std::chrono::seconds>(kept.time_since_epoch()).count() / 10 * 10;
+    EXPECT_EQ(gaps.front().gap.end, at(static_cast<int>(oldestTen) + 10));
+    EXPECT_EQ(gaps.back().gap.end, at(400));
+}
+
 TEST(SQLiteStore, ReplayingStableIdentityAfterReopenKeepsOneTickAndAnomaly) {
     TemporaryDirectory directory;
     const auto database = directory.path / "sentinel.db";
@@ -425,6 +526,9 @@ TEST(SQLiteReader, ReadsAnUnmigratedDatabaseWithoutChangingIt) {
         EXPECT_EQ(top[0].name, L"Cursor");
         EXPECT_EQ(top[0].statistics.tickCount, 1);
         EXPECT_FALSE(top[0].statistics.lowestCoverage);
+        // No owner has tracked gaps here yet, so none is invented for the history before.
+        EXPECT_TRUE(reader.readGaps({at(0), at(20), std::nullopt, 10}).empty());
+        EXPECT_FALSE(reader.gapsRecordedSince());
     }
     EXPECT_EQ(contents(database), before);
 }
@@ -614,18 +718,18 @@ TEST(SQLiteStore, UsesConfiguredRetention) {
 
 TEST(SQLiteStore, SizeCapKeepsNewestAndRejectsOversizedTick) {
     TemporaryDirectory directory;
-    sentinel::storage::SQLiteStore store(directory.path / "sentinel.db", 64 * 1024);
-    for (int second = 1; second <= 150; ++second) {
+    sentinel::storage::SQLiteStore store(directory.path / "sentinel.db", 128 * 1024);
+    for (int second = 1; second <= 400; ++second) {
         store.writeTick(at(second), system(second), selectedProcessGroups(second), {});
     }
-    EXPECT_LE(std::filesystem::file_size(directory.path / "sentinel.db"), 64u * 1024u);
-    EXPECT_LT(store.countTicks(), 150);
-    const auto latest = store.readTicks(at(150), at(151));
+    EXPECT_LE(std::filesystem::file_size(directory.path / "sentinel.db"), 128u * 1024u);
+    EXPECT_LT(store.countTicks(), 400);
+    const auto latest = store.readTicks(at(400), at(401));
     ASSERT_EQ(latest.size(), 1u);
-    auto huge = selectedProcessGroups(151);
+    auto huge = selectedProcessGroups(401);
     huge.groups[0].name = std::wstring(100000, L'x');
-    EXPECT_THROW(store.writeTick(at(151), system(151), huge, {}), std::exception);
-    EXPECT_TRUE(store.readTicks(at(150), at(151)).size() == 1u);
+    EXPECT_THROW(store.writeTick(at(401), system(401), huge, {}), std::exception);
+    EXPECT_TRUE(store.readTicks(at(400), at(401)).size() == 1u);
 }
 
 TEST(ArchiveManager, WritesFilteredJsonlAndDeduplicatesRepeatedAdds) {

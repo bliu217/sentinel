@@ -170,6 +170,47 @@ struct RankedProcessGroup {
     ProcessGroupStatistics statistics;
 };
 
+/**
+ * Why the monitoring owner saved no ticks for a while. These integers are stored, so each value
+ * keeps its meaning however the list is reordered.
+ */
+enum class GapCause {
+    /** Persistence failed and the owner was recovering. */
+    Recovery = 0,
+    /** No owner ran after the previous owner stopped cleanly. */
+    OwnerStopped = 1,
+    /** No owner ran after the previous owner ended without a clean stop: a crash, power loss, or shutdown. */
+    OwnerInterrupted = 2,
+};
+
+/** A monitoring gap: from the last tick saved before it to the time saving resumed. */
+struct MonitoringGap {
+    std::chrono::system_clock::time_point start;
+    std::chrono::system_clock::time_point end;
+    GapCause cause{};
+};
+
+struct StoredGap {
+    std::int64_t id{};
+    MonitoringGap gap;
+};
+
+/** Where a page of gaps ends: gaps are ordered by start time, then id. */
+struct GapCursor {
+    std::int64_t startUtcMilliseconds{};
+    std::int64_t id{};
+};
+
+/** Gaps that overlap `[from, to)`: they start before `to` and end after `from`. */
+struct GapQuery {
+    std::chrono::system_clock::time_point from;
+    std::chrono::system_clock::time_point to;
+    /** Start after this gap; absent starts at the first overlapping gap. */
+    std::optional<GapCursor> after;
+    /** The most gaps to read; the caller sets its page size. */
+    std::int64_t limit{};
+};
+
 class SQLiteStore {
 public:
     explicit SQLiteStore(const std::filesystem::path& path, std::uint64_t maxBytes = 2ULL * 1024 * 1024 * 1024,
@@ -178,19 +219,38 @@ public:
     SQLiteStore(const SQLiteStore&) = delete;
     SQLiteStore& operator=(const SQLiteStore&) = delete;
 
-    /** Save or reconcile one stable identity, including across connection reopen. */
+    /**
+     * Save or reconcile one stable identity, including across connection reopen. A `gap` that
+     * ended with this tick is saved in the same transaction, so it is recorded exactly when the tick is.
+     */
     [[nodiscard]] WriteResult saveTick(const std::string& identity,
         std::chrono::system_clock::time_point tickUtc,
         const std::optional<telemetry::SystemSample>& system,
         const std::optional<telemetry::ProcessGroupSnapshot>& processContext,
-        const std::vector<attribution::AnomalyEvent>& anomalies);
+        const std::vector<attribution::AnomalyEvent>& anomalies,
+        const std::optional<MonitoringGap>& gap = std::nullopt);
 
     void writeTick(
         std::chrono::system_clock::time_point tickUtc,
         const std::optional<telemetry::SystemSample>& system,
         const std::optional<telemetry::ProcessGroupSnapshot>& processContext,
-        const std::vector<attribution::AnomalyEvent>& anomalies);
+        const std::vector<attribution::AnomalyEvent>& anomalies,
+        const std::optional<MonitoringGap>& gap = std::nullopt);
+    /**
+     * Record that a monitoring owner started at `now`. The first owner start on a database begins
+     * gap tracking there: earlier history is never given gaps. Otherwise the time since the last
+     * saved tick is recorded as an OwnerStopped gap when the previous owner recorded a clean stop,
+     * and as OwnerInterrupted when it did not.
+     */
+    void recordOwnerStart(std::chrono::system_clock::time_point now);
+    /** Record that the monitoring owner stopped cleanly, so the next owner start reads its downtime as OwnerStopped. */
+    void recordCleanStop(std::chrono::system_clock::time_point now);
+    /**
+     * Delete ticks before `cutoff`, with the gaps that ended by then; a gap spanning the cutoff
+     * keeps only its part from the cutoff on. Gaps are then recorded since no earlier than `cutoff`.
+     */
     void pruneBefore(std::chrono::system_clock::time_point cutoff);
+    /** Delete the oldest ticks, and the gaps before the oldest one kept, until the database fits its cap. */
     void enforceCap();
     [[nodiscard]] std::vector<StoredTick> readTicks(
         std::chrono::system_clock::time_point from,
@@ -205,12 +265,15 @@ public:
 
 private:
     [[nodiscard]] bool deleteOldest(std::int64_t count);
+    /** Forget gaps before `cutoffUtcMilliseconds` and advance the time gaps are recorded since to it. */
+    void forgetGapsBefore(std::int64_t cutoffUtcMilliseconds);
     [[nodiscard]] std::uint64_t allocatedBytes() const;
     void writeTickOnce(
         const std::string& identity, std::chrono::system_clock::time_point tickUtc,
         const std::optional<telemetry::SystemSample>& system,
         const std::optional<telemetry::ProcessGroupSnapshot>& processContext,
-        const std::vector<attribution::AnomalyEvent>& anomalies);
+        const std::vector<attribution::AnomalyEvent>& anomalies,
+        const std::optional<MonitoringGap>& gap);
 
     sqlite3* db_{};
     std::uint64_t maxBytes_{};
@@ -260,6 +323,13 @@ public:
      * name of one group rank as that group.
      */
     [[nodiscard]] std::vector<RankedProcessGroup> readTopProcessGroups(const ProcessGroupRankingQuery& query) const;
+    /** One page of the gaps overlapping the query's range, ordered by start time. */
+    [[nodiscard]] std::vector<StoredGap> readGaps(const GapQuery& query) const;
+    /**
+     * Since when gaps have been recorded: no gap is recorded before it. Absent until a monitoring
+     * owner that records gaps has started on this database.
+     */
+    [[nodiscard]] std::optional<std::chrono::system_clock::time_point> gapsRecordedSince() const;
     [[nodiscard]] const std::string& storeId() const noexcept { return storeId_; }
 
 private:
