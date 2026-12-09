@@ -4,6 +4,7 @@ target_include_directories(sentinel_text PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/inc
 
 add_library(sentinel_engine STATIC
     src/monitoring/monitor.cpp
+    src/monitoring/history.cpp
     src/paths.cpp
     src/telemetry/system_collector.cpp
     src/telemetry/process_collector.cpp

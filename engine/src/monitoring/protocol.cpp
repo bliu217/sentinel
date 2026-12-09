@@ -1,5 +1,6 @@
 #include "protocol.h"
 
+#include "wire_values.h"
 #include "sentinel/text_encoding.h"
 
 #include <nlohmann/json.hpp>
@@ -9,10 +10,8 @@ namespace {
 
 using Json = nlohmann::json;
 
-template<class T>
-[[nodiscard]] Json encodeOptional(const std::optional<T>& value) {
-    return value ? Json(*value) : Json(nullptr);
-}
+using detail::encodeOptional;
+using detail::millis;
 
 template<class T>
 void decodeOptional(const Json& value, std::optional<T>& result) {
@@ -20,48 +19,11 @@ void decodeOptional(const Json& value, std::optional<T>& result) {
     else result = value.get<T>();
 }
 
-[[nodiscard]] std::int64_t millis(std::chrono::system_clock::time_point value) {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(value.time_since_epoch()).count();
-}
-
 [[nodiscard]] std::chrono::system_clock::time_point utc(std::int64_t value) {
     return std::chrono::system_clock::time_point{std::chrono::milliseconds(value)};
 }
 
 }  // namespace
-
-NLOHMANN_JSON_SERIALIZE_ENUM(MonitoringState, {
-    {MonitoringState::Starting, "Starting"}, {MonitoringState::Operating, "Operating"},
-    {MonitoringState::Recovering, "Recovering"}, {MonitoringState::Failed, "Failed"},
-    {MonitoringState::Stopped, "Stopped"}})
-NLOHMANN_JSON_SERIALIZE_ENUM(Availability, {
-    {Availability::Unavailable, "Unavailable"}, {Availability::Baseline, "Baseline"},
-    {Availability::Available, "Available"}})
-// The first entry is what any name missing from this table decodes to; an owner never sends it.
-NLOHMANN_JSON_SERIALIZE_ENUM(ErrorKind, {
-    {ErrorKind::Unrecognized, nullptr}, {ErrorKind::UnknownMethod, "UnknownMethod"}, {ErrorKind::InvalidParams, "InvalidParams"},
-    {ErrorKind::Unavailable, "Unavailable"}, {ErrorKind::TooLarge, "TooLarge"}})
-
-}  // namespace sentinel::monitoring
-
-namespace sentinel::telemetry {
-
-NLOHMANN_JSON_SERIALIZE_ENUM(CollectionOperation, {
-    {CollectionOperation::None, "None"}, {CollectionOperation::GetSystemTimes, "GetSystemTimes"},
-    {CollectionOperation::GlobalMemoryStatusEx, "GlobalMemoryStatusEx"},
-    {CollectionOperation::ReadProcessList, "ReadProcessList"}})
-
-}  // namespace sentinel::telemetry
-
-namespace sentinel::detection {
-
-NLOHMANN_JSON_SERIALIZE_ENUM(EventType, {
-    {EventType::HighCpu, "HighCpu"}, {EventType::HighMemory, "HighMemory"},
-    {EventType::SamplingDelay, "SamplingDelay"}})
-
-}  // namespace sentinel::detection
-
-namespace sentinel::monitoring {
 
 void to_json(Json& json, const Diagnostic& value) {
     json = {{"utcMs", value.utcMs}, {"source", value.source}, {"operation", value.operation},
@@ -120,10 +82,7 @@ void to_json(Json& json, const SavedSnapshot& value) {
     if (value.processes) {
         Json groups = Json::array();
         for (const telemetry::ProcessGroup& group : value.processes->groups) {
-            groups.push_back({{"name", text::toUtf8(group.name)}, {"cpuUsagePercent", encodeOptional(group.cpuUsagePercent)},
-                {"workingSetBytes", group.workingSetBytes}, {"privateBytes", group.privateBytes},
-                {"processCount", group.processCount},
-                {"measuredProcessCount", encodeOptional(group.measuredProcessCount)}});
+            groups.push_back(detail::encodeProcessGroup(group));
         }
         json["processes"] = {{"utcMs", millis(value.processes->time.utc)}, {"groups", std::move(groups)}};
     }
@@ -193,9 +152,36 @@ namespace {
     return Json{{"protocol", PROTOCOL_VERSION}, {"result", std::move(result)}}.dump();
 }
 
-[[nodiscard]] std::string refuse(ErrorKind kind, std::string message) {
-    return Json{{"protocol", PROTOCOL_VERSION},
-        {"error", {{"kind", kind}, {"message", std::move(message)}}}}.dump();
+[[nodiscard]] std::string refuse(ErrorKind kind, std::string message,
+    const std::optional<ErrorReason>& reason = std::nullopt) {
+    Json error{{"kind", kind}, {"message", std::move(message)}};
+    if (reason) error["reason"] = *reason;
+    return Json{{"protocol", PROTOCOL_VERSION}, {"error", std::move(error)}}.dump();
+}
+
+[[nodiscard]] std::string refuseOversizedResponse() {
+    return refuse(ErrorKind::TooLarge, "The response exceeds " + std::to_string(MAX_RESPONSE_BYTES) + " bytes");
+}
+
+/** Every answer is held to the response limit, whichever method produced it. */
+[[nodiscard]] std::string limitResponse(std::string response) {
+    return response.size() > MAX_RESPONSE_BYTES ? refuseOversizedResponse() : response;
+}
+
+/** Answer a method other than `status`, or refuse it as unknown. */
+[[nodiscard]] std::string answerMethod(const std::string& name, const Json& params, const MethodHandler& methods) {
+    std::optional<MethodAnswer> answer;
+    try {
+        if (methods) answer = methods(name, params);
+    } catch (const std::exception& error) {
+        return refuse(ErrorKind::Unavailable, std::string("The owner could not answer: ") + error.what());
+    }
+    if (!answer) return refuse(ErrorKind::UnknownMethod, "Unknown method: " + name);
+    if (auto* error = std::get_if<ProtocolError>(&*answer)) {
+        return refuse(error->kind, std::move(error->message), error->reason);
+    }
+    // A result too large to encode within the limit is refused rather than truncated.
+    return limitResponse(respond(std::move(std::get<Json>(*answer))));
 }
 
 }  // namespace
@@ -204,7 +190,8 @@ std::string encodeRequest(const std::string& method, const Json& params) {
     return Json{{"protocol", PROTOCOL_VERSION}, {"method", method}, {"params", params}}.dump();
 }
 
-std::string answerRequest(std::string_view text, const std::function<MonitoringStatus()>& readStatus) {
+std::string answerRequest(std::string_view text, const std::function<MonitoringStatus()>& readStatus,
+    const MethodHandler& methods) {
     const Json request = Json::parse(text, nullptr, false);
     if (!request.is_object()) return refuse(ErrorKind::InvalidParams, "The request is not a JSON object");
     const auto protocol = request.find("protocol");
@@ -221,13 +208,9 @@ std::string answerRequest(std::string_view text, const std::function<MonitoringS
     const Json& values = params == request.end() || params->is_null() ? noParams : *params;
     if (!values.is_object()) return refuse(ErrorKind::InvalidParams, "params must be a JSON object");
     const std::string& name = method->get_ref<const std::string&>();
-    if (name != "status") return refuse(ErrorKind::UnknownMethod, "Unknown method: " + name);
+    if (name != "status") return answerMethod(name, values, methods);
     if (!values.empty()) return refuse(ErrorKind::InvalidParams, "status takes no parameters");
-    std::string response = respond(statusToJson(readStatus()));
-    if (response.size() > MAX_RESPONSE_BYTES) {
-        return refuse(ErrorKind::TooLarge, "The response exceeds " + std::to_string(MAX_RESPONSE_BYTES) + " bytes");
-    }
-    return response;
+    return limitResponse(respond(statusToJson(readStatus())));
 }
 
 std::string refuseOversizedRequest() {

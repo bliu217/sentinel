@@ -92,6 +92,8 @@ public:
     void poll();
     /** Obtain an independent consistent copy without waiting for collection/storage. */
     [[nodiscard]] MonitoringStatus read() const;
+    /** The current monitoring state alone, without copying the snapshot and diagnostics. */
+    [[nodiscard]] MonitoringState state() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

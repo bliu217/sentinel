@@ -1,4 +1,5 @@
 #include "sentinel/monitoring/client.h"
+#include "sentinel/monitoring/history.h"
 #include "sentinel/paths.h"
 #include "sentinel/storage/archive_manager.h"
 #include "sentinel/storage/sqlite_store.h"
@@ -206,7 +207,11 @@ void printUsage() {
     const ConsoleStopHandler console;
     sentinel::monitoring::Monitor monitor(config, sentinel::paths::databasePath(),
         sentinel::paths::localDataDirectory() / "diagnostics.log");
-    sentinel::monitoring::MonitoringOwner owner([&monitor] { return monitor.read(); });
+    // History is answered on its own read-only connections, never the monitor's (ADR 0003).
+    const sentinel::monitoring::HistoryQueries history(sentinel::paths::databasePath(),
+        [&monitor] { return monitor.state(); });
+    sentinel::monitoring::MonitoringOwner owner([&monitor] { return monitor.read(); }, L"default",
+        [&history](const std::string& method, const nlohmann::json& params) { return history.answer(method, params); });
     std::filesystem::create_directories(sentinel::paths::localDataDirectory());
     std::jthread worker([&monitor](std::stop_token stop) { monitor.run(stop); });
     console.waitForStopRequest();

@@ -2,7 +2,9 @@
 
 #include "sentinel/monitoring/client.h"
 
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -18,11 +20,21 @@ namespace sentinel::monitoring::detail {
 inline constexpr std::size_t MAX_REQUEST_BYTES = 64 * 1024;
 inline constexpr std::size_t MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
+/** The owner's time limit for one history query, beyond which it answers `Unavailable` with reason `Timeout`. */
+inline constexpr std::chrono::milliseconds HISTORY_TIME_LIMIT{2000};
+/** How long a client waits for an answer to begin: a history query's limit, then time to encode and send it. */
+inline constexpr std::chrono::milliseconds ANSWER_WAIT = HISTORY_TIME_LIMIT + std::chrono::milliseconds{3000};
+/** The most anomalies in one history page. */
+inline constexpr std::int64_t HISTORY_PAGE_SIZE = 200;
+
 [[nodiscard]] std::string encodeRequest(const std::string& method, const nlohmann::json& params);
 
-/** Owner side: answer one encoded request with a result or a typed error. Never throws for bad input. */
+/**
+ * Owner side: answer one encoded request with a result or a typed error. `status` is answered
+ * from `readStatus`; any other method from `methods`, when set. Never throws for bad input.
+ */
 [[nodiscard]] std::string answerRequest(std::string_view request,
-    const std::function<MonitoringStatus()>& readStatus);
+    const std::function<MonitoringStatus()>& readStatus, const MethodHandler& methods = {});
 
 /** Owner side: the `TooLarge` refusal of a request longer than MAX_REQUEST_BYTES. */
 [[nodiscard]] std::string refuseOversizedRequest();

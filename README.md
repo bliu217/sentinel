@@ -83,6 +83,7 @@ The build fetches pinned SQLite 3.46.1 and nlohmann/json 3.11.3 sources. Network
 build\sentinel.exe start
 build\sentinel.exe status
 build\sentinel.exe query status
+build\sentinel.exe query anomalies --params "{\"from\":1790000000000,\"to\":1790003600000,\"types\":[\"HighCpu\"],\"groups\":[\"cursor.exe\"]}"
 build\sentinel.exe start --max-db-size-mib 4096
 build\sentinel.exe archive create cursor-investigation --name "Cursor lag investigation"
 build\sentinel.exe archive add cursor-investigation --from 2026-09-24T18:00:00Z --to 2026-09-24T19:00:00Z --app cursor.exe --events cpu,memory,collection-lag --include-samples
@@ -139,6 +140,34 @@ older process values are never substituted. Owner identity, monitoring generatio
 sequence, and UTC timestamps distinguish repeated snapshots, stale evidence,
 recovery, and whole-owner restarts. Monotonic collector timestamps stay within the
 owner and are not transmitted.
+
+**History queries.** The owner answers history queries itself; clients never open `sentinel.db` (see
+ADR 0003). Each query uses its own read-only connection, separate from collection
+and saving, so a query never delays a sampling pass or a save. Every history result
+includes `monitoringState`, the owner's current state, so a client can tell when
+history may end early. Queries are answered while the owner is `Recovering` or
+`Failed` whenever the database can be read. When it cannot be opened or read, the
+answer is `Unavailable` with reason `Unreadable`, never an empty list. A query that
+runs longer than 2 seconds is `Unavailable` with reason `Timeout`. A result over
+4 MiB is `TooLarge`; narrow the range or filters and ask again. A client waits up to
+5 seconds for an answer to begin.
+
+`anomalies` lists the anomalies that occurred in a time range, in pages of 200:
+
+| Parameter | Meaning |
+| --- | --- |
+| `from`, `to` | Required. UTC milliseconds since the Unix epoch; the half-open range `[from, to)` of occurrence times. |
+| `types` | Optional. Anomaly types to include: `HighCpu`, `HighMemory`, `SamplingDelay`. |
+| `groups` | Optional. Process groups to include: an anomaly matches when it captured any of them. Names match case-insensitively, in any script, and accept known executable aliases, so `cursor.exe` finds **Cursor** and `vmmemWSL` finds **WSL**. Other groups are named by their executable, such as `notepad.exe`. |
+| `cursor` | Optional. The `nextCursor` of the previous page. |
+
+Unknown or malformed parameters are `InvalidParams`. The result is
+`{monitoringState, anomalies, nextCursor}`. Anomalies are ordered by occurrence
+time, and each has `type`, `state` (`Started`, `Stopped`, or `Occurred`), `value`,
+`occurredUtcMs`, `observedUtcMs`, and `processContext`: `null` when process
+collection failed on that pass, otherwise `sampledUtcMs` and the captured `groups`
+in the same shape as status, always under canonical names. `nextCursor` is `null`
+on the last page; following it returns every anomaly in the range exactly once.
 
 C++ consumers link `sentinel_client` and include `sentinel/monitoring/client.h`.
 `MonitoringClient::request(method, params)` returns a `Response` with a result or a

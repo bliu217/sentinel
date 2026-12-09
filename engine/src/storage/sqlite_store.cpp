@@ -2,6 +2,7 @@
 #include "sentinel/text_encoding.h"
 
 #include <sqlite3.h>
+#include <windows.h>
 
 #include <algorithm>
 #include <memory>
@@ -478,6 +479,47 @@ namespace {
     return hasTable(db, table) ? std::make_unique<Statement>(db, sql.c_str()) : nullptr;
 }
 
+/** The captured process context of one saved anomaly; read-only connections may lack these tables. */
+class AnomalyContextReader {
+public:
+    explicit AnomalyContextReader(sqlite3* db)
+        : context_(prepareIfTableExists(db, "anomaly_process_context",
+              "SELECT sampled_utc_ms FROM anomaly_process_context WHERE anomaly_id=?1")),
+          groups_(prepareIfTableExists(db, "anomaly_process_groups",
+              processGroupQuery(db, "anomaly_process_groups", "anomaly_id"))) {}
+
+    void read(StoredAnomaly& stored) {
+        if (!context_) return;
+        context_->bind(1, stored.id);
+        if (context_->stepRow()) {
+            stored.processContext.emplace();
+            stored.processContext->sampledAt.utc = fromMillis(sqlite3_column_int64(context_->get(), 0));
+            if (groups_) {
+                groups_->bind(1, stored.id);
+                while (groups_->stepRow()) stored.processContext->groups.push_back(readProcessGroup(*groups_));
+                groups_->reset();
+            }
+        }
+        context_->reset();
+    }
+
+private:
+    std::unique_ptr<Statement> context_;
+    std::unique_ptr<Statement> groups_;
+};
+
+/** Read an anomaly row whose first six columns are id, type, state, value, occurred, observed. */
+[[nodiscard]] StoredAnomaly readAnomalyRow(const Statement& statement) {
+    sqlite3_stmt* const row = statement.get();
+    return StoredAnomaly{
+        .id = sqlite3_column_int64(row, 0),
+        .type = static_cast<detection::EventType>(sqlite3_column_int(row, 1)),
+        .state = static_cast<detection::EventState>(sqlite3_column_int(row, 2)),
+        .value = sqlite3_column_double(row, 3),
+        .occurredUtcMilliseconds = sqlite3_column_int64(row, 4),
+        .observedUtcMilliseconds = sqlite3_column_int64(row, 5)};
+}
+
 /** Read one page of ticks without writing, so it serves both the owner and read-only connections. */
 [[nodiscard]] std::vector<StoredTick> readStoredTicks(sqlite3* db,
     Clock::time_point from, Clock::time_point to,
@@ -499,10 +541,7 @@ namespace {
         "FROM process_samples WHERE tick_id=?1 ORDER BY pid,creation_time");
     Statement anomalies(db, "SELECT id,event_type,state,value,occurred_utc_ms,observed_utc_ms "
         "FROM anomalies WHERE tick_id=?1 ORDER BY id");
-    const std::unique_ptr<Statement> context = prepareIfTableExists(db, "anomaly_process_context",
-        "SELECT sampled_utc_ms FROM anomaly_process_context WHERE anomaly_id=?1");
-    const std::unique_ptr<Statement> groups = prepareIfTableExists(db, "anomaly_process_groups",
-        processGroupQuery(db, "anomaly_process_groups", "anomaly_id"));
+    AnomalyContextReader context(db);
     while (ticks.stepRow()) {
         StoredTick tick;
         tick.id = sqlite3_column_int64(ticks.get(), 0);
@@ -546,31 +585,86 @@ namespace {
         }
         anomalies.bind(1, tick.id);
         while (anomalies.stepRow()) {
-            tick.anomalies.push_back(StoredAnomaly{
-                .id = sqlite3_column_int64(anomalies.get(), 0),
-                .type = static_cast<detection::EventType>(sqlite3_column_int(anomalies.get(), 1)),
-                .state = static_cast<detection::EventState>(sqlite3_column_int(anomalies.get(), 2)),
-                .value = sqlite3_column_double(anomalies.get(), 3),
-                .occurredUtcMilliseconds = sqlite3_column_int64(anomalies.get(), 4),
-                .observedUtcMilliseconds = sqlite3_column_int64(anomalies.get(), 5)});
-            StoredAnomaly& stored = tick.anomalies.back();
-            if (!context) continue;
-            context->bind(1, stored.id);
-            if (context->stepRow()) {
-                stored.processContext.emplace();
-                stored.processContext->sampledAt.utc = fromMillis(sqlite3_column_int64(context->get(), 0));
-                if (groups) {
-                    groups->bind(1, stored.id);
-                    while (groups->stepRow()) stored.processContext->groups.push_back(readProcessGroup(*groups));
-                    groups->reset();
-                }
-            }
-            context->reset();
+            tick.anomalies.push_back(readAnomalyRow(anomalies));
+            context.read(tick.anomalies.back());
         }
         anomalies.reset();
         output.push_back(std::move(tick));
     }
     return output;
+}
+
+/**
+ * Text compared as Windows compares file names: ordinal, ignoring case across all of Unicode,
+ * never ignoring accents. SQLite's own NOCASE folds only ASCII letters.
+ */
+constexpr const char* ORDINAL_NOCASE = "ORDINAL_NOCASE";
+
+int compareOrdinalIgnoringCase(void*, int leftBytes, const void* left, int rightBytes, const void* right) {
+    const int leftLength = leftBytes / static_cast<int>(sizeof(wchar_t));
+    const int rightLength = rightBytes / static_cast<int>(sizeof(wchar_t));
+    if (leftLength == 0 || rightLength == 0) return (leftLength > 0) - (rightLength > 0);
+    // CSTR_LESS_THAN, CSTR_EQUAL, and CSTR_GREATER_THAN are 1, 2, and 3.
+    return CompareStringOrdinal(static_cast<const wchar_t*>(left), leftLength,
+        static_cast<const wchar_t*>(right), rightLength, TRUE) - CSTR_EQUAL;
+}
+
+/** Read one page of anomalies by occurrence time without writing. */
+[[nodiscard]] std::vector<StoredAnomaly> readStoredAnomalies(sqlite3* db, const AnomalyQuery& query) {
+    std::vector<StoredAnomaly> output;
+    const bool hasGroupTable = hasTable(db, "anomaly_process_groups");
+    // An older database without captured groups has no anomaly that involves a named group.
+    if (!query.groups.empty() && !hasGroupTable) return output;
+    std::string sql = "SELECT a.id,a.event_type,a.state,a.value,a.occurred_utc_ms,a.observed_utc_ms "
+        "FROM anomalies a WHERE a.occurred_utc_ms>=?1 AND a.occurred_utc_ms<?2 "
+        "AND (a.occurred_utc_ms>?3 OR (a.occurred_utc_ms=?3 AND a.id>?4))";
+    int parameter = 5;
+    const auto placeholders = [&parameter](std::size_t count) {
+        std::string list;
+        for (std::size_t index = 0; index < count; ++index) {
+            list += (index == 0 ? "?" : ",?") + std::to_string(parameter++);
+        }
+        return list;
+    };
+    if (!query.types.empty()) sql += " AND a.event_type IN (" + placeholders(query.types.size()) + ")";
+    if (!query.groups.empty()) {
+        sql += " AND EXISTS (SELECT 1 FROM anomaly_process_groups g WHERE g.anomaly_id=a.id "
+            "AND g.group_name COLLATE " + std::string(ORDINAL_NOCASE) + " IN ("
+            + placeholders(query.groups.size()) + "))";
+    }
+    sql += " ORDER BY a.occurred_utc_ms,a.id LIMIT ?" + std::to_string(parameter);
+    Statement anomalies(db, sql.c_str());
+    anomalies.bind(1, millis(query.from));
+    anomalies.bind(2, millis(query.to));
+    anomalies.bind(3, query.after ? query.after->occurredUtcMilliseconds : INT64_MIN);
+    anomalies.bind(4, query.after ? query.after->id : std::int64_t{0});
+    int next = 5;
+    for (const detection::EventType type : query.types) anomalies.bind(next++, static_cast<std::int64_t>(type));
+    for (const std::wstring& group : query.groups) anomalies.bind(next++, text::toUtf8(group));
+    anomalies.bind(next, query.limit);
+    AnomalyContextReader context(db);
+    while (anomalies.stepRow()) {
+        output.push_back(readAnomalyRow(anomalies));
+        context.read(output.back());
+    }
+    return output;
+}
+
+/** Forward SQLite's progress callback to the reader's stop condition; nonzero interrupts. */
+int checkStop(void* shouldStop) {
+    return (*static_cast<std::function<bool()>*>(shouldStop))() ? 1 : 0;
+}
+
+/** SQLite virtual machine steps between stop checks. */
+constexpr int STOP_CHECK_INSTRUCTIONS = 1000;
+/** How long a stoppable reader sleeps between attempts to take a lock another connection holds. */
+constexpr int LOCK_RETRY_MILLISECONDS = 5;
+
+/** Retry a held lock until the reader's stop condition holds; zero gives up with `SQLITE_BUSY`. */
+int retryUnlessStopped(void* shouldStop, int) {
+    if (checkStop(shouldStop) != 0) return 0;
+    sqlite3_sleep(LOCK_RETRY_MILLISECONDS);
+    return 1;
 }
 
 }  // namespace
@@ -581,7 +675,7 @@ std::vector<StoredTick> SQLiteStore::readTicks(
     return readStoredTicks(db_, from, to, afterUtcMilliseconds, afterId, limit);
 }
 
-SQLiteReader::SQLiteReader(const std::filesystem::path& path) {
+SQLiteReader::SQLiteReader(const std::filesystem::path& path, std::function<bool()> shouldStop) {
     // Read-only: no file creation, schema migration, vacuum, or write of any kind.
     if (sqlite3_open_v2(text::toUtf8(path.wstring()).c_str(), &db_, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
         const int code = db_ != nullptr ? sqlite3_errcode(db_) : SQLITE_NOMEM;
@@ -592,7 +686,18 @@ SQLiteReader::SQLiteReader(const std::filesystem::path& path) {
     }
     try {
         sqlite3_extended_result_codes(db_, 1);
-        execute(db_, ("PRAGMA busy_timeout=" + std::to_string(BUSY_TIMEOUT_MILLISECONDS) + ";").c_str());
+        if (sqlite3_create_collation_v2(db_, ORDINAL_NOCASE, SQLITE_UTF16LE, nullptr, compareOrdinalIgnoringCase,
+                nullptr) != SQLITE_OK) {
+            throw SqliteError(db_, "Register ordinal case-insensitive collation");
+        }
+        if (shouldStop) {
+            // Installed before the first read, so opening and every lock wait are held to the stop condition.
+            shouldStop_ = std::make_unique<std::function<bool()>>(std::move(shouldStop));
+            sqlite3_progress_handler(db_, STOP_CHECK_INSTRUCTIONS, checkStop, shouldStop_.get());
+            sqlite3_busy_handler(db_, retryUnlessStopped, shouldStop_.get());
+        } else {
+            execute(db_, ("PRAGMA busy_timeout=" + std::to_string(BUSY_TIMEOUT_MILLISECONDS) + ";").c_str());
+        }
         try {
             storeId_ = readStoreId(db_).value_or("");
         } catch (const SQLiteError& error) {
@@ -620,6 +725,11 @@ std::vector<StoredTick> SQLiteReader::readTicks(
     std::int64_t afterUtcMilliseconds, std::int64_t afterId, std::int64_t limit) const {
     return readStoredTicks(db_, from, to, afterUtcMilliseconds, afterId, limit);
 }
+
+std::vector<StoredAnomaly> SQLiteReader::readAnomalies(const AnomalyQuery& query) const {
+    return readStoredAnomalies(db_, query);
+}
+
 
 void RetentionManager::apply(Clock::time_point now) {
     store_.pruneBefore(now - retentionPeriod_);

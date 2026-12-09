@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -63,6 +64,29 @@ struct StoredTick {
     std::optional<telemetry::SystemSample> system;
     std::optional<telemetry::ProcessGroupSnapshot> processContext;
     std::vector<StoredAnomaly> anomalies;
+};
+
+/** Where a page of anomalies ends: anomalies are ordered by occurrence time, then id. */
+struct AnomalyCursor {
+    std::int64_t occurredUtcMilliseconds{};
+    std::int64_t id{};
+};
+
+/** Anomalies that occurred in `[from, to)`, optionally of some types or involving some process groups. */
+struct AnomalyQuery {
+    std::chrono::system_clock::time_point from;
+    std::chrono::system_clock::time_point to;
+    /** Empty selects every type. */
+    std::vector<detection::EventType> types;
+    /**
+     * Captured process group names, matched ignoring case as Windows file names are (any
+     * script, accents kept); empty selects every anomaly.
+     */
+    std::vector<std::wstring> groups;
+    /** Start after this anomaly; absent starts at `from`. */
+    std::optional<AnomalyCursor> after;
+    /** The most anomalies to read; the caller sets its page size. */
+    std::int64_t limit{};
 };
 
 class SQLiteStore {
@@ -122,7 +146,13 @@ private:
  */
 class SQLiteReader {
 public:
-    explicit SQLiteReader(const std::filesystem::path& path);
+    /**
+     * Open `path` read-only. With `shouldStop`, every wait and read on this connection, opening
+     * included, gives up once it returns true: a lock wait throws an `SQLiteError` with code
+     * `SQLITE_BUSY`, and work in progress one with code `SQLITE_INTERRUPT`. Without it, a lock
+     * is waited for up to five seconds.
+     */
+    explicit SQLiteReader(const std::filesystem::path& path, std::function<bool()> shouldStop = {});
     ~SQLiteReader();
     SQLiteReader(const SQLiteReader&) = delete;
     SQLiteReader& operator=(const SQLiteReader&) = delete;
@@ -133,11 +163,14 @@ public:
         std::int64_t afterUtcMilliseconds = INT64_MIN,
         std::int64_t afterId = 0,
         std::int64_t limit = 256) const;
+    /** One page of anomalies in occurrence order, each with its captured process groups. */
+    [[nodiscard]] std::vector<StoredAnomaly> readAnomalies(const AnomalyQuery& query) const;
     [[nodiscard]] const std::string& storeId() const noexcept { return storeId_; }
 
 private:
     sqlite3* db_{};
     std::string storeId_;
+    std::unique_ptr<std::function<bool()>> shouldStop_;
 };
 
 class RetentionManager {

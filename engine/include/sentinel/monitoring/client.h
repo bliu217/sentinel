@@ -9,6 +9,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <variant>
 
 namespace sentinel::monitoring {
 
@@ -27,13 +28,19 @@ public:
  */
 enum class ErrorKind { Unrecognized, UnknownMethod, InvalidParams, Unavailable, TooLarge };
 
+/**
+ * Why an owner was `Unavailable`: `Timeout` when a query ran past its time limit, `Unreadable`
+ * when history could not be opened or read. `Unrecognized` is a reason this client predates.
+ */
+enum class ErrorReason { Unrecognized, Timeout, Unreadable };
+
 struct ProtocolError {
     ErrorKind kind{ErrorKind::Unrecognized};
     /** The kind exactly as the owner named it, including one this client does not recognize. */
     std::string kindName;
     std::string message;
-    /** Set for `Unavailable`, such as `Timeout`. */
-    std::optional<std::string> reason;
+    /** Set for some `Unavailable` errors. */
+    std::optional<ErrorReason> reason;
 };
 
 /** A typed error reported by a reachable owner; never a transport failure. */
@@ -73,11 +80,21 @@ private:
     std::wstring channel_;
 };
 
+/** The owner's answer to one method: a result, or a typed refusal. */
+using MethodAnswer = std::variant<nlohmann::json, ProtocolError>;
+
+/**
+ * Answers methods beyond `status`, such as history queries. Returns nothing for a method it
+ * does not know, which the owner refuses as `UnknownMethod`. Called on a pipe thread.
+ */
+using MethodHandler = std::function<std::optional<MethodAnswer>(
+    const std::string& method, const nlohmann::json& params)>;
+
 /** Own one user-scoped endpoint until destruction; readers do not own monitoring. */
 class MonitoringOwner {
 public:
     explicit MonitoringOwner(std::function<MonitoringStatus()> read,
-        std::wstring channel = L"default");
+        std::wstring channel = L"default", MethodHandler methods = {});
     ~MonitoringOwner();
     MonitoringOwner(const MonitoringOwner&) = delete;
     MonitoringOwner& operator=(const MonitoringOwner&) = delete;

@@ -376,6 +376,11 @@ MonitoringStatus Monitor::read() const {
     return impl_->status;
 }
 
+MonitoringState Monitor::state() const {
+    const std::lock_guard lock(impl_->statusMutex);
+    return impl_->status.health.state;
+}
+
 void Monitor::run(std::stop_token stop) {
     std::mutex waitMutex;
     std::condition_variable_any wake;

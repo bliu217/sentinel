@@ -1,0 +1,42 @@
+#pragma once
+
+#include "sentinel/monitoring/client.h"
+
+#include <filesystem>
+#include <functional>
+#include <optional>
+#include <string>
+
+namespace sentinel::monitoring {
+
+namespace detail { struct HistoryInputs; }
+
+/**
+ * The owner's answers to history queries (ADR 0003). Each query opens its own read-only
+ * connection to the owner's database, separate from collection and saving, so a query never
+ * delays a sampling pass or a save. Every result includes the current monitoring state, and
+ * queries are answered while Recovering or Failed whenever the database can be read; otherwise
+ * the answer is `Unavailable`. A query that runs past its time limit is `Unavailable` with
+ * reason `Timeout`.
+ *
+ * Methods:
+ * - `anomalies {from, to, types?, groups?, cursor?}`: anomalies that occurred in the UTC
+ *   millisecond range `[from, to)`, with their captured process groups, in pages of 200.
+ */
+class HistoryQueries {
+public:
+    HistoryQueries(std::filesystem::path database, std::function<MonitoringState()> readState);
+    HistoryQueries(std::filesystem::path database, std::function<MonitoringState()> readState,
+        detail::HistoryInputs inputs);
+    ~HistoryQueries();
+    HistoryQueries(const HistoryQueries&) = delete;
+    HistoryQueries& operator=(const HistoryQueries&) = delete;
+    /** Answer a history method; nothing when `method` is not one. Safe to call from several threads. */
+    [[nodiscard]] std::optional<MethodAnswer> answer(const std::string& method,
+        const nlohmann::json& params) const;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace sentinel::monitoring
