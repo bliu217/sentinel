@@ -114,8 +114,11 @@ private:
 };
 
 /**
- * A read-only connection to an existing database. It never creates, migrates, vacuums, or writes, so
- * it cannot change history or delay the owner's commits, and it works whether or not an owner runs.
+ * A read-only connection to an existing database. It never creates, migrates, vacuums, or writes the
+ * database, so it cannot change history or delay the owner's commits, and it works whether or not an
+ * owner runs. Beside a write-ahead-logged database it may leave SQLite's empty -wal and -shm side
+ * files, which the next owner reuses. A database an older owner left mid-save is refused until an
+ * owner has started and rolled that save back.
  */
 class SQLiteReader {
 public:

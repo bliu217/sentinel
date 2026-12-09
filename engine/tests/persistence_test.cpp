@@ -441,6 +441,72 @@ TEST(SQLiteReader, ReadsTicksLeftInTheLogByAnInterruptedOwnerWithoutChangingFile
     EXPECT_EQ(contents(log), logBefore);
 }
 
+TEST(SQLiteReader, ReadsAPerProcessDatabaseThatPredatesProcessGroupTables) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open16(database.c_str(), &db), SQLITE_OK);
+    // The schema from before process groups and anomaly context were stored.
+    ASSERT_EQ(sqlite3_exec(db,
+        "CREATE TABLE ticks (id INTEGER PRIMARY KEY AUTOINCREMENT, utc_ms INTEGER NOT NULL,"
+        "system_utc_ms INTEGER, cpu_percent REAL, memory_used_bytes INTEGER,"
+        "memory_available_bytes INTEGER, process_utc_ms INTEGER);"
+        "CREATE TABLE process_samples (tick_id INTEGER NOT NULL, pid INTEGER NOT NULL,"
+        "creation_time INTEGER NOT NULL, image_name TEXT NOT NULL, cpu_percent REAL,"
+        "working_set_bytes INTEGER NOT NULL, private_bytes INTEGER NOT NULL);"
+        "CREATE TABLE anomalies (id INTEGER PRIMARY KEY AUTOINCREMENT, tick_id INTEGER NOT NULL,"
+        "event_type INTEGER NOT NULL, state INTEGER NOT NULL, value REAL NOT NULL,"
+        "occurred_utc_ms INTEGER NOT NULL, observed_utc_ms INTEGER NOT NULL);"
+        "CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "INSERT INTO metadata VALUES('store_id','per-process-store');"
+        "INSERT INTO ticks(utc_ms,process_utc_ms) VALUES(12000,12000);"
+        "INSERT INTO process_samples VALUES(1,4812,100,'Cursor.exe',20,1000,500);"
+        "INSERT INTO anomalies VALUES(1,1,0,0,97.2,10000,12000);",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+    sqlite3_close(db);
+    const std::string before = contents(database);
+
+    {
+        const sentinel::storage::SQLiteReader reader(database);
+        const auto ticks = reader.readTicks(at(12), at(13));
+        ASSERT_EQ(ticks.size(), 1u);
+        ASSERT_TRUE(ticks[0].processContext);
+        ASSERT_EQ(ticks[0].processContext->groups.size(), 1u);
+        EXPECT_EQ(ticks[0].processContext->groups[0].name, L"Cursor");
+        ASSERT_EQ(ticks[0].anomalies.size(), 1u);
+        EXPECT_FALSE(ticks[0].anomalies[0].processContext);
+    }
+    EXPECT_EQ(contents(database), before);
+}
+
+TEST(SQLiteReader, AsksForAnOwnerStartWhenAnOlderOwnerWasInterruptedMidSave) {
+    TemporaryDirectory directory;
+    const auto live = directory.path / "live";
+    const auto copy = directory.path / "copy";
+    std::filesystem::create_directories(live);
+    std::filesystem::create_directories(copy);
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open16((live / "sentinel.db").c_str(), &db), SQLITE_OK);
+    // Unsynced, so the journal header is complete as soon as the save starts.
+    ASSERT_EQ(sqlite3_exec(db, "PRAGMA journal_mode=DELETE; PRAGMA synchronous=OFF;"
+        "CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "INSERT INTO metadata VALUES('store_id','rollback-store');"
+        "BEGIN; INSERT INTO metadata VALUES('pending','save');", nullptr, nullptr, nullptr), SQLITE_OK);
+    // Capture the files mid-save, as an older rollback-journal owner would leave them when interrupted.
+    std::filesystem::copy_file(live / "sentinel.db", copy / "sentinel.db");
+    std::filesystem::copy_file(live / "sentinel.db-journal", copy / "sentinel.db-journal");
+    sqlite3_close(db);
+    const std::string before = contents(copy / "sentinel.db");
+
+    try {
+        const sentinel::storage::SQLiteReader reader(copy / "sentinel.db");
+        FAIL() << "A read-only reader cannot recover an interrupted save";
+    } catch (const sentinel::storage::SQLiteError& error) {
+        EXPECT_NE(std::string(error.what()).find("start Sentinel"), std::string::npos) << error.what();
+    }
+    EXPECT_EQ(contents(copy / "sentinel.db"), before);
+}
+
 TEST(SQLiteReader, NeverCreatesADatabase) {
     TemporaryDirectory directory;
     const auto database = directory.path / "sentinel.db";
