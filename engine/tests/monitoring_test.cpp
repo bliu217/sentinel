@@ -1667,6 +1667,104 @@ TEST_F(MonitoringTest, AnomaliesQueryPastItsTimeLimitIsUnavailableWithTimeoutWhi
     EXPECT_EQ(reader.readTicks(std::chrono::system_clock::time_point{}, std::chrono::system_clock::time_point{4s}).size(), 8u);
 }
 
+/** Run `sentinel_test_cli` with `arguments`, returning its exit code and everything it printed to stdout. */
+[[nodiscard]] std::pair<DWORD, std::string> runCliPrinting(const std::wstring& arguments,
+    const std::filesystem::path& output) {
+    SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    const HANDLE file = CreateFileW(output.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inheritable, CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot create CLI output file");
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdOutput = file;
+    std::wstring command = quote(executableDirectory() / "sentinel_test_cli.exe") + L" " + arguments;
+    PROCESS_INFORMATION process{};
+    const BOOL started = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+        nullptr, nullptr, &startup, &process);
+    CloseHandle(file);
+    if (!started) throw std::runtime_error("Cannot start the CLI");
+    CloseHandle(process.hThread);
+    DWORD code = 99;
+    if (WaitForSingleObject(process.hProcess, 10'000) == WAIT_OBJECT_0) GetExitCodeProcess(process.hProcess, &code);
+    else TerminateProcess(process.hProcess, 99);
+    CloseHandle(process.hProcess);
+    return {code, fileContents(output)};
+}
+
+/** Quote JSON as one command-line argument, as the C runtime splits it. */
+[[nodiscard]] std::wstring jsonArgument(const nlohmann::json& value) {
+    std::wstring argument = L"\"";
+    for (const char character : value.dump()) {
+        if (character == '"') argument += L"\\\"";
+        else argument += static_cast<wchar_t>(character);
+    }
+    return argument + L"\"";
+}
+
+TEST_F(MonitoringTest, ProductionCliQueryAnomaliesReadsTheRunningOwnersDatabaseFilteredByTypeAndGroupAlias) {
+    try {
+        static_cast<void>(MonitoringClient().read());
+        GTEST_SKIP() << "A monitoring owner already exists";
+    } catch (const ConnectionError&) {}
+    // History the owner saved an hour ago, recent enough to survive its startup retention.
+    const int hourAgo = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count()) - 3600;
+    saveAnomalies(directory / "sentinel.db", {{hourAgo, EventType::HighCpu, EventState::Started, 95, {L"Cursor", L"WSL"}},
+        {hourAgo + 1, EventType::HighMemory, EventState::Started, 91, {L"Cursor"}},
+        {hourAgo + 2, EventType::HighCpu, EventState::Stopped, 40, {L"notepad.exe"}},
+        {hourAgo + 3, EventType::HighCpu, EventState::Stopped, 45, {L"Cursor"}}});
+    const SharedCliDataDirectory shared(directory);
+    ChildProcess owner(quote(executableDirectory() / "sentinel_test_cli.exe") + L" start", true);
+    std::optional<MonitoringStatus> status;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        try { status = MonitoringClient().read(); if (status->snapshot) break; }
+        catch (const ConnectionError&) {}
+        std::this_thread::sleep_for(10ms);
+    }
+    ASSERT_TRUE(status);
+    ASSERT_TRUE(status->snapshot);
+    const std::int64_t from = std::int64_t{hourAgo} * 1000;
+    const nlohmann::json range{{"from", from}, {"to", from + 10'000}};
+
+    nlohmann::json filtered = range;
+    filtered["types"] = {"HighCpu"};
+    filtered["groups"] = {"cursor.exe"};
+    const auto [code, printed] = runCliPrinting(L"query anomalies --params " + jsonArgument(filtered),
+        directory / "filtered.json");
+    ASSERT_EQ(code, 0u) << printed;
+    const auto json = nlohmann::json::parse(printed);
+    EXPECT_EQ(json.at("protocol"), 2);
+    const auto& result = json.at("result");
+    EXPECT_EQ(result.at("monitoringState"), "Operating");
+    EXPECT_TRUE(result.at("nextCursor").is_null());
+    const auto& anomalies = result.at("anomalies");
+    ASSERT_EQ(anomalies.size(), 2u) << printed;
+    EXPECT_EQ(anomalies.at(0).at("occurredUtcMs"), from);
+    EXPECT_EQ(anomalies.at(0).at("type"), "HighCpu");
+    EXPECT_EQ(anomalies.at(0).at("state"), "Started");
+    EXPECT_EQ(anomalies.at(0).at("processContext").at("groups").at(0).at("name"), "Cursor");
+    EXPECT_EQ(anomalies.at(0).at("processContext").at("groups").at(1).at("name"), "WSL");
+    EXPECT_EQ(anomalies.at(1).at("occurredUtcMs"), from + 3000);
+    EXPECT_EQ(anomalies.at(1).at("state"), "Stopped");
+
+    const auto [allCode, all] = runCliPrinting(L"query anomalies --params " + jsonArgument(range),
+        directory / "all.json");
+    ASSERT_EQ(allCode, 0u) << all;
+    EXPECT_EQ(nlohmann::json::parse(all).at("result").at("anomalies").size(), 4u);
+
+    const auto [invalidCode, invalid] = runCliPrinting(L"query anomalies --params " +
+        jsonArgument({{"from", from}}), directory / "invalid.json");
+    EXPECT_EQ(invalidCode, 2u);
+    EXPECT_EQ(nlohmann::json::parse(invalid).at("error").at("kind"), "InvalidParams");
+
+    ChildProcess interrupt(quote(executableDirectory() / "sentinel_test_owner.exe") + L" --interrupt " +
+        std::to_wstring(owner.getId()));
+    EXPECT_EQ(interrupt.wait(), 0u);
+    EXPECT_EQ(owner.wait(), 0u);
+}
+
 TEST_F(MonitoringTest, AnomaliesPageOverTheFourMebibyteResponseLimitIsRefusedAsTooLarge) {
     // Twenty anomalies, each capturing a group with a 250,000-character name: about 5 MB as one page.
     std::vector<SavedAnomaly> anomalies;
