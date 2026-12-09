@@ -11,15 +11,12 @@ namespace {
 using Json = nlohmann::json;
 
 using detail::encodeOptional;
+using detail::millis;
 
 template<class T>
 void decodeOptional(const Json& value, std::optional<T>& result) {
     if (value.is_null()) result.reset();
     else result = value.get<T>();
-}
-
-[[nodiscard]] std::int64_t millis(std::chrono::system_clock::time_point value) {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(value.time_since_epoch()).count();
 }
 
 [[nodiscard]] std::chrono::system_clock::time_point utc(std::int64_t value) {

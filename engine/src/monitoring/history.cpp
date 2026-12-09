@@ -68,10 +68,10 @@ void requireKnownParams(const Json& params, const std::set<std::string>& known) 
 [[nodiscard]] std::vector<detection::EventType> parseTypes(const Json& params) {
     std::vector<detection::EventType> types;
     for (const std::string& name : optionalNames(params, "types")) {
-        if (name == "HighCpu") types.push_back(detection::EventType::HighCpu);
-        else if (name == "HighMemory") types.push_back(detection::EventType::HighMemory);
-        else if (name == "SamplingDelay") types.push_back(detection::EventType::SamplingDelay);
-        else refuseParams("Unknown anomaly type: " + name);
+        // The wire table reads an unknown name as its first entry, so only a name that encodes back is known.
+        const auto type = Json(name).get<detection::EventType>();
+        if (Json(type) != name) refuseParams("Unknown anomaly type: " + name);
+        types.push_back(type);
     }
     return types;
 }
@@ -120,8 +120,8 @@ void requireKnownParams(const Json& params, const std::set<std::string>& known) 
         for (const telemetry::ProcessGroup& group : anomaly.processContext->groups) {
             groups.push_back(detail::encodeProcessGroup(group));
         }
-        context = {{"sampledUtcMs", std::chrono::duration_cast<std::chrono::milliseconds>(
-            anomaly.processContext->sampledAt.utc.time_since_epoch()).count()}, {"groups", std::move(groups)}};
+        context = {{"sampledUtcMs", detail::millis(anomaly.processContext->sampledAt.utc)},
+            {"groups", std::move(groups)}};
     }
     return {{"type", anomaly.type}, {"state", anomaly.state}, {"value", anomaly.value},
         {"occurredUtcMs", anomaly.occurredUtcMilliseconds}, {"observedUtcMs", anomaly.observedUtcMilliseconds},
