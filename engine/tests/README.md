@@ -46,8 +46,12 @@ Disable tests at configure time with `-DSENTINEL_BUILD_TESTS=OFF`.
 
 ## Shared monitoring tests
 
-`monitoring_test.cpp` exercises the typed client over real same-user Windows named
-pipes. Controlled external collection, persistence, and clock inputs cover source
+`monitoring_test.cpp` exercises the shared client over real same-user Windows named
+pipes using protocol 2: `status` with every enumerated value as its name, typed
+`UnknownMethod`, `InvalidParams`, and `TooLarge` errors, an unreachable owner as a
+connection error, anomaly episodes in progress and their clearing when recovery
+begins a new generation, and, against a scripted pipe endpoint, the exact request a
+client sends and a client ignoring unknown response fields. Controlled external collection, persistence, and clock inputs cover source
 health, saved-only publication, stale snapshots, retry timing and exhaustion,
 budget replenishment, bounded diagnostics, log rotation/failure, concurrent reads,
 pipe access policy, and cooperative shutdown. A separate `sentinel_test_owner`
@@ -57,7 +61,9 @@ telemetry database. Production endpoint tests skip if an owner already exists. A
 from the unchanged production CLI entrypoint substitutes only data-path functions;
 it receives real Ctrl+C events and real console-window close events in a hidden
 console, records the cooperative stop, releases ownership, and restarts without
-touching the user's database. With `SENTINEL_TEST_DATA_DIRECTORY` set, CLI processes
+touching the user's database. `sentinel query status` and `sentinel status` print the
+protocol 2 status from a real CLI owner, and typed errors and an unreachable owner
+give distinct exit codes. With `SENTINEL_TEST_DATA_DIRECTORY` set, CLI processes
 share one data directory: `archive add` runs repeatedly beside a real CLI owner, which
 stays Operating with no persistence diagnostics, and `archive` with no owner leaves the
 database byte-for-byte unchanged. Hourly retention is verified through the production

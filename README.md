@@ -82,6 +82,7 @@ The build fetches pinned SQLite 3.46.1 and nlohmann/json 3.11.3 sources. Network
 ```bat
 build\sentinel.exe start
 build\sentinel.exe status
+build\sentinel.exe query status
 build\sentinel.exe start --max-db-size-mib 4096
 build\sentinel.exe archive create cursor-investigation --name "Cursor lag investigation"
 build\sentinel.exe archive add cursor-investigation --from 2026-09-24T18:00:00Z --to 2026-09-24T19:00:00Z --app cursor.exe --events cpu,memory,collection-lag --include-samples
@@ -103,19 +104,37 @@ closes, Windows allows only a few seconds, so the owner waits at most 3 seconds 
 the monitoring worker to stop. Logoff and shutdown end the owner without a
 cooperative stop.
 
-`sentinel status` returns versioned JSON through a local named pipe restricted to
-the same user. It includes current health, bounded recent diagnostics, and the
-latest saved sampling pass (or `snapshot: null` during startup). System and process
-sources are optional independently; older process values are never substituted.
-Owner identity, monitoring generation, sequence, and UTC timestamps distinguish
-repeated snapshots, stale evidence, recovery, and whole-owner restarts. Monotonic
-collector timestamps stay within the owner and are not transmitted.
+Clients talk to the owner through a local named pipe restricted to the same user.
+Each connection carries one length-prefixed JSON request
+`{"protocol": 2, "method": ..., "params": {...}}` and one length-prefixed JSON
+response holding either `result` or `error: {kind, message}`. Error kinds are
+`UnknownMethod`, `InvalidParams`, `Unavailable` (with a `reason`), and `TooLarge`
+(responses are capped at 4 MiB). Fields may be added without changing the protocol
+number, and clients ignore fields they do not know; only a breaking change bumps
+it. Every enumerated value is sent as its name. Protocol 1 is no longer served.
+
+`sentinel query METHOD [--params JSON]` sends one request and prints the raw
+response; it exits with 0 for a result, 2 for a typed error, and 1 when the owner is
+unreachable or the command is invalid. `sentinel status` is the shortcut for
+`sentinel query status`. The `status` result includes current health, bounded
+recent diagnostics, the latest saved sampling pass (or `snapshot: null` during
+startup), and `episodesInProgress`: each anomaly episode whose start has been saved
+and whose stop has not, with its type, start time, and value at start. The list is
+empty after recovery begins a new monitoring generation, because an episode never
+spans two generations. System and process sources are optional independently;
+older process values are never substituted. Owner identity, monitoring generation,
+sequence, and UTC timestamps distinguish repeated snapshots, stale evidence,
+recovery, and whole-owner restarts. Monotonic collector timestamps stay within the
+owner and are not transmitted.
 
 C++ consumers link `sentinel_client` and include `sentinel/monitoring/client.h`.
-`MonitoringClient::read()` returns independent typed values; `readAsync()` returns
-a future for use away from a UI thread. `ConnectionError` means transport failed;
-a reachable owner reports monitoring failures through `MonitoringStatus::health`.
-Neither operation starts or stops the owner. GUI and MCP integration remain future work.
+`MonitoringClient::request(method, params)` returns a `Response` with a result or a
+typed `ProtocolError`; `read()` is the typed `status` read and throws `RequestError`
+if the owner refuses it. `requestAsync()` and `readAsync()` return futures for use
+away from a UI thread. `ConnectionError` means transport failed and is never a
+typed error; a reachable owner reports monitoring failures through
+`MonitoringStatus::health`. Neither operation starts or stops the owner. GUI and
+MCP integration remain future work.
 
 The engine's reusable `Monitor` owns orchestration, attribution, persistence, and
 retention. Replay uses a stable identity saved transactionally with each tick;
