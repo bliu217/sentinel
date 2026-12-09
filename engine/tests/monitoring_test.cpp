@@ -76,6 +76,26 @@ private:
     return L"\"" + path.wstring() + L"\"";
 }
 
+/** Point every `sentinel_test_cli` started while this lives at one shared data directory. */
+class SharedCliDataDirectory {
+public:
+    explicit SharedCliDataDirectory(const std::filesystem::path& directory) {
+        SetEnvironmentVariableW(L"SENTINEL_TEST_DATA_DIRECTORY", directory.c_str());
+    }
+    ~SharedCliDataDirectory() { SetEnvironmentVariableW(L"SENTINEL_TEST_DATA_DIRECTORY", nullptr); }
+    SharedCliDataDirectory(const SharedCliDataDirectory&) = delete;
+    SharedCliDataDirectory& operator=(const SharedCliDataDirectory&) = delete;
+};
+
+[[nodiscard]] DWORD runCli(const std::wstring& arguments) {
+    return ChildProcess(quote(executableDirectory() / "sentinel_test_cli.exe") + L" " + arguments).wait();
+}
+
+[[nodiscard]] std::string fileContents(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
 class MonitoringTest : public testing::Test {
 protected:
     inline static std::atomic<unsigned> nextId{0};
@@ -951,6 +971,73 @@ TEST_F(MonitoringTest, ProductionCliEntryPointStopsCleanlyWhenItsConsoleCloses) 
         std::error_code ignored;
         std::filesystem::remove_all(dataDirectory, ignored);
     }
+}
+
+TEST_F(MonitoringTest, ProductionCliArchiveWorksWithNoOwnerAndLeavesTheDatabaseUnchanged) {
+    const auto database = directory / "sentinel.db";
+    {
+        sentinel::storage::SQLiteStore store(database);
+        for (int second = 12; second < 15; ++second) {
+            const std::chrono::system_clock::time_point utc{std::chrono::seconds(second)};
+            store.writeTick(utc, sentinel::telemetry::SystemSample{.cpuUsagePercent = 42,
+                .memoryUsedBytes = 73, .memoryAvailableBytes = 27, .utcTimestamp = utc}, std::nullopt, {});
+        }
+    }
+    const std::string before = fileContents(database);
+    const SharedCliDataDirectory shared(directory);
+
+    ASSERT_EQ(runCli(L"archive create incident --name Incident"), 0u);
+    ASSERT_EQ(runCli(L"archive add incident --from 1970-01-01T00:00:12Z --to 1970-01-01T00:00:14Z "
+        L"--include-samples"), 0u);
+
+    std::ifstream samples(directory / "investigations" / "incident" / "samples.jsonl");
+    std::string line;
+    int count = 0;
+    while (std::getline(samples, line)) ++count;
+    EXPECT_EQ(count, 2);
+    EXPECT_EQ(fileContents(database), before);
+}
+
+TEST_F(MonitoringTest, ProductionCliArchiveAddWhileOwnerSavesKeepsOwnerOperating) {
+    try {
+        static_cast<void>(MonitoringClient().read());
+        GTEST_SKIP() << "A monitoring owner already exists";
+    } catch (const ConnectionError&) {}
+    const SharedCliDataDirectory shared(directory);
+    ChildProcess owner(quote(executableDirectory() / "sentinel_test_cli.exe") + L" start", true);
+    std::optional<MonitoringStatus> status;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        try { status = MonitoringClient().read(); if (status->snapshot) break; }
+        catch (const ConnectionError&) {}
+        std::this_thread::sleep_for(10ms);
+    }
+    ASSERT_TRUE(status);
+    ASSERT_TRUE(status->snapshot);
+    const std::uint64_t firstSequence = status->snapshot->sequence;
+
+    ASSERT_EQ(runCli(L"archive create live --name Live"), 0u);
+    // Export repeatedly across several of the owner's saves.
+    const auto exportUntil = std::chrono::steady_clock::now() + 3s;
+    while (std::chrono::steady_clock::now() < exportUntil) {
+        ASSERT_EQ(runCli(L"archive add live --from 2000-01-01T00:00:00Z --to 2100-01-01T00:00:00Z "
+            L"--include-samples"), 0u);
+    }
+
+    const MonitoringStatus after = MonitoringClient().read();
+    EXPECT_EQ(after.health.state, MonitoringState::Operating);
+    EXPECT_EQ(after.generation, status->generation);
+    ASSERT_TRUE(after.snapshot);
+    EXPECT_GT(after.snapshot->sequence, firstSequence);
+    for (const Diagnostic& diagnostic : after.diagnostics) {
+        EXPECT_NE(diagnostic.source, "persistence") << diagnostic.operation << ": " << diagnostic.message;
+    }
+    EXPECT_GT(std::filesystem::file_size(directory / "investigations" / "live" / "samples.jsonl"), 0u);
+
+    ChildProcess interrupt(quote(executableDirectory() / "sentinel_test_owner.exe") + L" --interrupt " +
+        std::to_wstring(owner.getId()));
+    EXPECT_EQ(interrupt.wait(), 0u);
+    EXPECT_EQ(owner.wait(), 0u);
 }
 
 }  // namespace

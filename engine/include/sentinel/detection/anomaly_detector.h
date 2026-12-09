@@ -9,16 +9,18 @@
 
 namespace sentinel::detection {
 
+/** Stored in history: never renumber or reuse a value, only add new ones. */
 enum class EventType {
-    HighCpu,
-    HighMemory,
-    SamplingDelay,
+    HighCpu = 0,
+    HighMemory = 1,
+    SamplingDelay = 2,
 };
 
+/** Stored in history: never renumber or reuse a value, only add new ones. */
 enum class EventState {
-    Started,
-    Stopped,
-    Occurred,
+    Started = 0,
+    Stopped = 1,
+    Occurred = 2,
 };
 
 struct DetectionEvent {

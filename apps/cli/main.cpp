@@ -109,14 +109,8 @@ void printUsage() {
     if (argc < 5) { printUsage(); return 1; }
     const std::string_view action = argv[2];
     const std::string slug = argv[3];
-    const std::filesystem::path dbPath = sentinel::paths::databasePath();
-    if (action == "add" && !std::filesystem::exists(dbPath)) {
-        throw std::runtime_error("No Sentinel database exists yet");
-    }
-    std::filesystem::create_directories(sentinel::paths::localDataDirectory());
     std::filesystem::create_directories(sentinel::paths::archiveDirectory());
-    sentinel::storage::SQLiteStore store(dbPath, 0);
-    sentinel::storage::ArchiveManager archives(store, sentinel::paths::archiveDirectory());
+    sentinel::storage::ArchiveManager archives(sentinel::paths::archiveDirectory());
     if (action == "create") {
         if (argc != 6 || std::string_view(argv[4]) != "--name") {
             printUsage(); return 1;
@@ -161,7 +155,11 @@ void printUsage() {
         }
     }
     if (!hasFrom || !hasTo) throw std::invalid_argument("Archive add requires --from and --to");
-    archives.addToProject(slug, selection);
+    const std::filesystem::path dbPath = sentinel::paths::databasePath();
+    if (!std::filesystem::exists(dbPath)) throw std::runtime_error("No Sentinel database exists yet");
+    // Read-only, so exporting can neither change history nor delay a running owner's saves.
+    const sentinel::storage::SQLiteReader history(dbPath);
+    archives.addToProject(slug, selection, history);
     return 0;
 }
 
