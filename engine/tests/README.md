@@ -72,6 +72,19 @@ database byte-for-byte unchanged. Hourly retention is verified through the produ
 SQLite engine with controlled clocks, without restarting the owner.
 The existing process collector smoke check remains enabled.
 
+The `anomalies` history query is exercised the same way, against an owner reading a
+real temporary SQLite database: the half-open occurrence range with captured process
+groups and the monitoring state, filters by type and by process group (case-insensitive,
+executable aliases, answers in canonical names), `InvalidParams` for malformed or
+unknown parameters, pages of 200 that return every anomaly exactly once even when
+pages split anomalies sharing one occurrence time, answers while `Recovering` and
+`Failed` under injected persistence failure, `Unavailable` (not an empty list) when
+the read-only connection cannot open, a 4 MiB page refused as `TooLarge`, and, with a
+controlled query clock, a query past its time limit answered `Unavailable` with reason
+`Timeout` while sampling passes keep saving through the production engine. A client
+waits for an answer longer than that limit. `sentinel query anomalies --params ...`
+reads a real CLI owner's database filtered by type and group alias.
+
 `persistence_test.cpp` additionally covers stable tick replay after reopen,
 rollback, and failures after commit or during maintenance.
 Regression coverage also checks original SQLite error codes after rollback and
