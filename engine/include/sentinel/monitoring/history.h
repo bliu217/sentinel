@@ -22,12 +22,18 @@ namespace detail { struct HistoryInputs; }
  * Methods:
  * - `anomalies {from, to, types?, groups?, cursor?}`: anomalies that occurred in the UTC
  *   millisecond range `[from, to)`, with their captured process groups, in pages of 200.
+ * - `systemSeries {from, to, bucket}`: system CPU and memory minimum, average, and maximum per
+ *   bucket of `bucket` milliseconds over `[from, to)`, at most 1,000 buckets, each with its tick
+ *   count and the ticks one per `sampleInterval` would have given. A bucket without ticks has
+ *   null statistics.
  */
 class HistoryQueries {
 public:
-    HistoryQueries(std::filesystem::path database, std::function<MonitoringState()> readState);
+    /** `sampleInterval` is the owner's time between sampling passes, which sets each bucket's expected ticks. */
     HistoryQueries(std::filesystem::path database, std::function<MonitoringState()> readState,
-        detail::HistoryInputs inputs);
+        std::chrono::milliseconds sampleInterval);
+    HistoryQueries(std::filesystem::path database, std::function<MonitoringState()> readState,
+        std::chrono::milliseconds sampleInterval, detail::HistoryInputs inputs);
     ~HistoryQueries();
     HistoryQueries(const HistoryQueries&) = delete;
     HistoryQueries& operator=(const HistoryQueries&) = delete;

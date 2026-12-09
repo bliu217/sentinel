@@ -239,6 +239,24 @@ protected:
                 .memoryUsedBytes = 73, .memoryAvailableBytes = 27, .utcTimestamp = utc}, std::nullopt, {event});
         }
     }
+    /** One tick saved at `utcMs`, with a system sample unless `cpuUsagePercent` is absent. */
+    struct SavedSystemTick {
+        std::int64_t utcMs{};
+        std::optional<double> cpuUsagePercent;
+        std::uint64_t memoryUsedBytes{};
+    };
+    static void saveSystemTicks(const std::filesystem::path& database, const std::vector<SavedSystemTick>& ticks) {
+        sentinel::storage::SQLiteStore store(database);
+        for (const SavedSystemTick& tick : ticks) {
+            const std::chrono::system_clock::time_point utc{std::chrono::milliseconds(tick.utcMs)};
+            std::optional<sentinel::telemetry::SystemSample> system;
+            if (tick.cpuUsagePercent) {
+                system = sentinel::telemetry::SystemSample{.cpuUsagePercent = *tick.cpuUsagePercent,
+                    .memoryUsedBytes = tick.memoryUsedBytes, .memoryAvailableBytes = 1000, .utcTimestamp = utc};
+            }
+            store.writeTick(utc, system, std::nullopt, {});
+        }
+    }
     /** Answer history methods from `history` beside the monitor's status. */
     [[nodiscard]] static MethodHandler historyMethods(const HistoryQueries& history) {
         return [&history](const std::string& method, const nlohmann::json& params) {
@@ -1447,7 +1465,7 @@ TEST_F(MonitoringTest, AnomaliesQueryReturnsSavedAnomaliesInRangeWithProcessGrou
         {30, EventType::HighCpu, EventState::Stopped, 40, {L"Cursor"}},
         {40, EventType::SamplingDelay, EventState::Occurred, 2500, {}}});
     Monitor monitor({}, directory / "diagnostics.log", inputs());
-    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
     MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
     monitor.poll();
 
@@ -1474,7 +1492,7 @@ TEST_F(MonitoringTest, AnomaliesQueryFiltersByTypeAndByProcessGroupAliasAnswersI
         {4, EventType::SamplingDelay, EventState::Occurred, 2500, {}},
         {5, EventType::HighMemory, EventState::Stopped, 50, {L"Cursor"}}});
     Monitor monitor({}, directory / "diagnostics.log", inputs());
-    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
     MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
     const MonitoringClient client(channel);
     const auto occurred = [&](nlohmann::json params) {
@@ -1518,7 +1536,7 @@ TEST_F(MonitoringTest, AnomaliesQueryMatchesNonAsciiProcessGroupNamesCaseInsensi
         {2, EventType::HighCpu, EventState::Started, 95, {L"\u041f\u0440\u0438\u0432\u0435\u0442.exe"}},
         {3, EventType::HighCpu, EventState::Started, 95, {L"editeur.exe"}}});
     Monitor monitor({}, directory / "diagnostics.log", inputs());
-    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
     MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
     const auto occurred = [&](const std::wstring& group) {
         const Response response = MonitoringClient(channel).request("anomalies",
@@ -1548,7 +1566,7 @@ TEST_F(MonitoringTest, AnomaliesQueryPagesOf200ReturnEveryAnomalyInTheRangeExact
     const auto database = directory / "sentinel.db";
     saveAnomalies(database, anomalies);
     Monitor monitor({}, directory / "diagnostics.log", inputs());
-    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
     MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
     const MonitoringClient client(channel);
 
@@ -1581,7 +1599,7 @@ TEST_F(MonitoringTest, AnomaliesQueryAnswersSavedHistoryWhileRecoveringAndFailed
     saveAnomalies(database, {{1, EventType::HighCpu, EventState::Started, 95, {L"Cursor"}},
         {2, EventType::HighCpu, EventState::Stopped, 40, {L"Cursor"}}});
     Monitor monitor({}, directory / "diagnostics.log", inputs());
-    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
     MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
     const MonitoringClient client(channel);
     const auto query = [&] {
@@ -1615,7 +1633,7 @@ TEST_F(MonitoringTest, AnomaliesQueryIsUnavailableNotEmptyWhenTheReadConnectionC
     Monitor monitor({}, directory / "diagnostics.log", inputs());
     monitor.poll();
     const auto expectUnavailable = [&](const std::filesystem::path& database, const char* situation) {
-        const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+        const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
         MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
         const Response response = MonitoringClient(channel).request("anomalies", {{"from", 0}, {"to", 10'000}});
         ASSERT_TRUE(response.error) << situation << ": " << response.raw;
@@ -1665,7 +1683,7 @@ TEST_F(MonitoringTest, AnomaliesQueryPastItsTimeLimitIsUnavailableWithTimeoutWhi
         clockChanged.wait(lock, [&] { return isReleased; });
         return queryStart + 3s;
     };
-    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, std::move(historyInputs));
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s, std::move(historyInputs));
     MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
     monitor.poll();
     ASSERT_EQ(monitor.read().health.state, MonitoringState::Operating);
@@ -1714,7 +1732,7 @@ TEST_F(MonitoringTest, AnomaliesQueryOnALockedDatabaseTimesOutWithinItsLimitNotT
     Monitor monitor({}, directory / "diagnostics.log", inputs());
     detail::HistoryInputs historyInputs;
     historyInputs.timeLimit = 300ms;
-    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, std::move(historyInputs));
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s, std::move(historyInputs));
     MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
 
     const auto started = std::chrono::steady_clock::now();
@@ -1825,6 +1843,60 @@ TEST_F(MonitoringTest, ProductionCliQueryAnomaliesReadsTheRunningOwnersDatabaseF
     EXPECT_EQ(owner.wait(), 0u);
 }
 
+TEST_F(MonitoringTest, ProductionCliQuerySystemSeriesBucketsTheRunningOwnersSavedTicks) {
+    try {
+        static_cast<void>(MonitoringClient().read());
+        GTEST_SKIP() << "A monitoring owner already exists";
+    } catch (const ConnectionError&) {}
+    // Ticks the owner saved an hour ago, recent enough to survive its startup retention.
+    const std::int64_t from = (std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count() - 3600) * 1000;
+    saveSystemTicks(directory / "sentinel.db", {{from, 10, 100}, {from + 1'000, 20, 200}, {from + 2'000, 60, 600},
+        {from + 7'000, 40, 400}});
+    const SharedCliDataDirectory shared(directory);
+    ChildProcess owner(quote(executableDirectory() / "sentinel_test_cli.exe") + L" start", true);
+    std::optional<MonitoringStatus> status;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        try { status = MonitoringClient().read(); if (status->snapshot) break; }
+        catch (const ConnectionError&) {}
+        std::this_thread::sleep_for(10ms);
+    }
+    ASSERT_TRUE(status);
+    ASSERT_TRUE(status->snapshot);
+
+    // The production owner samples once a second, so each 5-second bucket expects five ticks.
+    const auto [code, printed] = runCliPrinting(L"query systemSeries --params " +
+        jsonArgument({{"from", from}, {"to", from + 15'000}, {"bucket", 5'000}}), directory / "series.json");
+    ASSERT_EQ(code, 0u) << printed;
+    const auto json = nlohmann::json::parse(printed);
+    EXPECT_EQ(json.at("protocol"), 2);
+    const auto& result = json.at("result");
+    EXPECT_EQ(result.at("monitoringState"), "Operating");
+    const auto& buckets = result.at("buckets");
+    ASSERT_EQ(buckets.size(), 3u) << printed;
+    EXPECT_EQ(buckets.at(0).at("startUtcMs"), from);
+    EXPECT_EQ(buckets.at(0).at("tickCount"), 3);
+    EXPECT_EQ(buckets.at(0).at("expectedTickCount"), 5);
+    EXPECT_EQ(buckets.at(0).at("cpuUsagePercent"), nlohmann::json({{"min", 10.0}, {"avg", 30.0}, {"max", 60.0}}));
+    EXPECT_EQ(buckets.at(0).at("memoryUsedBytes"), nlohmann::json({{"min", 100}, {"avg", 300.0}, {"max", 600}}));
+    EXPECT_EQ(buckets.at(1).at("tickCount"), 1);
+    EXPECT_EQ(buckets.at(1).at("cpuUsagePercent").at("avg"), 40.0);
+    EXPECT_EQ(buckets.at(2).at("tickCount"), 0);
+    EXPECT_TRUE(buckets.at(2).at("cpuUsagePercent").is_null());
+    EXPECT_TRUE(buckets.at(2).at("memoryUsedBytes").is_null());
+
+    const auto [tooManyCode, tooMany] = runCliPrinting(L"query systemSeries --params " +
+        jsonArgument({{"from", from}, {"to", from + 86'400'000}, {"bucket", 1'000}}), directory / "too-many.json");
+    EXPECT_EQ(tooManyCode, 2u);
+    EXPECT_EQ(nlohmann::json::parse(tooMany).at("error").at("kind"), "InvalidParams");
+
+    ChildProcess interrupt(quote(executableDirectory() / "sentinel_test_owner.exe") + L" --interrupt " +
+        std::to_wstring(owner.getId()));
+    EXPECT_EQ(interrupt.wait(), 0u);
+    EXPECT_EQ(owner.wait(), 0u);
+}
+
 TEST_F(MonitoringTest, AnomaliesPageOverTheFourMebibyteResponseLimitIsRefusedAsTooLarge) {
     // Twenty anomalies, each capturing a group with a 250,000-character name: about 5 MB as one page.
     std::vector<SavedAnomaly> anomalies;
@@ -1835,7 +1907,7 @@ TEST_F(MonitoringTest, AnomaliesPageOverTheFourMebibyteResponseLimitIsRefusedAsT
     const auto database = directory / "sentinel.db";
     saveAnomalies(database, anomalies);
     Monitor monitor({}, directory / "diagnostics.log", inputs());
-    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
     MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
     const MonitoringClient client(channel);
 
@@ -1867,7 +1939,7 @@ TEST_F(MonitoringTest, AnomaliesQueryRefusesMalformedParamsWithInvalidParams) {
     const auto database = directory / "sentinel.db";
     saveAnomalies(database, {{1, EventType::HighCpu, EventState::Started, 95, {}}});
     Monitor monitor({}, directory / "diagnostics.log", inputs());
-    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
     MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
     const MonitoringClient client(channel);
     const nlohmann::json range{{"from", 0}, {"to", 10'000}};
@@ -1880,7 +1952,9 @@ TEST_F(MonitoringTest, AnomaliesQueryRefusesMalformedParamsWithInvalidParams) {
             nlohmann::json{{"to", 10'000}}, with("from", "yesterday"), with("to", 1.5),
             with("from", 20'000), with("types", "HighCpu"), with("types", {"HighCPU"}), with("types", {1}),
             with("groups", "cursor"), with("groups", {""}), with("groups", {7}), with("cursor", 5),
-            with("cursor", "page-two"), with("cursor", "1.2.3"), with("limit", 10)}) {
+            with("cursor", "page-two"), with("cursor", "1.2.3"), with("limit", 10),
+            with("to", 2'000'000'000'000'000), with("from", -2'000'000'000'000'000),
+            with("from", 18'446'744'073'709'551'611ULL)}) {
         const Response response = client.request("anomalies", params);
         ASSERT_TRUE(response.error) << params.dump();
         EXPECT_EQ(response.error->kind, ErrorKind::InvalidParams) << params.dump();
@@ -1894,6 +1968,147 @@ TEST_F(MonitoringTest, AnomaliesQueryRefusesMalformedParamsWithInvalidParams) {
     // An owner without history still refuses the method as unknown.
     MonitoringOwner plain([&] { return monitor.read(); }, channel + L"-plain");
     EXPECT_EQ(MonitoringClient(channel + L"-plain").request("anomalies", range).error->kind, ErrorKind::UnknownMethod);
+}
+
+TEST_F(MonitoringTest, SystemSeriesQueryReturnsCpuAndMemoryMinimumAverageAndMaximumPerBucketWithMonitoringState) {
+    const auto database = directory / "sentinel.db";
+    // Two 3-second buckets from 10 s; ticks outside [10 s, 16 s) belong to neither.
+    saveSystemTicks(database, {{9'000, 99, 9999}, {10'000, 10, 100}, {11'000, 20, 300}, {12'000, 60, 200},
+        {13'000, 30, 400}, {14'500, 50, 800}, {16'000, 99, 9999}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    monitor.poll();
+
+    const Response response = MonitoringClient(channel).request("systemSeries",
+        {{"from", 10'000}, {"to", 16'000}, {"bucket", 3'000}});
+    ASSERT_FALSE(response.error) << response.raw;
+    EXPECT_EQ(*response.result, nlohmann::json::parse(R"({
+        "monitoringState": "Operating",
+        "buckets": [
+            {"startUtcMs": 10000, "endUtcMs": 13000, "tickCount": 3, "expectedTickCount": 3,
+             "cpuUsagePercent": {"min": 10.0, "avg": 30.0, "max": 60.0},
+             "memoryUsedBytes": {"min": 100, "avg": 200.0, "max": 300}},
+            {"startUtcMs": 13000, "endUtcMs": 16000, "tickCount": 2, "expectedTickCount": 3,
+             "cpuUsagePercent": {"min": 30.0, "avg": 40.0, "max": 50.0},
+             "memoryUsedBytes": {"min": 400, "avg": 600.0, "max": 800}}]})"));
+}
+
+TEST_F(MonitoringTest, SystemSeriesQueryReportsPartialAndEmptyBucketsWithoutInterpolating) {
+    const auto database = directory / "sentinel.db";
+    // A 2-second sampling interval: a full 10-second bucket holds five ticks.
+    saveSystemTicks(database, {{0, 10, 100}, {2'000, 10, 100}, {4'000, 20, 200}, {6'000, 20, 200},
+        {8'000, 40, 400},
+        // Nothing in [10 s, 20 s); a tick without a system sample counts but adds no statistics.
+        {21'000, 70, 700}, {23'000, std::nullopt, 0},
+        {31'000, std::nullopt, 0}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 2s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+
+    const Response response = MonitoringClient(channel).request("systemSeries",
+        {{"from", 0}, {"to", 35'000}, {"bucket", 10'000}});
+    ASSERT_FALSE(response.error) << response.raw;
+    // The last bucket ends at `to`, so it expects only the ticks its five seconds could hold.
+    EXPECT_EQ(response.result->at("buckets"), nlohmann::json::parse(R"([
+        {"startUtcMs": 0, "endUtcMs": 10000, "tickCount": 5, "expectedTickCount": 5,
+         "cpuUsagePercent": {"min": 10.0, "avg": 20.0, "max": 40.0},
+         "memoryUsedBytes": {"min": 100, "avg": 200.0, "max": 400}},
+        {"startUtcMs": 10000, "endUtcMs": 20000, "tickCount": 0, "expectedTickCount": 5,
+         "cpuUsagePercent": null, "memoryUsedBytes": null},
+        {"startUtcMs": 20000, "endUtcMs": 30000, "tickCount": 2, "expectedTickCount": 5,
+         "cpuUsagePercent": {"min": 70.0, "avg": 70.0, "max": 70.0},
+         "memoryUsedBytes": {"min": 700, "avg": 700.0, "max": 700}},
+        {"startUtcMs": 30000, "endUtcMs": 35000, "tickCount": 1, "expectedTickCount": 2,
+         "cpuUsagePercent": null, "memoryUsedBytes": null}])"));
+}
+
+TEST_F(MonitoringTest, SystemSeriesQueryRefusesMoreThan1000BucketsAndMalformedParamsWithInvalidParams) {
+    const auto database = directory / "sentinel.db";
+    saveSystemTicks(database, {{0, 10, 100}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const MonitoringClient client(channel);
+    const auto series = [](std::int64_t from, std::int64_t to, nlohmann::json bucket) {
+        return nlohmann::json{{"from", from}, {"to", to}, {"bucket", std::move(bucket)}};
+    };
+
+    // Exactly 1,000 buckets is answered, the last one shorter than the rest.
+    const Response most = client.request("systemSeries", series(0, 999'500, 1'000));
+    ASSERT_TRUE(most.result) << most.raw.substr(0, 200);
+    EXPECT_EQ(most.result->at("buckets").size(), 1000u);
+    EXPECT_EQ(most.result->at("buckets").back().at("endUtcMs"), 999'500);
+    // A time far from now keeps its exact milliseconds.
+    const Response distant = client.request("systemSeries", series(0, 900'000'000'000'000, 1'000'000'000'000));
+    ASSERT_TRUE(distant.result) << distant.raw.substr(0, 200);
+    EXPECT_EQ(distant.result->at("buckets").size(), 900u);
+    EXPECT_EQ(distant.result->at("buckets").back().at("endUtcMs"), 900'000'000'000'000);
+    // One millisecond more needs a 1,001st bucket.
+    for (const nlohmann::json& params : {series(0, 1'000'001, 1'000), series(0, 86'400'000, 60'000),
+            series(INT64_MIN, INT64_MAX, INT64_MAX)}) {
+        const Response tooMany = client.request("systemSeries", params);
+        ASSERT_TRUE(tooMany.error) << params.dump();
+        EXPECT_EQ(tooMany.error->kind, ErrorKind::InvalidParams) << params.dump();
+        EXPECT_FALSE(tooMany.error->message.empty());
+    }
+
+    nlohmann::json unknown = series(0, 10'000, 1'000);
+    unknown["groups"] = {"cursor"};
+    for (const nlohmann::json& params : {nlohmann::json::object(), nlohmann::json{{"from", 0}, {"to", 10'000}},
+            series(0, 10'000, 0), series(0, 10'000, -1'000), series(0, 10'000, 1.5), series(0, 10'000, "1m"),
+            series(10'000, 0, 1'000), nlohmann::json{{"from", "0"}, {"to", 10'000}, {"bucket", 1'000}}, unknown,
+            // Beyond the times the owner can represent, rather than read as some other time.
+            series(0, 2'000'000'000'000'000, 1'000'000'000'000),
+            series(-2'000'000'000'000'000, 0, 1'000'000'000'000)}) {
+        const Response response = client.request("systemSeries", params);
+        ASSERT_TRUE(response.error) << params.dump();
+        EXPECT_EQ(response.error->kind, ErrorKind::InvalidParams) << params.dump();
+    }
+    // An empty range has no buckets.
+    const Response empty = client.request("systemSeries", series(5'000, 5'000, 1'000));
+    ASSERT_TRUE(empty.result) << empty.raw;
+    EXPECT_TRUE(empty.result->at("buckets").empty());
+}
+
+TEST_F(MonitoringTest, SystemSeriesQueryAnswersWhileRecoveringAndFailedAndIsUnavailableWhenUnreadable) {
+    const auto database = directory / "sentinel.db";
+    saveSystemTicks(database, {{0, 10, 100}, {1'000, 30, 300}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const MonitoringClient client(channel);
+    const nlohmann::json range{{"from", 0}, {"to", 2'000}, {"bucket", 2'000}};
+    const auto query = [&] {
+        const Response response = client.request("systemSeries", range);
+        EXPECT_TRUE(response.result) << response.raw;
+        return response.result.value_or(nlohmann::json::object());
+    };
+    monitor.poll();
+    EXPECT_EQ(query().at("monitoringState"), "Operating");
+
+    hasWriteFailure = true; // Injected persistence failure: every save is refused.
+    now += 1s;
+    monitor.poll();
+    ASSERT_EQ(monitor.read().health.state, MonitoringState::Recovering);
+    EXPECT_EQ(query().at("monitoringState"), "Recovering");
+    for (const auto delay : {1s, 2s, 4s}) {
+        now += delay;
+        monitor.poll();
+    }
+    ASSERT_EQ(monitor.read().health.state, MonitoringState::Failed);
+    const nlohmann::json failed = query();
+    EXPECT_EQ(failed.at("monitoringState"), "Failed");
+    EXPECT_EQ(failed.at("buckets").at(0).at("tickCount"), 2);
+    EXPECT_EQ(failed.at("buckets").at(0).at("cpuUsagePercent").at("avg"), 20.0);
+
+    // A database that cannot be read is Unavailable, never a series of empty buckets.
+    const HistoryQueries missing(directory / "missing.db", [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner missingOwner([&] { return monitor.read(); }, channel + L"-missing", historyMethods(missing));
+    const Response unreadable = MonitoringClient(channel + L"-missing").request("systemSeries", range);
+    ASSERT_TRUE(unreadable.error) << unreadable.raw;
+    EXPECT_EQ(unreadable.error->kind, ErrorKind::Unavailable);
+    EXPECT_EQ(unreadable.error->reason, ErrorReason::Unreadable);
 }
 
 }  // namespace

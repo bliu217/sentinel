@@ -76,7 +76,7 @@ The `anomalies` history query is exercised the same way, against an owner readin
 real temporary SQLite database: the half-open occurrence range with captured process
 groups and the monitoring state, filters by type and by process group (case-insensitive
 beyond ASCII, known executable aliases only, answers in canonical names), `InvalidParams` for malformed or
-unknown parameters, pages of 200 that return every anomaly exactly once even when
+unknown parameters and times beyond the clock's range, pages of 200 that return every anomaly exactly once even when
 pages split anomalies sharing one occurrence time, answers while `Recovering` and
 `Failed` under injected persistence failure, `Unavailable` (not an empty list) when
 the read-only connection cannot open, a 4 MiB page refused as `TooLarge`, and, with a
@@ -86,6 +86,16 @@ database held under another connection's exclusive write lock answered `Timeout`
 within the query's limit rather than after SQLite's own lock wait. A client
 waits for an answer longer than that limit. `sentinel query anomalies --params ...`
 reads a real CLI owner's database filtered by type and group alias.
+
+The `systemSeries` history query is exercised against the same kind of owner: CPU and
+memory minimum, average, and maximum per bucket with the monitoring state, a partial
+bucket's `tickCount` against `expectedTickCount` from the sampling interval, a shorter
+final bucket, an empty bucket and a tick without a system sample reported with `null`
+statistics rather than interpolated values, exactly 1,000 buckets answered and more
+refused as `InvalidParams` along with malformed parameters and times beyond the clock's
+range, a distant but representable range answered exactly, answers while `Recovering`
+and `Failed`, and `Unavailable` when the database cannot be read.
+`sentinel query systemSeries --params ...` buckets a real CLI owner's saved ticks.
 
 `persistence_test.cpp` additionally covers stable tick replay after reopen,
 rollback, and failures after commit or during maintenance.

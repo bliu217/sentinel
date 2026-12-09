@@ -209,7 +209,7 @@ void printUsage() {
         sentinel::paths::localDataDirectory() / "diagnostics.log");
     // History is answered on its own read-only connections, never the monitor's (ADR 0003).
     const sentinel::monitoring::HistoryQueries history(sentinel::paths::databasePath(),
-        [&monitor] { return monitor.state(); });
+        [&monitor] { return monitor.state(); }, config.sampleInterval);
     sentinel::monitoring::MonitoringOwner owner([&monitor] { return monitor.read(); }, L"default",
         [&history](const std::string& method, const nlohmann::json& params) { return history.answer(method, params); });
     std::filesystem::create_directories(sentinel::paths::localDataDirectory());
