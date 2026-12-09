@@ -2007,4 +2007,44 @@ TEST_F(MonitoringTest, SystemSeriesQueryRefusesMoreThan1000BucketsAndMalformedPa
     EXPECT_TRUE(empty.result->at("buckets").empty());
 }
 
+TEST_F(MonitoringTest, SystemSeriesQueryAnswersWhileRecoveringAndFailedAndIsUnavailableWhenUnreadable) {
+    const auto database = directory / "sentinel.db";
+    saveSystemTicks(database, {{0, 10, 100}, {1'000, 30, 300}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const MonitoringClient client(channel);
+    const nlohmann::json range{{"from", 0}, {"to", 2'000}, {"bucket", 2'000}};
+    const auto query = [&] {
+        const Response response = client.request("systemSeries", range);
+        EXPECT_TRUE(response.result) << response.raw;
+        return response.result.value_or(nlohmann::json::object());
+    };
+    monitor.poll();
+    EXPECT_EQ(query().at("monitoringState"), "Operating");
+
+    hasWriteFailure = true; // Injected persistence failure: every save is refused.
+    now += 1s;
+    monitor.poll();
+    ASSERT_EQ(monitor.read().health.state, MonitoringState::Recovering);
+    EXPECT_EQ(query().at("monitoringState"), "Recovering");
+    for (const auto delay : {1s, 2s, 4s}) {
+        now += delay;
+        monitor.poll();
+    }
+    ASSERT_EQ(monitor.read().health.state, MonitoringState::Failed);
+    const nlohmann::json failed = query();
+    EXPECT_EQ(failed.at("monitoringState"), "Failed");
+    EXPECT_EQ(failed.at("buckets").at(0).at("tickCount"), 2);
+    EXPECT_EQ(failed.at("buckets").at(0).at("cpuUsagePercent").at("avg"), 20.0);
+
+    // A database that cannot be read is Unavailable, never a series of empty buckets.
+    const HistoryQueries missing(directory / "missing.db", [&] { return monitor.read().health.state; });
+    MonitoringOwner missingOwner([&] { return monitor.read(); }, channel + L"-missing", historyMethods(missing));
+    const Response unreadable = MonitoringClient(channel + L"-missing").request("systemSeries", range);
+    ASSERT_TRUE(unreadable.error) << unreadable.raw;
+    EXPECT_EQ(unreadable.error->kind, ErrorKind::Unavailable);
+    EXPECT_EQ(unreadable.error->reason, ErrorReason::Unreadable);
+}
+
 }  // namespace
