@@ -1938,4 +1938,33 @@ TEST_F(MonitoringTest, SystemSeriesQueryReturnsCpuAndMemoryMinimumAverageAndMaxi
              "memoryUsedBytes": {"min": 400, "avg": 600.0, "max": 800}}]})"));
 }
 
+TEST_F(MonitoringTest, SystemSeriesQueryReportsPartialAndEmptyBucketsWithoutInterpolating) {
+    const auto database = directory / "sentinel.db";
+    // A 2-second sampling interval: a full 10-second bucket holds five ticks.
+    saveSystemTicks(database, {{0, 10, 100}, {2'000, 10, 100}, {4'000, 20, 200}, {6'000, 20, 200},
+        {8'000, 40, 400},
+        // Nothing in [10 s, 20 s); a tick without a system sample counts but adds no statistics.
+        {21'000, 70, 700}, {23'000, std::nullopt, 0},
+        {31'000, std::nullopt, 0}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 2s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+
+    const Response response = MonitoringClient(channel).request("systemSeries",
+        {{"from", 0}, {"to", 35'000}, {"bucket", 10'000}});
+    ASSERT_FALSE(response.error) << response.raw;
+    // The last bucket ends at `to`, so it expects only the ticks its five seconds could hold.
+    EXPECT_EQ(response.result->at("buckets"), nlohmann::json::parse(R"([
+        {"startUtcMs": 0, "endUtcMs": 10000, "tickCount": 5, "expectedTickCount": 5,
+         "cpuUsagePercent": {"min": 10.0, "avg": 20.0, "max": 40.0},
+         "memoryUsedBytes": {"min": 100, "avg": 200.0, "max": 400}},
+        {"startUtcMs": 10000, "endUtcMs": 20000, "tickCount": 0, "expectedTickCount": 5,
+         "cpuUsagePercent": null, "memoryUsedBytes": null},
+        {"startUtcMs": 20000, "endUtcMs": 30000, "tickCount": 2, "expectedTickCount": 5,
+         "cpuUsagePercent": {"min": 70.0, "avg": 70.0, "max": 70.0},
+         "memoryUsedBytes": {"min": 700, "avg": 700.0, "max": 700}},
+        {"startUtcMs": 30000, "endUtcMs": 35000, "tickCount": 1, "expectedTickCount": 2,
+         "cpuUsagePercent": null, "memoryUsedBytes": null}])"));
+}
+
 }  // namespace
