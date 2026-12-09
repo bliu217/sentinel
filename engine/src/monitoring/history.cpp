@@ -128,11 +128,27 @@ void requireKnownParams(const Json& params, const std::set<std::string>& known) 
         {"processContext", std::move(context)}};
 }
 
+/** A whole number of milliseconds greater than zero. */
+[[nodiscard]] std::int64_t requirePositiveMillis(const Json& params, const char* name) {
+    const auto value = params.find(name);
+    if (value == params.end() || !value->is_number_integer() || value->get<std::int64_t>() <= 0) {
+        refuseParams(std::string(name) + " must be a whole number of milliseconds greater than zero");
+    }
+    return value->get<std::int64_t>();
+}
+
+template<class T>
+[[nodiscard]] Json encodeStatistics(const std::optional<storage::Statistics<T>>& statistics) {
+    if (!statistics) return nullptr;
+    return {{"min", statistics->minimum}, {"avg", statistics->average}, {"max", statistics->maximum}};
+}
+
 }  // namespace
 
 struct HistoryQueries::Impl {
     std::filesystem::path database;
     std::function<MonitoringState()> readState;
+    std::chrono::milliseconds sampleInterval;
     detail::HistoryInputs inputs;
 
     [[nodiscard]] bool isPast(SteadyClock::time_point deadline) const { return inputs.steadyNow() >= deadline; }
@@ -173,26 +189,68 @@ struct HistoryQueries::Impl {
         for (const storage::StoredAnomaly& anomaly : found) list.push_back(encodeAnomaly(anomaly));
         return {{"monitoringState", readState()}, {"anomalies", std::move(list)}, {"nextCursor", std::move(next)}};
     }
+
+    [[nodiscard]] Json systemSeries(const Json& params, SteadyClock::time_point deadline) const {
+        requireKnownParams(params, {"from", "to", "bucket"});
+        const std::int64_t from = detail::millis(requireUtc(params, "from"));
+        const std::int64_t to = detail::millis(requireUtc(params, "to"));
+        const std::int64_t bucket = requirePositiveMillis(params, "bucket");
+        if (to < from) refuseParams("to must not be earlier than from");
+        // Unsigned, so the span of any valid range is exact; bucket offsets must fit a signed millisecond.
+        const std::uint64_t span = static_cast<std::uint64_t>(to) - static_cast<std::uint64_t>(from);
+        if (span > static_cast<std::uint64_t>(INT64_MAX)) refuseParams("The range from to to is too long");
+        const std::uint64_t count = span / static_cast<std::uint64_t>(bucket)
+            + (span % static_cast<std::uint64_t>(bucket) != 0 ? 1 : 0);
+        if (count > static_cast<std::uint64_t>(detail::HISTORY_MAX_BUCKETS)) {
+            refuseParams("The range holds " + std::to_string(count) + " buckets; at most "
+                + std::to_string(detail::HISTORY_MAX_BUCKETS) + " are allowed, so choose a larger bucket");
+        }
+        const auto reader = open(deadline);
+        const std::vector<storage::SystemBucket> found = reader->readSystemSeries({from, to, bucket});
+        Json buckets = Json::array();
+        auto next = found.begin();
+        for (std::int64_t index = 0; index < static_cast<std::int64_t>(count); ++index) {
+            const std::int64_t start = from + index * bucket;
+            // The last bucket ends at `to`, so it may be shorter than the others.
+            const std::int64_t end = to - start > bucket ? start + bucket : to;
+            Json item{{"startUtcMs", start}, {"endUtcMs", end}, {"tickCount", 0},
+                {"expectedTickCount", (end - start) / sampleInterval.count()},
+                {"cpuUsagePercent", nullptr}, {"memoryUsedBytes", nullptr}};
+            if (next != found.end() && next->index == index) {
+                item["tickCount"] = next->tickCount;
+                item["cpuUsagePercent"] = encodeStatistics(next->cpuUsagePercent);
+                item["memoryUsedBytes"] = encodeStatistics(next->memoryUsedBytes);
+                ++next;
+            }
+            buckets.push_back(std::move(item));
+        }
+        return {{"monitoringState", readState()}, {"buckets", std::move(buckets)}};
+    }
 };
 
-HistoryQueries::HistoryQueries(std::filesystem::path database, std::function<MonitoringState()> readState)
-    : HistoryQueries(std::move(database), std::move(readState), detail::HistoryInputs{}) {}
+HistoryQueries::HistoryQueries(std::filesystem::path database, std::function<MonitoringState()> readState,
+    std::chrono::milliseconds sampleInterval)
+    : HistoryQueries(std::move(database), std::move(readState), sampleInterval, detail::HistoryInputs{}) {}
 
 HistoryQueries::HistoryQueries(std::filesystem::path database, std::function<MonitoringState()> readState,
-    detail::HistoryInputs inputs)
-    : impl_(std::make_unique<Impl>(std::move(database), std::move(readState), std::move(inputs))) {
-    if (!impl_->readState || !impl_->inputs.steadyNow || impl_->inputs.pageSize < 1) {
-        throw std::invalid_argument("History queries require a state reader, a clock, and a page size");
+    std::chrono::milliseconds sampleInterval, detail::HistoryInputs inputs)
+    : impl_(std::make_unique<Impl>(std::move(database), std::move(readState), sampleInterval, std::move(inputs))) {
+    if (!impl_->readState || !impl_->inputs.steadyNow || impl_->inputs.pageSize < 1
+        || impl_->sampleInterval <= std::chrono::milliseconds::zero()) {
+        throw std::invalid_argument("History queries require a state reader, a clock, a page size, and a sample interval");
     }
 }
 
 HistoryQueries::~HistoryQueries() = default;
 
 std::optional<MethodAnswer> HistoryQueries::answer(const std::string& method, const Json& params) const {
-    if (method != "anomalies") return std::nullopt;
+    Json (Impl::*query)(const Json&, SteadyClock::time_point) const = nullptr;
+    if (method == "anomalies") query = &Impl::anomalies;
+    else if (method == "systemSeries") query = &Impl::systemSeries;
+    else return std::nullopt;
     const SteadyClock::time_point deadline = impl_->inputs.steadyNow() + impl_->inputs.timeLimit;
     try {
-        Json result = impl_->anomalies(params, deadline);
+        Json result = ((*impl_).*query)(params, deadline);
         // A query that finished only after its limit is still refused, so the limit holds end to end.
         if (impl_->isPast(deadline)) return timedOut();
         return result;

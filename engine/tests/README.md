@@ -87,6 +87,15 @@ within the query's limit rather than after SQLite's own lock wait. A client
 waits for an answer longer than that limit. `sentinel query anomalies --params ...`
 reads a real CLI owner's database filtered by type and group alias.
 
+The `systemSeries` history query is exercised against the same kind of owner: CPU and
+memory minimum, average, and maximum per bucket with the monitoring state, a partial
+bucket's `tickCount` against `expectedTickCount` from the sampling interval, a shorter
+final bucket, an empty bucket and a tick without a system sample reported with `null`
+statistics rather than interpolated values, exactly 1,000 buckets answered and more
+refused as `InvalidParams` along with malformed parameters, answers while `Recovering`
+and `Failed`, and `Unavailable` when the database cannot be read.
+`sentinel query systemSeries --params ...` buckets a real CLI owner's saved ticks.
+
 `persistence_test.cpp` additionally covers stable tick replay after reopen,
 rollback, and failures after commit or during maintenance.
 Regression coverage also checks original SQLite error codes after rollback and
