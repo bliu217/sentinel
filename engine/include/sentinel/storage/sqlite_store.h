@@ -90,29 +90,33 @@ struct AnomalyQuery {
 };
 
 /**
- * Ticks saved in `[from, to)`, summarised per bucket: bucket `n` starts at `from + n * bucket`
- * milliseconds. The caller keeps `to - from` within `std::int64_t`.
+ * Ticks saved in `[from, to)`, summarised per bucket. Buckets start at `from` and step by
+ * `bucket`; the last one ends at `to`, so it may be shorter. Times are whole milliseconds,
+ * `from <= to`, and `bucket` is positive.
  */
 struct SystemSeriesQuery {
-    std::int64_t fromUtcMilliseconds{};
-    std::int64_t toUtcMilliseconds{};
-    std::int64_t bucketMilliseconds{};
+    std::chrono::system_clock::time_point from;
+    std::chrono::system_clock::time_point to;
+    std::chrono::milliseconds bucket{};
+    /** How many buckets cover the range; none when `from == to`. */
+    [[nodiscard]] std::int64_t bucketCount() const;
 };
 
-/** The minimum, average, and maximum of one measurement over the ticks that had it. */
+/** The minimum, average, and maximum of one system measurement over the ticks that had it. */
 template<class T>
-struct Statistics {
+struct MeasurementSummary {
     T minimum{};
     double average{};
     T maximum{};
 };
 
-/** One bucket holding at least one tick; statistics are absent when none of its ticks had a system sample. */
+/** One bucket of a system series; summaries are absent when none of its ticks, if any, had a system sample. */
 struct SystemBucket {
-    std::int64_t index{};
+    std::chrono::system_clock::time_point start;
+    std::chrono::system_clock::time_point end;
     std::int64_t tickCount{};
-    std::optional<Statistics<double>> cpuUsagePercent;
-    std::optional<Statistics<std::int64_t>> memoryUsedBytes;
+    std::optional<MeasurementSummary<double>> cpuUsagePercent;
+    std::optional<MeasurementSummary<std::int64_t>> memoryUsedBytes;
 };
 
 class SQLiteStore {
@@ -191,7 +195,7 @@ public:
         std::int64_t limit = 256) const;
     /** One page of anomalies in occurrence order, each with its captured process groups. */
     [[nodiscard]] std::vector<StoredAnomaly> readAnomalies(const AnomalyQuery& query) const;
-    /** The buckets that hold at least one tick, in time order; empty buckets are left out. */
+    /** Every bucket of the range in time order, those without ticks included; the caller bounds `bucketCount`. */
     [[nodiscard]] std::vector<SystemBucket> readSystemSeries(const SystemSeriesQuery& query) const;
     [[nodiscard]] const std::string& storeId() const noexcept { return storeId_; }
 

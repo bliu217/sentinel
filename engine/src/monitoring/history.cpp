@@ -8,6 +8,7 @@
 #include <sqlite3.h>
 
 #include <charconv>
+#include <map>
 #include <set>
 
 namespace sentinel::monitoring {
@@ -63,6 +64,21 @@ void requireKnownParams(const Json& params, const std::set<std::string>& known) 
             + std::to_string(latest.count()) + " milliseconds");
     }
     return std::chrono::system_clock::time_point{utc};
+}
+
+/** The half-open UTC range `[from, to)` every history method takes. */
+struct UtcRange {
+    std::chrono::system_clock::time_point from;
+    std::chrono::system_clock::time_point to;
+};
+
+/** `from` and `to`, with `to` not earlier than `from`; any parameter but those and `others` is refused. */
+[[nodiscard]] UtcRange requireRange(const Json& params, std::set<std::string> others) {
+    others.insert({"from", "to"});
+    requireKnownParams(params, others);
+    const UtcRange range{requireUtc(params, "from"), requireUtc(params, "to")};
+    if (range.to < range.from) refuseParams("to must not be earlier than from");
+    return range;
 }
 
 /** An optional array of strings; absent or null reads as empty. */
@@ -143,19 +159,50 @@ void requireKnownParams(const Json& params, const std::set<std::string>& known) 
         {"processContext", std::move(context)}};
 }
 
+[[nodiscard]] storage::AnomalyQuery parseAnomalyQuery(const Json& params, std::int64_t pageSize) {
+    const UtcRange range = requireRange(params, {"types", "groups", "cursor"});
+    storage::AnomalyQuery query;
+    query.from = range.from;
+    query.to = range.to;
+    query.types = parseTypes(params);
+    query.groups = parseGroups(params);
+    query.after = parseCursor(params);
+    // One more than a page shows whether another page follows.
+    query.limit = pageSize + 1;
+    return query;
+}
+
 /** A whole number of milliseconds greater than zero. */
-[[nodiscard]] std::int64_t requirePositiveMillis(const Json& params, const char* name) {
+[[nodiscard]] std::chrono::milliseconds requirePositiveMillis(const Json& params, const char* name) {
     const auto value = params.find(name);
     if (value == params.end() || !value->is_number_integer() || value->get<std::int64_t>() <= 0) {
         refuseParams(std::string(name) + " must be a whole number of milliseconds greater than zero");
     }
-    return value->get<std::int64_t>();
+    return std::chrono::milliseconds(value->get<std::int64_t>());
+}
+
+[[nodiscard]] storage::SystemSeriesQuery parseSeriesQuery(const Json& params) {
+    const UtcRange range = requireRange(params, {"bucket"});
+    const storage::SystemSeriesQuery query{range.from, range.to, requirePositiveMillis(params, "bucket")};
+    if (const std::int64_t count = query.bucketCount(); count > detail::HISTORY_MAX_BUCKETS) {
+        refuseParams("The range holds " + std::to_string(count) + " buckets; at most "
+            + std::to_string(detail::HISTORY_MAX_BUCKETS) + " are allowed, so choose a larger bucket");
+    }
+    return query;
 }
 
 template<class T>
-[[nodiscard]] Json encodeStatistics(const std::optional<storage::Statistics<T>>& statistics) {
-    if (!statistics) return nullptr;
-    return {{"min", statistics->minimum}, {"avg", statistics->average}, {"max", statistics->maximum}};
+[[nodiscard]] Json encodeSummary(const std::optional<storage::MeasurementSummary<T>>& summary) {
+    if (!summary) return nullptr;
+    return {{"min", summary->minimum}, {"avg", summary->average}, {"max", summary->maximum}};
+}
+
+/** Expected ticks are the whole sampling intervals that fit the bucket's length. */
+[[nodiscard]] Json encodeBucket(const storage::SystemBucket& bucket, std::chrono::milliseconds sampleInterval) {
+    return {{"startUtcMs", detail::millis(bucket.start)}, {"endUtcMs", detail::millis(bucket.end)},
+        {"tickCount", bucket.tickCount}, {"expectedTickCount", (bucket.end - bucket.start) / sampleInterval},
+        {"cpuUsagePercent", encodeSummary(bucket.cpuUsagePercent)},
+        {"memoryUsedBytes", encodeSummary(bucket.memoryUsedBytes)}};
 }
 
 }  // namespace
@@ -183,18 +230,8 @@ struct HistoryQueries::Impl {
     }
 
     [[nodiscard]] Json anomalies(const Json& params, SteadyClock::time_point deadline) const {
-        requireKnownParams(params, {"from", "to", "types", "groups", "cursor"});
-        storage::AnomalyQuery query;
-        query.from = requireUtc(params, "from");
-        query.to = requireUtc(params, "to");
-        if (query.to < query.from) refuseParams("to must not be earlier than from");
-        query.types = parseTypes(params);
-        query.groups = parseGroups(params);
-        query.after = parseCursor(params);
-        // One more than a page shows whether another page follows.
-        query.limit = inputs.pageSize + 1;
-        const auto reader = open(deadline);
-        std::vector<storage::StoredAnomaly> found = reader->readAnomalies(query);
+        const storage::AnomalyQuery query = parseAnomalyQuery(params, inputs.pageSize);
+        std::vector<storage::StoredAnomaly> found = open(deadline)->readAnomalies(query);
         Json next = nullptr;
         if (static_cast<std::int64_t>(found.size()) > inputs.pageSize) {
             found.resize(static_cast<std::size_t>(inputs.pageSize));
@@ -206,38 +243,10 @@ struct HistoryQueries::Impl {
     }
 
     [[nodiscard]] Json systemSeries(const Json& params, SteadyClock::time_point deadline) const {
-        requireKnownParams(params, {"from", "to", "bucket"});
-        const std::int64_t from = detail::millis(requireUtc(params, "from"));
-        const std::int64_t to = detail::millis(requireUtc(params, "to"));
-        const std::int64_t bucket = requirePositiveMillis(params, "bucket");
-        if (to < from) refuseParams("to must not be earlier than from");
-        // Unsigned, so the span of any valid range is exact; bucket offsets must fit a signed millisecond.
-        const std::uint64_t span = static_cast<std::uint64_t>(to) - static_cast<std::uint64_t>(from);
-        if (span > static_cast<std::uint64_t>(INT64_MAX)) refuseParams("The range from to to is too long");
-        const std::uint64_t count = span / static_cast<std::uint64_t>(bucket)
-            + (span % static_cast<std::uint64_t>(bucket) != 0 ? 1 : 0);
-        if (count > static_cast<std::uint64_t>(detail::HISTORY_MAX_BUCKETS)) {
-            refuseParams("The range holds " + std::to_string(count) + " buckets; at most "
-                + std::to_string(detail::HISTORY_MAX_BUCKETS) + " are allowed, so choose a larger bucket");
-        }
-        const auto reader = open(deadline);
-        const std::vector<storage::SystemBucket> found = reader->readSystemSeries({from, to, bucket});
+        const storage::SystemSeriesQuery query = parseSeriesQuery(params);
         Json buckets = Json::array();
-        auto next = found.begin();
-        for (std::int64_t index = 0; index < static_cast<std::int64_t>(count); ++index) {
-            const std::int64_t start = from + index * bucket;
-            // The last bucket ends at `to`, so it may be shorter than the others.
-            const std::int64_t end = to - start > bucket ? start + bucket : to;
-            Json item{{"startUtcMs", start}, {"endUtcMs", end}, {"tickCount", 0},
-                {"expectedTickCount", (end - start) / sampleInterval.count()},
-                {"cpuUsagePercent", nullptr}, {"memoryUsedBytes", nullptr}};
-            if (next != found.end() && next->index == index) {
-                item["tickCount"] = next->tickCount;
-                item["cpuUsagePercent"] = encodeStatistics(next->cpuUsagePercent);
-                item["memoryUsedBytes"] = encodeStatistics(next->memoryUsedBytes);
-                ++next;
-            }
-            buckets.push_back(std::move(item));
+        for (const storage::SystemBucket& bucket : open(deadline)->readSystemSeries(query)) {
+            buckets.push_back(encodeBucket(bucket, sampleInterval));
         }
         return {{"monitoringState", readState()}, {"buckets", std::move(buckets)}};
     }
@@ -259,13 +268,14 @@ HistoryQueries::HistoryQueries(std::filesystem::path database, std::function<Mon
 HistoryQueries::~HistoryQueries() = default;
 
 std::optional<MethodAnswer> HistoryQueries::answer(const std::string& method, const Json& params) const {
-    Json (Impl::*query)(const Json&, SteadyClock::time_point) const = nullptr;
-    if (method == "anomalies") query = &Impl::anomalies;
-    else if (method == "systemSeries") query = &Impl::systemSeries;
-    else return std::nullopt;
+    using Query = Json (Impl::*)(const Json&, SteadyClock::time_point) const;
+    static const std::map<std::string, Query, std::less<>> queries{
+        {"anomalies", &Impl::anomalies}, {"systemSeries", &Impl::systemSeries}};
+    const auto query = queries.find(method);
+    if (query == queries.end()) return std::nullopt;
     const SteadyClock::time_point deadline = impl_->inputs.steadyNow() + impl_->inputs.timeLimit;
     try {
-        Json result = ((*impl_).*query)(params, deadline);
+        Json result = ((*impl_).*(query->second))(params, deadline);
         // A query that finished only after its limit is still refused, so the limit holds end to end.
         if (impl_->isPast(deadline)) return timedOut();
         return result;

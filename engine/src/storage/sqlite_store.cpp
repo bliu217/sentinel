@@ -730,26 +730,41 @@ std::vector<StoredAnomaly> SQLiteReader::readAnomalies(const AnomalyQuery& query
     return readStoredAnomalies(db_, query);
 }
 
+// The bucket rule lives here alone: bucket `n` starts `n * bucket` after `from`, so a tick at
+// `utc` falls in bucket `(utc - from) / bucket`, and the last bucket ends at `to`. Arithmetic is
+// in milliseconds, where any span between two representable times fits.
+std::int64_t SystemSeriesQuery::bucketCount() const {
+    const std::int64_t span = millis(to) - millis(from);
+    return span / bucket.count() + (span % bucket.count() != 0 ? 1 : 0);
+}
+
 std::vector<SystemBucket> SQLiteReader::readSystemSeries(const SystemSeriesQuery& query) const {
+    const std::int64_t from = millis(query.from);
+    const std::int64_t to = millis(query.to);
+    const std::int64_t length = query.bucket.count();
+    std::vector<SystemBucket> output(static_cast<std::size_t>(query.bucketCount()));
+    for (std::size_t index = 0; index < output.size(); ++index) {
+        const std::int64_t start = from + static_cast<std::int64_t>(index) * length;
+        output[index].start = Clock::time_point{std::chrono::milliseconds(start)};
+        output[index].end = Clock::time_point{std::chrono::milliseconds(to - start > length ? start + length : to)};
+    }
     // Aggregated in SQLite over the time index, so a long range never loads its ticks.
     // MIN, AVG, and MAX skip ticks without a system sample, whose measurements are NULL.
     Statement buckets(db_, "SELECT (utc_ms-?1)/?3 AS bucket,COUNT(*),COUNT(cpu_percent),"
         "MIN(cpu_percent),AVG(cpu_percent),MAX(cpu_percent),"
         "MIN(memory_used_bytes),AVG(memory_used_bytes),MAX(memory_used_bytes) "
         "FROM ticks WHERE utc_ms>=?1 AND utc_ms<?2 GROUP BY bucket ORDER BY bucket");
-    buckets.bind(1, query.fromUtcMilliseconds);
-    buckets.bind(2, query.toUtcMilliseconds);
-    buckets.bind(3, query.bucketMilliseconds);
-    std::vector<SystemBucket> output;
+    buckets.bind(1, from);
+    buckets.bind(2, to);
+    buckets.bind(3, length);
     while (buckets.stepRow()) {
         sqlite3_stmt* row = buckets.get();
-        SystemBucket& bucket = output.emplace_back();
-        bucket.index = sqlite3_column_int64(row, 0);
+        SystemBucket& bucket = output.at(static_cast<std::size_t>(sqlite3_column_int64(row, 0)));
         bucket.tickCount = sqlite3_column_int64(row, 1);
         if (sqlite3_column_int64(row, 2) == 0) continue;
-        bucket.cpuUsagePercent = Statistics<double>{sqlite3_column_double(row, 3), sqlite3_column_double(row, 4),
-            sqlite3_column_double(row, 5)};
-        bucket.memoryUsedBytes = Statistics<std::int64_t>{sqlite3_column_int64(row, 6),
+        bucket.cpuUsagePercent = MeasurementSummary<double>{sqlite3_column_double(row, 3),
+            sqlite3_column_double(row, 4), sqlite3_column_double(row, 5)};
+        bucket.memoryUsedBytes = MeasurementSummary<std::int64_t>{sqlite3_column_int64(row, 6),
             sqlite3_column_double(row, 7), sqlite3_column_int64(row, 8)};
     }
     return output;
