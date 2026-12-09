@@ -166,6 +166,8 @@ struct ControlledCollection final : detail::MonitoringEngine {
     detail::SamplingPass collect() override { return pass; }
     sentinel::storage::WriteResult save(const detail::PendingTick& tick) override { return production->save(tick); }
     void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
+    void recordOwnerStart(std::chrono::system_clock::time_point time) override { production->recordOwnerStart(time); }
+    void recordCleanStop(std::chrono::system_clock::time_point time) override { production->recordCleanStop(time); }
 };
 
 class MonitoringTest : public testing::Test {
@@ -193,6 +195,8 @@ protected:
                 test.hasMaintenanceFailure ? "maintenance unavailable" : ""};
         }
         void applyRetention(std::chrono::system_clock::time_point) override {}
+        void recordOwnerStart(std::chrono::system_clock::time_point) override {}
+        void recordCleanStop(std::chrono::system_clock::time_point) override {}
     };
     detail::RuntimeInputs inputs() {
         return {[this]() -> std::unique_ptr<detail::MonitoringEngine> {
@@ -795,6 +799,8 @@ TEST_F(MonitoringTest, RealSqliteRecoveryReplaysOnceAndDoesNotInventAnEpisodeEnd
             return result;
         }
         void applyRetention(std::chrono::system_clock::time_point) override {}
+        void recordOwnerStart(std::chrono::system_clock::time_point time) override { store.recordOwnerStart(time); }
+        void recordCleanStop(std::chrono::system_clock::time_point time) override { store.recordCleanStop(time); }
     };
     const auto database = directory / "sentinel.db";
     bool loseAcknowledgement = false;
@@ -1052,6 +1058,8 @@ TEST_F(MonitoringTest, MaintenanceFailureExposesAvailableCodeWithoutLosingSavedT
             return store.saveTick(tick.identity, tick.utc, tick.system, tick.processes, tick.anomalies);
         }
         void applyRetention(std::chrono::system_clock::time_point) override {}
+        void recordOwnerStart(std::chrono::system_clock::time_point time) override { store.recordOwnerStart(time); }
+        void recordCleanStop(std::chrono::system_clock::time_point time) override { store.recordCleanStop(time); }
     };
     auto runtime = inputs();
     runtime.createEngine = [&] { return std::make_unique<MaintenanceEngine>(directory / "sentinel.db"); };
@@ -2720,6 +2728,73 @@ TEST_F(MonitoringTest, GapsQueryAnswersWhileFailedAndIsUnavailableWhenUnreadable
     ASSERT_TRUE(unreadable.error) << unreadable.raw;
     EXPECT_EQ(unreadable.error->kind, ErrorKind::Unavailable);
     EXPECT_EQ(unreadable.error->reason, ErrorReason::Unreadable);
+}
+
+TEST_F(MonitoringTest, GapsQueryIsUnavailableWhenAStoredGapCauseIsUnknown) {
+    const auto database = directory / "sentinel.db";
+    saveGaps(database, {gapBetween(1'000, 3'000)});
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open16(database.c_str(), &db), SQLITE_OK);
+    // A cause this version does not know, as a later version or a damaged file could store.
+    ASSERT_EQ(sqlite3_exec(db, "INSERT INTO monitoring_gaps(start_utc_ms,end_utc_ms,cause) VALUES(5000,6000,7);",
+        nullptr, nullptr, nullptr), SQLITE_OK) << sqlite3_errmsg(db);
+    sqlite3_close(db);
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+
+    // Never reported as some known cause: the answer is Unavailable, not a guess.
+    const Response unknown = MonitoringClient(channel).request("gaps", {{"from", 0}, {"to", 10'000}});
+    ASSERT_TRUE(unknown.error) << unknown.raw;
+    EXPECT_EQ(unknown.error->kind, ErrorKind::Unavailable);
+    EXPECT_EQ(unknown.error->reason, ErrorReason::Unreadable);
+}
+
+TEST_F(MonitoringTest, CleanStopThatCannotOpenTheDatabaseIsReportedAndTheNextOwnerSeesAnInterruptedGap) {
+    const auto database = directory / "sentinel.db";
+    const sentinel::MonitoringConfig config;
+    const auto ownerInputs = [&] {
+        auto runtime = inputs();
+        runtime.createEngine = [&]() -> std::unique_ptr<detail::MonitoringEngine> {
+            if (hasOpenFailure) throw std::runtime_error("open database failed");
+            return std::make_unique<ProductionEngineWithFailingSaves>(detail::createWindowsEngine(config, database),
+                pass, hasWriteFailure);
+        };
+        return runtime;
+    };
+    {
+        Monitor first(config, directory / "diagnostics.log", ownerInputs());
+        now = std::chrono::steady_clock::time_point{0s};
+        first.poll();
+        now = std::chrono::steady_clock::time_point{1s};
+        first.poll();
+        hasWriteFailure = true; // Injected persistence failure: the owner closes its engine and recovers.
+        now = std::chrono::steady_clock::time_point{2s};
+        first.poll();
+        ASSERT_EQ(first.read().health.state, MonitoringState::Recovering);
+        hasWriteFailure = false;
+        hasOpenFailure = true; // Injected open failure: the stop cannot reach the database.
+        std::stop_source stop;
+        stop.request_stop();
+        first.run(stop.get_token());
+        const auto failure = first.read().health.lastFailure;
+        ASSERT_TRUE(failure);
+        EXPECT_EQ(failure->operation, "record stop");
+        EXPECT_EQ(failure->message, "open database failed");
+        hasOpenFailure = false;
+    }
+    Monitor second(config, directory / "diagnostics.log", ownerInputs());
+    now = std::chrono::steady_clock::time_point{10s};
+    second.poll();
+    ASSERT_EQ(second.read().health.state, MonitoringState::Operating);
+    const HistoryQueries history(database, [&] { return second.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return second.read(); }, channel, historyMethods(history));
+
+    // The stop was never recorded, so the downtime cannot be called a clean stop.
+    const Response gaps = MonitoringClient(channel).request("gaps", {{"from", 0}, {"to", 30'000}});
+    ASSERT_TRUE(gaps.result) << gaps.raw;
+    EXPECT_EQ(gaps.result->at("gaps"), nlohmann::json::parse(
+        R"([{"startUtcMs": 1000, "endUtcMs": 10000, "cause": "OwnerInterrupted"}])"));
 }
 
 TEST_F(MonitoringTest, OwnerDowntimeIsAStoppedGapAfterACleanStopAndAnInterruptedGapOtherwise) {

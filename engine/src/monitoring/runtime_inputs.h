@@ -36,9 +36,9 @@ public:
     /** Remove saved history older than the retention period, measured back from `now`. */
     virtual void applyRetention(std::chrono::system_clock::time_point now) = 0;
     /** Record that this owner started at `now`, with the downtime since the last saved tick as a gap. */
-    virtual void recordOwnerStart(std::chrono::system_clock::time_point /*now*/) {}
+    virtual void recordOwnerStart(std::chrono::system_clock::time_point now) = 0;
     /** Record that this owner stopped cleanly at `now`. */
-    virtual void recordCleanStop(std::chrono::system_clock::time_point /*now*/) {}
+    virtual void recordCleanStop(std::chrono::system_clock::time_point now) = 0;
 };
 
 /** The production engine: Windows collectors and the SQLite store at `databasePath`. */

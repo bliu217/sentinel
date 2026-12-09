@@ -218,6 +218,32 @@ TEST(SQLiteStore, GapsBeforeRetentionDisappearWithTheirTicksAndRecordedSinceAdva
     EXPECT_EQ(gaps[0].gap.cause, GapCause::Recovery);
 }
 
+TEST(SQLiteStore, RetentionThatRemovesEveryTickRemovesItsGapsAndTheNextGapStartsAtRecordedSince) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    using sentinel::storage::GapCause;
+    using sentinel::storage::MonitoringGap;
+    {
+        sentinel::storage::SQLiteStore store(database);
+        store.recordOwnerStart(at(0));
+        store.writeTick(at(1), system(1), std::nullopt, {});
+        store.writeTick(at(5), system(5), std::nullopt, {}, MonitoringGap{at(1), at(5), GapCause::Recovery});
+        // A day's retention, applied a day after 8s: every tick expires.
+        sentinel::storage::RetentionManager retention(store, std::chrono::days(1));
+        retention.apply(at(8) + std::chrono::days(1));
+        ASSERT_EQ(store.countTicks(), 0);
+        store.recordOwnerStart(at(20));
+    }
+    const sentinel::storage::SQLiteReader reader(database);
+    EXPECT_EQ(reader.gapsRecordedSince(), at(8));
+    // Only the downtime since the retention cutoff remains, and no gap starts before recordedSince.
+    const auto gaps = reader.readGaps({at(0), at(30), std::nullopt, 10});
+    ASSERT_EQ(gaps.size(), 1u);
+    EXPECT_EQ(gaps[0].gap.start, at(8));
+    EXPECT_EQ(gaps[0].gap.end, at(20));
+    EXPECT_EQ(gaps[0].gap.cause, GapCause::OwnerInterrupted);
+}
+
 TEST(SQLiteStore, GapsRemovedByTheSizeCapGoWithTheirTicksAndRecordedSinceAdvances) {
     TemporaryDirectory directory;
     const auto database = directory.path / "sentinel.db";

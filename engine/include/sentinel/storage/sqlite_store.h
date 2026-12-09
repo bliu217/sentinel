@@ -66,9 +66,12 @@ struct StoredTick {
     std::vector<StoredAnomaly> anomalies;
 };
 
-/** Where a page of anomalies ends: anomalies are ordered by occurrence time, then id. */
-struct AnomalyCursor {
-    std::int64_t occurredUtcMilliseconds{};
+/**
+ * Where a page ends: the time and id of its last item. Pages are ordered by that time, then id:
+ * an anomaly's occurrence time, or a gap's start time.
+ */
+struct PageCursor {
+    std::int64_t utcMilliseconds{};
     std::int64_t id{};
 };
 
@@ -84,7 +87,7 @@ struct AnomalyQuery {
      */
     std::vector<std::wstring> groups;
     /** Start after this anomaly; absent starts at `from`. */
-    std::optional<AnomalyCursor> after;
+    std::optional<PageCursor> after;
     /** The most anomalies to read; the caller sets its page size. */
     std::int64_t limit{};
 };
@@ -195,24 +198,23 @@ struct StoredGap {
     MonitoringGap gap;
 };
 
-/** Where a page of gaps ends: gaps are ordered by start time, then id. */
-struct GapCursor {
-    std::int64_t startUtcMilliseconds{};
-    std::int64_t id{};
-};
-
 /** Gaps that overlap `[from, to)`: they start before `to` and end after `from`. */
 struct GapQuery {
     std::chrono::system_clock::time_point from;
     std::chrono::system_clock::time_point to;
     /** Start after this gap; absent starts at the first overlapping gap. */
-    std::optional<GapCursor> after;
+    std::optional<PageCursor> after;
     /** The most gaps to read; the caller sets its page size. */
     std::int64_t limit{};
 };
 
 class SQLiteStore {
 public:
+    /**
+     * Open or create the database at `path`, keeping it within `maxBytes`; 0 means no cap. A cap
+     * must be at least 128 KiB, so the schema and one tick fit beside it: the minimum rose from
+     * 64 KiB when the monitoring gaps table was added.
+     */
     explicit SQLiteStore(const std::filesystem::path& path, std::uint64_t maxBytes = 2ULL * 1024 * 1024 * 1024,
         std::function<void(WriteStage)> writeCheckpoint = {});
     ~SQLiteStore();
@@ -323,7 +325,10 @@ public:
      * name of one group rank as that group.
      */
     [[nodiscard]] std::vector<RankedProcessGroup> readTopProcessGroups(const ProcessGroupRankingQuery& query) const;
-    /** One page of the gaps overlapping the query's range, ordered by start time. */
+    /**
+     * One page of the gaps overlapping the query's range, ordered by start time. A stored cause
+     * this version does not know throws `SQLiteError` rather than reading as a known one.
+     */
     [[nodiscard]] std::vector<StoredGap> readGaps(const GapQuery& query) const;
     /**
      * Since when gaps have been recorded: no gap is recorded before it. Absent until a monitoring

@@ -13,15 +13,6 @@
 #include <set>
 #include <utility>
 
-namespace sentinel::storage {
-
-// Only history answers send gap causes, so the name table lives beside them.
-NLOHMANN_JSON_SERIALIZE_ENUM(GapCause, {
-    {GapCause::Recovery, "Recovery"}, {GapCause::OwnerStopped, "OwnerStopped"},
-    {GapCause::OwnerInterrupted, "OwnerInterrupted"}})
-
-}  // namespace sentinel::storage
-
 namespace sentinel::monitoring {
 namespace {
 
@@ -132,21 +123,13 @@ struct UtcRange {
     return groups;
 }
 
-/**
- * Where a page ends: the time and id of the last item sent, by which pages of anomalies and of
- * gaps are ordered. Opaque to clients.
- */
-struct PageCursor {
-    std::int64_t utcMilliseconds{};
-    std::int64_t id{};
-};
-
-[[nodiscard]] std::string encodeCursor(const PageCursor& cursor) {
+/** A page cursor as clients see it: opaque text naming the time and id of the last item sent. */
+[[nodiscard]] std::string encodeCursor(const storage::PageCursor& cursor) {
     return std::to_string(cursor.utcMilliseconds) + "." + std::to_string(cursor.id);
 }
 
 /** The optional `cursor` of a paged method whose pages list `items`. */
-[[nodiscard]] std::optional<PageCursor> parseCursor(const Json& params, const std::string& items) {
+[[nodiscard]] std::optional<storage::PageCursor> parseCursor(const Json& params, const std::string& items) {
     const auto value = params.find("cursor");
     if (value == params.end() || value->is_null()) return std::nullopt;
     const auto invalid = [&items] { refuseParams("cursor must be a nextCursor from an earlier " + items + " page"); };
@@ -154,7 +137,7 @@ struct PageCursor {
     const std::string& text = value->get_ref<const std::string&>();
     const std::size_t dot = text.find('.', 1);
     if (dot == std::string::npos) invalid();
-    PageCursor cursor;
+    storage::PageCursor cursor;
     const char* end = text.data() + text.size();
     const auto time = std::from_chars(text.data(), text.data() + dot, cursor.utcMilliseconds);
     const auto id = std::from_chars(text.data() + dot + 1, end, cursor.id);
@@ -162,6 +145,14 @@ struct PageCursor {
         invalid();
     }
     return cursor;
+}
+
+/** Set a paged query to start after the request's `cursor` and read one page of `items`. */
+template<class Query>
+void selectPage(Query& query, const Json& params, const std::string& items, std::int64_t pageSize) {
+    query.after = parseCursor(params, items);
+    // One more than a page shows whether another page follows.
+    query.limit = pageSize + 1;
 }
 
 [[nodiscard]] Json encodeAnomaly(const storage::StoredAnomaly& anomaly) {
@@ -186,22 +177,14 @@ struct PageCursor {
     query.to = range.to;
     query.types = parseTypes(params);
     query.groups = parseGroups(params);
-    if (const std::optional<PageCursor> cursor = parseCursor(params, "anomalies")) {
-        query.after = storage::AnomalyCursor{cursor->utcMilliseconds, cursor->id};
-    }
-    // One more than a page shows whether another page follows.
-    query.limit = pageSize + 1;
+    selectPage(query, params, "anomalies", pageSize);
     return query;
 }
 
 [[nodiscard]] storage::GapQuery parseGapQuery(const Json& params, std::int64_t pageSize) {
     const UtcRange range = requireRange(params, {"cursor"});
     storage::GapQuery query{range.from, range.to};
-    if (const std::optional<PageCursor> cursor = parseCursor(params, "gaps")) {
-        query.after = storage::GapCursor{cursor->utcMilliseconds, cursor->id};
-    }
-    // One more than a page shows whether another page follows.
-    query.limit = pageSize + 1;
+    selectPage(query, params, "gaps", pageSize);
     return query;
 }
 

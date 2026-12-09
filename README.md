@@ -57,7 +57,7 @@ The database also records **monitoring gaps**: intervals in which the owner save
 | `OwnerStopped` | An owner starts after the previous owner recorded a clean stop (Ctrl+C, Ctrl+Break, or closing the console window) | From the last saved tick to the new owner's start |
 | `OwnerInterrupted` | An owner starts after the previous owner ended without a clean stop | From the last saved tick to the new owner's start |
 
-Sentinel never guesses whether an interruption was a crash, power loss, logoff, or Windows shutdown. Gaps are not backfilled: gap tracking begins when an owner of this version first starts on a database, and that time is reported as `recordedSince`. Gap causes are stored as fixed integers. The permanent project archive uses compact JSONL, with one anomaly or sample per line and a manifest describing the project.
+Sentinel never guesses whether an interruption was a crash, power loss, logoff, or Windows shutdown. Gaps are not backfilled: gap tracking begins when an owner of this version first starts on a database, and that time is reported as `recordedSince`. Gap causes are stored as fixed integers; a stored cause this version does not know makes the `gaps` query `Unavailable` rather than being reported as another cause. The permanent project archive uses compact JSONL, with one anomaly or sample per line and a manifest describing the project.
 
 ## Repository layout
 
@@ -268,8 +268,12 @@ and each has `startUtcMs`, `endUtcMs`, and `cause` (`Recovery`, `OwnerStopped`, 
 `OwnerInterrupted`, described under Persistence). `recordedSince` is the UTC
 millisecond time gaps have been recorded since: no gap is recorded before it, so
 missing ticks earlier than it are unexplained rather than evidence of an idle machine.
-It is `null` only for a database no gap-recording owner has started on. `nextCursor`
+It is `null` until an owner of this version has started on the database. `nextCursor`
 is `null` on the last page; following it returns every gap in the range exactly once.
+
+A `Recovery` gap is recorded only once a new tick saves. When an owner stops, or ends,
+while it is `Recovering` or `Failed`, the downtime since its last saved tick is therefore
+reported by the next owner as `OwnerStopped` or `OwnerInterrupted`, not as `Recovery`.
 
 C++ consumers link `sentinel_client` and include `sentinel/monitoring/client.h`.
 `MonitoringClient::request(method, params)` returns a `Response` with a result or a

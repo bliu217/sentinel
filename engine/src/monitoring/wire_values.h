@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sentinel/monitoring/client.h"
+#include "sentinel/storage/sqlite_store.h"
 #include "sentinel/text_encoding.h"
 
 #include <nlohmann/json.hpp>
@@ -47,6 +48,14 @@ NLOHMANN_JSON_SERIALIZE_ENUM(EventState, {
     {EventState::Started, "Started"}, {EventState::Stopped, "Stopped"}, {EventState::Occurred, "Occurred"}})
 
 }  // namespace sentinel::detection
+
+namespace sentinel::storage {
+
+NLOHMANN_JSON_SERIALIZE_ENUM(GapCause, {
+    {GapCause::Recovery, "Recovery"}, {GapCause::OwnerStopped, "OwnerStopped"},
+    {GapCause::OwnerInterrupted, "OwnerInterrupted"}})
+
+}  // namespace sentinel::storage
 
 namespace sentinel::monitoring::detail {
 

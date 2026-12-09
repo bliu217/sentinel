@@ -120,12 +120,15 @@ real temporary SQLite database: after an injected persistence failure and recove
 without one; a database created before gap tracking reporting `recordedSince` as the
 upgrade time with no backfilled gaps; gaps overlapping the half-open range, including
 one that started earlier; pages of 200 returning every gap exactly once; `InvalidParams`
-for malformed or unknown parameters; answers while `Failed`; and `Unavailable` when the
-database cannot be read. Through the production CLI entry point, an owner stopped with
+for malformed or unknown parameters; answers while `Failed`; `Unavailable` when the
+database cannot be read or holds a gap cause this version does not know; and a clean
+stop that cannot open the database while recovering, which is reported as a failure and
+leaves the next owner to record `OwnerInterrupted`. Through the production CLI entry point, an owner stopped with
 Ctrl+C and then restarted yields an `OwnerStopped` gap, and a killed owner then restarted
 yields an `OwnerInterrupted` gap, read with `sentinel query gaps`. `persistence_test.cpp`
 checks that stored gap causes keep their meaning, that gaps older than retention or
-removed by the size cap disappear with their ticks while `recordedSince` advances, and
+removed by the size cap disappear with their ticks while `recordedSince` advances, that
+after retention removes every tick the next downtime gap starts at `recordedSince`, and
 that an unmigrated database has no gaps and no `recordedSince` until an owner starts.
 
 `persistence_test.cpp` additionally covers stable tick replay after reopen,
