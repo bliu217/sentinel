@@ -13,6 +13,8 @@ namespace sentinel::monitoring {
 namespace {
 
 constexpr DWORD IO_TIMEOUT_MS = 2000;
+/** How long a client waits for an answer to begin: longer than the owner's 2-second history query limit. */
+constexpr DWORD ANSWER_TIMEOUT_MS = 5000;
 constexpr DWORD SERVER_COUNT = 4;
 
 class Handle {
@@ -74,9 +76,9 @@ using LocalMemory = std::unique_ptr<void, LocalDeleter>;
     return event;
 }
 
-[[nodiscard]] bool finishIo(HANDLE pipe, OVERLAPPED& operation, HANDLE stop, DWORD& transferred) {
+[[nodiscard]] bool finishIo(HANDLE pipe, OVERLAPPED& operation, HANDLE stop, DWORD& transferred, DWORD timeout) {
     const HANDLE events[]{operation.hEvent, stop};
-    const DWORD result = WaitForMultipleObjects(stop ? 2 : 1, events, FALSE, IO_TIMEOUT_MS);
+    const DWORD result = WaitForMultipleObjects(stop ? 2 : 1, events, FALSE, timeout);
     if (result == WAIT_OBJECT_0 && GetOverlappedResult(pipe, &operation, &transferred, FALSE)) return true;
     CancelIoEx(pipe, &operation);
     // The OVERLAPPED and buffer must remain alive until cancellation completes.
@@ -84,7 +86,8 @@ using LocalMemory = std::unique_ptr<void, LocalDeleter>;
     return false;
 }
 
-[[nodiscard]] bool transfer(HANDLE pipe, void* data, DWORD size, bool isWrite, HANDLE stop = nullptr) {
+[[nodiscard]] bool transfer(HANDLE pipe, void* data, DWORD size, bool isWrite, HANDLE stop = nullptr,
+    DWORD timeout = IO_TIMEOUT_MS) {
     const Handle event = createEvent();
     DWORD position = 0;
     while (position < size) {
@@ -95,7 +98,7 @@ using LocalMemory = std::unique_ptr<void, LocalDeleter>;
         std::byte* buffer = static_cast<std::byte*>(data) + position;
         const BOOL completed = isWrite ? WriteFile(pipe, buffer, size - position, &transferred, &operation) :
             ReadFile(pipe, buffer, size - position, &transferred, &operation);
-        if (!completed && (GetLastError() != ERROR_IO_PENDING || !finishIo(pipe, operation, stop, transferred))) return false;
+        if (!completed && (GetLastError() != ERROR_IO_PENDING || !finishIo(pipe, operation, stop, transferred, timeout))) return false;
         if (transferred == 0) return false;
         position += transferred;
     }
@@ -109,9 +112,9 @@ using LocalMemory = std::unique_ptr<void, LocalDeleter>;
 }
 
 /** Read a length prefix; zero when absent or interrupted. */
-[[nodiscard]] std::uint32_t readSize(HANDLE pipe, HANDLE stop = nullptr) {
+[[nodiscard]] std::uint32_t readSize(HANDLE pipe, HANDLE stop = nullptr, DWORD timeout = IO_TIMEOUT_MS) {
     std::uint32_t size{};
-    return transfer(pipe, &size, sizeof(size), false, stop) ? size : 0;
+    return transfer(pipe, &size, sizeof(size), false, stop, timeout) ? size : 0;
 }
 
 /** Read a message body of `size` bytes; empty when interrupted. */
@@ -121,9 +124,12 @@ using LocalMemory = std::unique_ptr<void, LocalDeleter>;
     return message;
 }
 
-/** Read one length-prefixed message of at most `limit` bytes; empty when absent, oversized, or interrupted. */
-[[nodiscard]] std::string readMessage(HANDLE pipe, std::size_t limit) {
-    const std::uint32_t size = readSize(pipe);
+/**
+ * Read one answer of at most `limit` bytes, waiting up to ANSWER_TIMEOUT_MS for it to begin;
+ * empty when absent, oversized, or interrupted.
+ */
+[[nodiscard]] std::string readAnswer(HANDLE pipe, std::size_t limit) {
+    const std::uint32_t size = readSize(pipe, nullptr, ANSWER_TIMEOUT_MS);
     return size == 0 || size > limit ? std::string{} : readBody(pipe, size);
 }
 
@@ -245,7 +251,7 @@ Response MonitoringClient::request(const std::string& method, const nlohmann::js
         throw ConnectionError("Monitoring endpoint does not belong to the current Windows user");
     }
     if (!writeMessage(pipe.get(), request)) throw ConnectionError("Monitoring request timed out or disconnected");
-    std::string response = readMessage(pipe.get(), detail::MAX_RESPONSE_BYTES);
+    std::string response = readAnswer(pipe.get(), detail::MAX_RESPONSE_BYTES);
     if (response.empty()) throw ConnectionError("Invalid or interrupted monitoring response");
     std::byte acknowledgement{};
     static_cast<void>(transfer(pipe.get(), &acknowledgement, 1, true));

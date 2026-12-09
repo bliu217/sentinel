@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -152,6 +154,17 @@ private:
     HANDLE pipe_;
     std::string request_;
     std::thread server_;
+};
+
+/** Persist through the production engine; only collection is replaced with a controlled pass. */
+struct ControlledCollection final : detail::MonitoringEngine {
+    std::unique_ptr<detail::MonitoringEngine> production;
+    const detail::SamplingPass& pass;
+    ControlledCollection(std::unique_ptr<detail::MonitoringEngine> engine, const detail::SamplingPass& input)
+        : production(std::move(engine)), pass(input) {}
+    detail::SamplingPass collect() override { return pass; }
+    sentinel::storage::WriteResult save(const detail::PendingTick& tick) override { return production->save(tick); }
+    void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
 };
 
 class MonitoringTest : public testing::Test {
@@ -787,16 +800,6 @@ TEST_F(MonitoringTest, RealSqliteRecoveryReplaysOnceAndDoesNotInventAnEpisodeEnd
 }
 
 TEST_F(MonitoringTest, OperatingOwnerAppliesRetentionHourlyWithoutRestarting) {
-    // Persist through the production engine; only collection is replaced with a controlled pass.
-    struct ControlledCollection final : detail::MonitoringEngine {
-        std::unique_ptr<detail::MonitoringEngine> production;
-        const detail::SamplingPass& pass;
-        ControlledCollection(std::unique_ptr<detail::MonitoringEngine> engine, const detail::SamplingPass& input)
-            : production(std::move(engine)), pass(input) {}
-        detail::SamplingPass collect() override { return pass; }
-        sentinel::storage::WriteResult save(const detail::PendingTick& tick) override { return production->save(tick); }
-        void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
-    };
     sentinel::MonitoringConfig config;
     config.retentionPeriod = std::chrono::days(1);
     const auto database = directory / "sentinel.db";
@@ -1595,6 +1598,86 @@ TEST_F(MonitoringTest, AnomaliesQueryIsUnavailableNotEmptyWhenTheReadConnectionC
     expectUnavailable(directory / "garbage.db", "a file that is not a database");
     // A read-only connection never creates the database it could not open.
     EXPECT_FALSE(std::filesystem::exists(directory / "missing.db"));
+}
+
+TEST_F(MonitoringTest, AnomaliesQueryPastItsTimeLimitIsUnavailableWithTimeoutWhileSamplingContinues) {
+    const auto database = directory / "sentinel.db";
+    std::vector<SavedAnomaly> anomalies;
+    for (int index = 0; index < 300; ++index) {
+        anomalies.push_back({index, EventType::HighCpu, EventState::Started, 95, {L"Cursor", L"WSL"}});
+    }
+    saveAnomalies(database, anomalies);
+    const sentinel::MonitoringConfig config;
+    auto runtime = inputs();
+    runtime.createEngine = [&] {
+        return std::make_unique<ControlledCollection>(detail::createWindowsEngine(config, database), pass);
+    };
+    Monitor monitor(config, directory / "diagnostics.log", std::move(runtime));
+    // The query clock: its first reading starts the query. Any later reading, taken while the query
+    // runs, waits until the test has sampled, then reports three seconds later: past the two-second limit.
+    std::mutex clockMutex;
+    std::condition_variable clockChanged;
+    bool isQueryWaiting = false;
+    bool isReleased = false;
+    int readings = 0;
+    const std::chrono::steady_clock::time_point queryStart{1h};
+    detail::HistoryInputs historyInputs;
+    historyInputs.steadyNow = [&] {
+        std::unique_lock lock(clockMutex);
+        if (readings++ == 0) return queryStart;
+        isQueryWaiting = true;
+        clockChanged.notify_all();
+        clockChanged.wait(lock, [&] { return isReleased; });
+        return queryStart + 3s;
+    };
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, std::move(historyInputs));
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    monitor.poll();
+    ASSERT_EQ(monitor.read().health.state, MonitoringState::Operating);
+    const std::uint64_t sequence = monitor.read().snapshot->sequence;
+
+    std::future<Response> query = MonitoringClient(channel).requestAsync("anomalies", {{"from", 0}, {"to", 1'000'000}});
+    {
+        std::unique_lock lock(clockMutex);
+        ASSERT_TRUE(clockChanged.wait_for(lock, 5s, [&] { return isQueryWaiting; })) << "The query never ran";
+    }
+    // Sampling passes run and save on schedule while the query is still in progress.
+    for (int passes = 1; passes <= 3; ++passes) {
+        now += 1s;
+        monitor.poll();
+        const MonitoringStatus status = monitor.read();
+        EXPECT_EQ(status.health.state, MonitoringState::Operating);
+        EXPECT_EQ(status.snapshot->sequence, sequence + passes);
+        EXPECT_EQ(status.snapshot->tickUtcMs, passes * 1000);
+    }
+    {
+        const std::lock_guard lock(clockMutex);
+        isReleased = true;
+    }
+    clockChanged.notify_all();
+
+    const Response response = query.get();
+    ASSERT_TRUE(response.error) << response.raw;
+    EXPECT_FALSE(response.result);
+    EXPECT_EQ(response.error->kind, ErrorKind::Unavailable);
+    EXPECT_EQ(response.error->reason, "Timeout");
+    EXPECT_EQ(nlohmann::json::parse(response.raw).at("error").at("reason"), "Timeout");
+    // The owner saved all four of its passes, beside the four earlier anomaly ticks in that range.
+    const sentinel::storage::SQLiteReader reader(database);
+    EXPECT_EQ(reader.readTicks(std::chrono::system_clock::time_point{}, std::chrono::system_clock::time_point{4s}).size(), 8u);
+}
+
+TEST_F(MonitoringTest, ClientWaitsBeyondTheHistoryTimeLimitForTheOwnersAnswer) {
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    // A history answer may take up to its two-second limit plus encoding; the client must still receive it.
+    MonitoringOwner owner([&] { return monitor.read(); }, channel,
+        [](const std::string&, const nlohmann::json&) -> std::optional<MethodAnswer> {
+            std::this_thread::sleep_for(2500ms);
+            return nlohmann::json{{"answered", true}};
+        });
+    const Response response = MonitoringClient(channel).request("slow");
+    ASSERT_TRUE(response.result) << response.raw;
+    EXPECT_EQ(response.result->at("answered"), true);
 }
 
 TEST_F(MonitoringTest, AnomaliesQueryRefusesMalformedParamsWithInvalidParams) {
