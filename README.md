@@ -108,15 +108,28 @@ Clients talk to the owner through a local named pipe restricted to the same user
 Each connection carries one length-prefixed JSON request
 `{"protocol": 2, "method": ..., "params": {...}}` and one length-prefixed JSON
 response holding either `result` or `error: {kind, message}`. Error kinds are
-`UnknownMethod`, `InvalidParams`, `Unavailable` (with a `reason`), and `TooLarge`
-(responses are capped at 4 MiB). Fields may be added without changing the protocol
-number, and clients ignore fields they do not know; only a breaking change bumps
-it. Every enumerated value is sent as its name. Protocol 1 is no longer served.
+`UnknownMethod`, `InvalidParams`, `Unavailable` (with a `reason`), and `TooLarge`.
+A request that is not a JSON object, has a protocol number other than 2 (including
+a protocol 1 request), has no `method` string, or has `params` that are neither an
+object nor `null` gets `InvalidParams`. Requests are capped at 64 KiB and responses at 4 MiB;
+either limit gives `TooLarge`. Fields and error kinds may be added without changing
+the protocol number, and clients ignore fields they do not know; only a breaking
+change bumps it. Every enumerated value is sent as its name. Protocol 1 is no
+longer served.
 
 `sentinel query METHOD [--params JSON]` sends one request and prints the raw
-response; it exits with 0 for a result, 2 for a typed error, and 1 when the owner is
-unreachable or the command is invalid. `sentinel status` is the shortcut for
-`sentinel query status`. The `status` result includes current health, bounded
+response envelope. Exit codes:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | The owner returned a `result`. |
+| 2 | The owner refused the request with a typed `error`. |
+| 1 | The owner is unreachable, the transport failed, or the command line is invalid (including `--params` that is not JSON). |
+
+`sentinel status` is the shortcut for `sentinel query status` and uses the same exit
+codes. It now prints the full protocol 2 envelope `{"protocol": 2, "result": {...}}`
+rather than the bare status object, so scripts read the status under `result`.
+The `status` result includes current health, bounded
 recent diagnostics, the latest saved sampling pass (or `snapshot: null` during
 startup), and `episodesInProgress`: each anomaly episode whose start has been saved
 and whose stop has not, with its type, start time, and value at start. The list is
@@ -129,7 +142,10 @@ owner and are not transmitted.
 
 C++ consumers link `sentinel_client` and include `sentinel/monitoring/client.h`.
 `MonitoringClient::request(method, params)` returns a `Response` with a result or a
-typed `ProtocolError`; `read()` is the typed `status` read and throws `RequestError`
+typed `ProtocolError`. An error kind this client predates is still typed, as
+`ErrorKind::Unrecognized` with the owner's name in `kindName`. `request()` throws
+`std::invalid_argument` without connecting when the encoded request exceeds
+64 KiB. `read()` is the typed `status` read and throws `RequestError`
 if the owner refuses it. `requestAsync()` and `readAsync()` return futures for use
 away from a UI thread. `ConnectionError` means transport failed and is never a
 typed error; a reachable owner reports monitoring failures through
