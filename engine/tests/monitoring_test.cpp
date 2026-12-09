@@ -1457,4 +1457,177 @@ TEST_F(MonitoringTest, AnomaliesQueryReturnsSavedAnomaliesInRangeWithProcessGrou
         "nextCursor": null})"));
 }
 
+TEST_F(MonitoringTest, AnomaliesQueryFiltersByTypeAndByProcessGroupAliasAnswersInCanonicalNames) {
+    const auto database = directory / "sentinel.db";
+    saveAnomalies(database, {{1, EventType::HighCpu, EventState::Started, 95, {L"Cursor", L"WSL"}},
+        {2, EventType::HighMemory, EventState::Started, 91, {L"WSL"}},
+        {3, EventType::HighCpu, EventState::Stopped, 40, {L"notepad.exe"}},
+        {4, EventType::SamplingDelay, EventState::Occurred, 2500, {}},
+        {5, EventType::HighMemory, EventState::Stopped, 50, {L"Cursor"}}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const MonitoringClient client(channel);
+    const auto occurred = [&](nlohmann::json params) {
+        params["from"] = 0;
+        params["to"] = 10'000;
+        const Response response = client.request("anomalies", params);
+        EXPECT_FALSE(response.error) << response.raw;
+        std::vector<std::int64_t> seconds;
+        if (!response.result) return seconds;
+        for (const auto& anomaly : response.result->at("anomalies")) {
+            seconds.push_back(anomaly.at("occurredUtcMs").get<std::int64_t>() / 1000);
+        }
+        return seconds;
+    };
+    using Seconds = std::vector<std::int64_t>;
+    EXPECT_EQ(occurred({}), (Seconds{1, 2, 3, 4, 5}));
+    EXPECT_EQ(occurred({{"types", {"HighMemory"}}}), (Seconds{2, 5}));
+    EXPECT_EQ(occurred({{"types", {"HighCpu", "SamplingDelay"}}}), (Seconds{1, 3, 4}));
+    EXPECT_EQ(occurred({{"groups", {"cursor.exe"}}}), (Seconds{1, 5}));
+    EXPECT_EQ(occurred({{"groups", {"CURSOR"}}}), (Seconds{1, 5}));
+    EXPECT_EQ(occurred({{"groups", {"wsl"}}}), (Seconds{1, 2}));
+    EXPECT_EQ(occurred({{"groups", {"VmmemWSL.exe"}}}), (Seconds{1, 2}));
+    EXPECT_EQ(occurred({{"groups", {"Notepad"}}}), (Seconds{3}));
+    EXPECT_EQ(occurred({{"groups", {"cursor.exe", "notepad.exe"}}}), (Seconds{1, 3, 5}));
+    EXPECT_EQ(occurred({{"groups", {"cursor"}}, {"types", {"HighMemory"}}}), (Seconds{5}));
+    EXPECT_EQ(occurred({{"groups", {"code.exe"}}}), Seconds{});
+
+    // A group matched through an alias is still answered by its canonical name.
+    const Response aliased = client.request("anomalies", {{"from", 0}, {"to", 10'000}, {"groups", {"CURSOR.EXE"}}});
+    ASSERT_TRUE(aliased.result) << aliased.raw;
+    const auto& groups = aliased.result->at("anomalies").at(0).at("processContext").at("groups");
+    EXPECT_EQ(groups.at(0).at("name"), "Cursor");
+    EXPECT_EQ(groups.at(1).at("name"), "WSL");
+}
+
+TEST_F(MonitoringTest, AnomaliesQueryPagesOf200ReturnEveryAnomalyInTheRangeExactlyOnce) {
+    // 448 anomalies in range, four sharing each occurrence second, so pages split ties.
+    std::vector<SavedAnomaly> anomalies;
+    for (int index = 0; index < 456; ++index) {
+        anomalies.push_back({100 + index / 4, EventType::HighCpu, EventState::Started, static_cast<double>(index), {}});
+    }
+    const auto database = directory / "sentinel.db";
+    saveAnomalies(database, anomalies);
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const MonitoringClient client(channel);
+
+    std::vector<double> values;
+    std::vector<std::size_t> pageSizes;
+    nlohmann::json cursor = nullptr;
+    do {
+        // The range excludes the last two seconds: values 448 to 455.
+        const Response page = client.request("anomalies", {{"from", 100'000}, {"to", 212'000}, {"cursor", cursor}});
+        ASSERT_TRUE(page.result) << page.raw;
+        pageSizes.push_back(page.result->at("anomalies").size());
+        for (const auto& anomaly : page.result->at("anomalies")) values.push_back(anomaly.at("value").get<double>());
+        cursor = page.result->at("nextCursor");
+        ASSERT_LE(pageSizes.size(), 4u);
+    } while (!cursor.is_null());
+
+    EXPECT_EQ(pageSizes, (std::vector<std::size_t>{200, 200, 48}));
+    ASSERT_EQ(values.size(), 448u);
+    for (std::size_t index = 0; index < values.size(); ++index) EXPECT_DOUBLE_EQ(values[index], static_cast<double>(index));
+
+    // A range of exactly one page has no next page.
+    const Response exact = client.request("anomalies", {{"from", 100'000}, {"to", 150'000}});
+    ASSERT_TRUE(exact.result) << exact.raw;
+    EXPECT_EQ(exact.result->at("anomalies").size(), 200u);
+    EXPECT_TRUE(exact.result->at("nextCursor").is_null());
+}
+
+TEST_F(MonitoringTest, AnomaliesQueryAnswersSavedHistoryWhileRecoveringAndFailedWithTheMonitoringState) {
+    const auto database = directory / "sentinel.db";
+    saveAnomalies(database, {{1, EventType::HighCpu, EventState::Started, 95, {L"Cursor"}},
+        {2, EventType::HighCpu, EventState::Stopped, 40, {L"Cursor"}}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const MonitoringClient client(channel);
+    const auto query = [&] {
+        const Response response = client.request("anomalies", {{"from", 0}, {"to", 10'000}, {"groups", {"cursor.exe"}}});
+        EXPECT_TRUE(response.result) << response.raw;
+        return response.result.value_or(nlohmann::json::object());
+    };
+    monitor.poll();
+    EXPECT_EQ(query().at("monitoringState"), "Operating");
+
+    hasWriteFailure = true; // Injected persistence failure: every save is refused.
+    now += 1s;
+    monitor.poll();
+    ASSERT_EQ(monitor.read().health.state, MonitoringState::Recovering);
+    const nlohmann::json recovering = query();
+    EXPECT_EQ(recovering.at("monitoringState"), "Recovering");
+    EXPECT_EQ(recovering.at("anomalies").size(), 2u);
+
+    for (const auto delay : {1s, 2s, 4s}) {
+        now += delay;
+        monitor.poll();
+    }
+    ASSERT_EQ(monitor.read().health.state, MonitoringState::Failed);
+    const nlohmann::json failed = query();
+    EXPECT_EQ(failed.at("monitoringState"), "Failed");
+    ASSERT_EQ(failed.at("anomalies").size(), 2u);
+    EXPECT_EQ(failed.at("anomalies").at(1).at("processContext").at("groups").at(0).at("name"), "Cursor");
+}
+
+TEST_F(MonitoringTest, AnomaliesQueryIsUnavailableNotEmptyWhenTheReadConnectionCannotOpen) {
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    monitor.poll();
+    const auto expectUnavailable = [&](const std::filesystem::path& database, const char* situation) {
+        const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+        MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+        const Response response = MonitoringClient(channel).request("anomalies", {{"from", 0}, {"to", 10'000}});
+        ASSERT_TRUE(response.error) << situation << ": " << response.raw;
+        EXPECT_FALSE(response.result) << situation;
+        EXPECT_EQ(response.error->kind, ErrorKind::Unavailable) << situation;
+        EXPECT_NE(response.error->reason, "Timeout") << situation;
+        EXPECT_FALSE(response.error->message.empty()) << situation;
+        // The owner keeps serving status beside an unreadable history.
+        EXPECT_EQ(MonitoringClient(channel).read().health.state, MonitoringState::Operating) << situation;
+    };
+    expectUnavailable(directory / "missing.db", "no database file");
+    std::filesystem::create_directories(directory / "directory.db");
+    expectUnavailable(directory / "directory.db", "a directory where the database belongs");
+    std::ofstream(directory / "garbage.db", std::ios::binary) << std::string(8192, 'x');
+    expectUnavailable(directory / "garbage.db", "a file that is not a database");
+    // A read-only connection never creates the database it could not open.
+    EXPECT_FALSE(std::filesystem::exists(directory / "missing.db"));
+}
+
+TEST_F(MonitoringTest, AnomaliesQueryRefusesMalformedParamsWithInvalidParams) {
+    const auto database = directory / "sentinel.db";
+    saveAnomalies(database, {{1, EventType::HighCpu, EventState::Started, 95, {}}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const MonitoringClient client(channel);
+    const nlohmann::json range{{"from", 0}, {"to", 10'000}};
+    const auto with = [&](const char* name, nlohmann::json value) {
+        nlohmann::json params = range;
+        params[name] = std::move(value);
+        return params;
+    };
+    for (const nlohmann::json& params : {nlohmann::json::object(), nlohmann::json{{"from", 0}},
+            nlohmann::json{{"to", 10'000}}, with("from", "yesterday"), with("to", 1.5),
+            with("from", 20'000), with("types", "HighCpu"), with("types", {"HighCPU"}), with("types", {1}),
+            with("groups", "cursor"), with("groups", {""}), with("groups", {7}), with("cursor", 5),
+            with("cursor", "page-two"), with("cursor", "1.2.3"), with("limit", 10)}) {
+        const Response response = client.request("anomalies", params);
+        ASSERT_TRUE(response.error) << params.dump();
+        EXPECT_EQ(response.error->kind, ErrorKind::InvalidParams) << params.dump();
+        EXPECT_FALSE(response.error->message.empty());
+    }
+    // Optional filters may be sent as null or empty, meaning no filter.
+    const Response unfiltered = client.request("anomalies", {{"from", 0}, {"to", 10'000}, {"types", nullptr},
+        {"groups", nlohmann::json::array()}, {"cursor", nullptr}});
+    ASSERT_TRUE(unfiltered.result) << unfiltered.raw;
+    EXPECT_EQ(unfiltered.result->at("anomalies").size(), 1u);
+    // An owner without history still refuses the method as unknown.
+    MonitoringOwner plain([&] { return monitor.read(); }, channel + L"-plain");
+    EXPECT_EQ(MonitoringClient(channel + L"-plain").request("anomalies", range).error->kind, ErrorKind::UnknownMethod);
+}
+
 }  // namespace
