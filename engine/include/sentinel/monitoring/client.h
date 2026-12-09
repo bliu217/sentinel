@@ -2,22 +2,62 @@
 
 #include "sentinel/monitoring/monitor.h"
 
+#include <nlohmann/json.hpp>
+
 #include <future>
 #include <functional>
+#include <optional>
 #include <stdexcept>
+#include <string>
 
 namespace sentinel::monitoring {
 
-/** Transport errors are distinct from a reachable owner's Failed health. */
+/** The protocol number of each request and response; bumped only by a breaking change. */
+inline constexpr int PROTOCOL_VERSION = 2;
+
+/** Transport errors are distinct from a reachable owner's Failed health or typed error. */
 class ConnectionError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
 
-/** Same-user named-pipe client; neither starts nor stops the owner. */
+/** Why a reachable owner refused a request. */
+enum class ErrorKind { UnknownMethod, InvalidParams, Unavailable, TooLarge };
+
+struct ProtocolError {
+    ErrorKind kind{ErrorKind::InvalidParams};
+    std::string message;
+    /** Set for `Unavailable`, such as `Timeout`. */
+    std::optional<std::string> reason;
+};
+
+/** A typed error reported by a reachable owner; never a transport failure. */
+class RequestError : public std::runtime_error {
+public:
+    explicit RequestError(ProtocolError error);
+    [[nodiscard]] const ProtocolError& error() const noexcept { return error_; }
+private:
+    ProtocolError error_;
+};
+
+/** One owner answer: exactly one of `result` and `error` is set. Unknown fields are ignored. */
+struct Response {
+    std::optional<nlohmann::json> result;
+    std::optional<ProtocolError> error;
+    /** The response exactly as the owner sent it. */
+    std::string raw;
+};
+
+/** Same-user named-pipe client; neither starts nor stops the owner. One request per connection. */
 class MonitoringClient {
 public:
     explicit MonitoringClient(std::wstring channel = L"default");
+    /** Send any method; throws `ConnectionError` only when the owner cannot be reached or answers unreadably. */
+    [[nodiscard]] Response request(const std::string& method,
+        const nlohmann::json& params = nlohmann::json::object()) const;
+    [[nodiscard]] std::future<Response> requestAsync(std::string method,
+        nlohmann::json params = nlohmann::json::object()) const;
+    /** The typed `status` method; throws `RequestError` if the owner refuses it. */
     [[nodiscard]] MonitoringStatus read() const;
     [[nodiscard]] std::future<MonitoringStatus> readAsync() const;
 private:

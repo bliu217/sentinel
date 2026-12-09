@@ -1,4 +1,5 @@
-#include "sentinel/monitoring/monitor.h"
+#include "protocol.h"
+
 #include "sentinel/text_encoding.h"
 
 #include <nlohmann/json.hpp>
@@ -36,6 +37,22 @@ NLOHMANN_JSON_SERIALIZE_ENUM(MonitoringState, {
 NLOHMANN_JSON_SERIALIZE_ENUM(Availability, {
     {Availability::Unavailable, "Unavailable"}, {Availability::Baseline, "Baseline"},
     {Availability::Available, "Available"}})
+NLOHMANN_JSON_SERIALIZE_ENUM(ErrorKind, {
+    {ErrorKind::UnknownMethod, "UnknownMethod"}, {ErrorKind::InvalidParams, "InvalidParams"},
+    {ErrorKind::Unavailable, "Unavailable"}, {ErrorKind::TooLarge, "TooLarge"}})
+
+}  // namespace sentinel::monitoring
+
+namespace sentinel::telemetry {
+
+NLOHMANN_JSON_SERIALIZE_ENUM(CollectionOperation, {
+    {CollectionOperation::None, "None"}, {CollectionOperation::GetSystemTimes, "GetSystemTimes"},
+    {CollectionOperation::GlobalMemoryStatusEx, "GlobalMemoryStatusEx"},
+    {CollectionOperation::ReadProcessList, "ReadProcessList"}})
+
+}  // namespace sentinel::telemetry
+
+namespace sentinel::monitoring {
 
 void to_json(Json& json, const Diagnostic& value) {
     json = {{"utcMs", value.utcMs}, {"source", value.source}, {"operation", value.operation},
@@ -54,7 +71,7 @@ void from_json(const Json& json, Diagnostic& value) {
 void to_json(Json& json, const SourceHealth& value) {
     json = {{"availability", value.availability}, {"lastSuccessUtcMs", encodeOptional(value.lastSuccessUtcMs)},
         {"consecutiveFailures", value.consecutiveFailures}, {"attemptedUtcMs", millis(value.report.attemptedAt)},
-        {"operation", static_cast<int>(value.report.operation)}, {"errorCode", encodeOptional(value.report.errorCode)},
+        {"operation", value.report.operation}, {"errorCode", encodeOptional(value.report.errorCode)},
         {"isBaseline", value.report.isBaseline}, {"hasCpuBaseline", value.report.hasCpuBaseline},
         {"enumerated", value.report.enumerated}, {"read", value.report.read}, {"skipped", value.report.skipped}};
 }
@@ -64,7 +81,7 @@ void from_json(const Json& json, SourceHealth& value) {
     decodeOptional(json.at("lastSuccessUtcMs"), value.lastSuccessUtcMs);
     json.at("consecutiveFailures").get_to(value.consecutiveFailures);
     value.report.attemptedAt = utc(json.at("attemptedUtcMs").get<std::int64_t>());
-    value.report.operation = static_cast<telemetry::CollectionOperation>(json.at("operation").get<int>());
+    json.at("operation").get_to(value.report.operation);
     decodeOptional(json.at("errorCode"), value.report.errorCode);
     json.at("isBaseline").get_to(value.report.isBaseline);
     json.at("hasCpuBaseline").get_to(value.report.hasCpuBaseline);
@@ -144,15 +161,79 @@ void from_json(const Json& json, MonitoringHealth& value) {
     json.at("hasLoggingFailure").get_to(value.hasLoggingFailure);
 }
 
-std::string serializeStatus(const MonitoringStatus& status) {
-    return Json{{"version", 1}, {"ownerId", status.ownerId}, {"generation", status.generation},
+namespace detail {
+namespace {
+
+[[nodiscard]] Json statusToJson(const MonitoringStatus& status) {
+    return Json{{"ownerId", status.ownerId}, {"generation", status.generation},
         {"health", status.health}, {"snapshot", encodeOptional(status.snapshot)},
-        {"diagnostics", status.diagnostics}}.dump();
+        {"diagnostics", status.diagnostics}};
 }
 
-MonitoringStatus deserializeStatus(const std::string& text) {
-    const Json json = Json::parse(text);
-    if (json.at("version").get<int>() != 1) throw std::runtime_error("Unsupported status protocol version");
+[[nodiscard]] std::string respond(Json result) {
+    return Json{{"protocol", PROTOCOL_VERSION}, {"result", std::move(result)}}.dump();
+}
+
+[[nodiscard]] std::string refuse(ErrorKind kind, std::string message) {
+    return Json{{"protocol", PROTOCOL_VERSION},
+        {"error", {{"kind", kind}, {"message", std::move(message)}}}}.dump();
+}
+
+}  // namespace
+
+std::string encodeRequest(const std::string& method, const Json& params) {
+    return Json{{"protocol", PROTOCOL_VERSION}, {"method", method}, {"params", params}}.dump();
+}
+
+std::string answerRequest(std::string_view text, const std::function<MonitoringStatus()>& readStatus) {
+    const Json request = Json::parse(text, nullptr, false);
+    if (!request.is_object()) return refuse(ErrorKind::InvalidParams, "The request is not a JSON object");
+    const auto protocol = request.find("protocol");
+    if (protocol == request.end() || *protocol != PROTOCOL_VERSION) {
+        return refuse(ErrorKind::InvalidParams, "Unsupported protocol; this owner speaks protocol " +
+            std::to_string(PROTOCOL_VERSION));
+    }
+    const auto method = request.find("method");
+    if (method == request.end() || !method->is_string()) {
+        return refuse(ErrorKind::InvalidParams, "The request has no method name");
+    }
+    const auto params = request.find("params");
+    const Json noParams = Json::object();
+    const Json& values = params == request.end() || params->is_null() ? noParams : *params;
+    if (!values.is_object()) return refuse(ErrorKind::InvalidParams, "params must be a JSON object");
+    const std::string& name = method->get_ref<const std::string&>();
+    if (name != "status") return refuse(ErrorKind::UnknownMethod, "Unknown method: " + name);
+    if (!values.empty()) return refuse(ErrorKind::InvalidParams, "status takes no parameters");
+    std::string response = respond(statusToJson(readStatus()));
+    if (response.size() > MAX_RESPONSE_BYTES) {
+        return refuse(ErrorKind::TooLarge, "The response exceeds " + std::to_string(MAX_RESPONSE_BYTES) + " bytes");
+    }
+    return response;
+}
+
+Response decodeResponse(std::string raw) {
+    const Json json = Json::parse(raw);
+    if (json.at("protocol") != PROTOCOL_VERSION) throw std::runtime_error("Unsupported response protocol");
+    Response response;
+    if (const auto error = json.find("error"); error != json.end() && !error->is_null()) {
+        const std::string kind = error->at("kind").get<std::string>();
+        ProtocolError value;
+        if (kind == "UnknownMethod") value.kind = ErrorKind::UnknownMethod;
+        else if (kind == "InvalidParams") value.kind = ErrorKind::InvalidParams;
+        else if (kind == "Unavailable") value.kind = ErrorKind::Unavailable;
+        else if (kind == "TooLarge") value.kind = ErrorKind::TooLarge;
+        else throw std::runtime_error("Unknown error kind: " + kind);
+        error->at("message").get_to(value.message);
+        if (const auto reason = error->find("reason"); reason != error->end()) decodeOptional(*reason, value.reason);
+        response.error = std::move(value);
+    } else {
+        response.result = json.at("result");
+    }
+    response.raw = std::move(raw);
+    return response;
+}
+
+MonitoringStatus decodeStatus(const Json& json) {
     MonitoringStatus result;
     json.at("ownerId").get_to(result.ownerId);
     json.at("generation").get_to(result.generation);
@@ -161,5 +242,7 @@ MonitoringStatus deserializeStatus(const std::string& text) {
     json.at("diagnostics").get_to(result.diagnostics);
     return result;
 }
+
+}  // namespace detail
 
 }  // namespace sentinel::monitoring

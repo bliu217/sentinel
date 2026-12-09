@@ -87,8 +87,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-/** Encode/decode the versioned value contract used by the shared client. */
-[[nodiscard]] std::string serializeStatus(const MonitoringStatus& status);
-[[nodiscard]] MonitoringStatus deserializeStatus(const std::string& text);
-
 }  // namespace sentinel::monitoring
