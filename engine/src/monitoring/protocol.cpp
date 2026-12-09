@@ -37,8 +37,9 @@ NLOHMANN_JSON_SERIALIZE_ENUM(MonitoringState, {
 NLOHMANN_JSON_SERIALIZE_ENUM(Availability, {
     {Availability::Unavailable, "Unavailable"}, {Availability::Baseline, "Baseline"},
     {Availability::Available, "Available"}})
+// The first entry is what any name missing from this table decodes to; an owner never sends it.
 NLOHMANN_JSON_SERIALIZE_ENUM(ErrorKind, {
-    {ErrorKind::UnknownMethod, "UnknownMethod"}, {ErrorKind::InvalidParams, "InvalidParams"},
+    {ErrorKind::Unrecognized, nullptr}, {ErrorKind::UnknownMethod, "UnknownMethod"}, {ErrorKind::InvalidParams, "InvalidParams"},
     {ErrorKind::Unavailable, "Unavailable"}, {ErrorKind::TooLarge, "TooLarge"}})
 
 }  // namespace sentinel::monitoring
@@ -234,13 +235,10 @@ Response decodeResponse(std::string raw) {
     if (json.at("protocol") != PROTOCOL_VERSION) throw std::runtime_error("Unsupported response protocol");
     Response response;
     if (const auto error = json.find("error"); error != json.end() && !error->is_null()) {
-        const std::string kind = error->at("kind").get<std::string>();
         ProtocolError value;
-        if (kind == "UnknownMethod") value.kind = ErrorKind::UnknownMethod;
-        else if (kind == "InvalidParams") value.kind = ErrorKind::InvalidParams;
-        else if (kind == "Unavailable") value.kind = ErrorKind::Unavailable;
-        else if (kind == "TooLarge") value.kind = ErrorKind::TooLarge;
-        else throw std::runtime_error("Unknown error kind: " + kind);
+        error->at("kind").get_to(value.kindName);
+        // A kind added by a newer owner is still a typed error: `Unrecognized`, with its name kept.
+        error->at("kind").get_to(value.kind);
         error->at("message").get_to(value.message);
         if (const auto reason = error->find("reason"); reason != error->end()) decodeOptional(*reason, value.reason);
         response.error = std::move(value);

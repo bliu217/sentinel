@@ -328,6 +328,7 @@ TEST_F(MonitoringTest, ClientSendsOneVersionedRequestAndIgnoresUnknownResponseFi
         const Response refused = MonitoringClient(channel).request("anything", {{"from", 0}});
         ASSERT_TRUE(refused.error);
         EXPECT_EQ(refused.error->kind, ErrorKind::Unavailable);
+        EXPECT_EQ(refused.error->kindName, "Unavailable");
         EXPECT_EQ(refused.error->reason, "Timeout");
         EXPECT_EQ(refused.raw, refusal.dump());
         EXPECT_EQ(nlohmann::json::parse(scripted.request()).at("params"), (nlohmann::json{{"from", 0}}));
@@ -339,6 +340,31 @@ TEST_F(MonitoringTest, ClientSendsOneVersionedRequestAndIgnoresUnknownResponseFi
             ADD_FAILURE() << "A refused status must throw";
         } catch (const RequestError& error) {
             EXPECT_EQ(error.error().kind, ErrorKind::Unavailable);
+        }
+    }
+}
+
+TEST_F(MonitoringTest, ErrorKindAddedByANewerOwnerIsStillATypedErrorNotAConnectionError) {
+    const nlohmann::json refusal{{"protocol", 2}, {"error", {{"kind", "RateLimited"},
+        {"message", "Too many requests"}, {"retryAfterMs", 50}}}};
+    {
+        ScriptedOwner scripted(channel, refusal.dump());
+        const Response refused = MonitoringClient(channel).request("status");
+        ASSERT_TRUE(refused.error);
+        EXPECT_FALSE(refused.result);
+        EXPECT_EQ(refused.error->kind, ErrorKind::Unrecognized);
+        EXPECT_EQ(refused.error->kindName, "RateLimited");
+        EXPECT_EQ(refused.error->message, "Too many requests");
+        EXPECT_EQ(refused.raw, refusal.dump());
+    }
+    {
+        ScriptedOwner scripted(channel, refusal.dump());
+        try {
+            static_cast<void>(MonitoringClient(channel).read());
+            ADD_FAILURE() << "A refused status must throw";
+        } catch (const RequestError& error) {
+            EXPECT_EQ(error.error().kind, ErrorKind::Unrecognized);
+            EXPECT_EQ(error.error().kindName, "RateLimited");
         }
     }
 }

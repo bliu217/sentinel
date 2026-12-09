@@ -21,11 +21,16 @@ public:
     using std::runtime_error::runtime_error;
 };
 
-/** Why a reachable owner refused a request. */
-enum class ErrorKind { UnknownMethod, InvalidParams, Unavailable, TooLarge };
+/**
+ * Why a reachable owner refused a request. `Unrecognized` is a kind this client
+ * predates; `ProtocolError::kindName` still carries the owner's name for it.
+ */
+enum class ErrorKind { Unrecognized, UnknownMethod, InvalidParams, Unavailable, TooLarge };
 
 struct ProtocolError {
-    ErrorKind kind{ErrorKind::InvalidParams};
+    ErrorKind kind{ErrorKind::Unrecognized};
+    /** The kind exactly as the owner named it, including one this client does not recognize. */
+    std::string kindName;
     std::string message;
     /** Set for `Unavailable`, such as `Timeout`. */
     std::optional<std::string> reason;
@@ -52,7 +57,11 @@ struct Response {
 class MonitoringClient {
 public:
     explicit MonitoringClient(std::wstring channel = L"default");
-    /** Send any method; throws `ConnectionError` only when the owner cannot be reached or answers unreadably. */
+    /**
+     * Send any method. Throws `ConnectionError` only when the owner cannot be reached or
+     * answers unreadably, and `std::invalid_argument` before connecting when the encoded
+     * request exceeds the 64 KiB request limit. Every owner refusal is returned in `error`.
+     */
     [[nodiscard]] Response request(const std::string& method,
         const nlohmann::json& params = nlohmann::json::object()) const;
     [[nodiscard]] std::future<Response> requestAsync(std::string method,
