@@ -85,6 +85,8 @@ build\sentinel.exe status
 build\sentinel.exe query status
 build\sentinel.exe query anomalies --params "{\"from\":1790000000000,\"to\":1790003600000,\"types\":[\"HighCpu\"],\"groups\":[\"cursor.exe\"]}"
 build\sentinel.exe query systemSeries --params "{\"from\":1790000000000,\"to\":1790086400000,\"bucket\":300000}"
+build\sentinel.exe query processGroupSeries --params "{\"from\":1790000000000,\"to\":1790003600000,\"bucket\":60000,\"groups\":[\"cursor.exe\",\"wsl\"]}"
+build\sentinel.exe query topProcessGroups --params "{\"from\":1790000000000,\"to\":1790003600000,\"metric\":\"Cpu\",\"limit\":10}"
 build\sentinel.exe start --max-db-size-mib 4096
 build\sentinel.exe archive create cursor-investigation --name "Cursor lag investigation"
 build\sentinel.exe archive add cursor-investigation --from 2026-09-24T18:00:00Z --to 2026-09-24T19:00:00Z --app cursor.exe --events cpu,memory,collection-lag --include-samples
@@ -193,6 +195,51 @@ owner's current sampling interval. It is a guide, not a bound: a bucket whose ed
 fall between ticks can hold one tick more than expected, and the count is not
 reduced for parts of the range in the future or older than retention, which hold
 no ticks.
+
+A tick saves the process groups its sampling pass selected (the busiest by CPU and by
+memory, plus pinned groups), so a group's statistics cover the ticks that saved it.
+Group names in both queries below match as `anomalies` matches them, and results
+always use canonical names.
+
+`processGroupSeries` summarises named process groups over a time range in the same
+buckets as `systemSeries`:
+
+| Parameter | Meaning |
+| --- | --- |
+| `from`, `to`, `bucket` | Required, as for `systemSeries`. |
+| `groups` | Required. A non-empty array of process group names. Names that mean one group, such as `cursor.exe` and `Cursor`, answer it once. |
+
+The result is `{monitoringState, groups}`, one `{name, buckets}` per requested group in
+request order. Each bucket has `startUtcMs`, `endUtcMs`, `expectedTickCount` as in
+`systemSeries`, and:
+
+- `tickCount`: the bucket's ticks that saved the group, including passes on which no
+  member had a CPU measurement.
+- `cpuUsagePercent`: `{min, avg, max}` over the ticks on which at least one member was
+  measured, or `null` when none was.
+- `workingSetBytes`, `privateBytes`: `{min, avg, max}` over every tick that saved the
+  group, or `null` without one.
+- `lowestCoverage`: `{measuredProcessCount, processCount}` of the tick with the
+  smallest measured share of members, such as 11 of 14. It is `null` when the bucket
+  has no tick of the group, and also when any of its ticks was saved before
+  measured-member counts were recorded, because that coverage is unknown.
+
+A group the range never saved is answered with empty buckets.
+
+`topProcessGroups` ranks the process groups saved in a time range:
+
+| Parameter | Meaning |
+| --- | --- |
+| `from`, `to` | Required. UTC milliseconds since the Unix epoch; the half-open range `[from, to)` of tick times. |
+| `metric` | Required. `Cpu` ranks by average CPU over the ticks on which a member was measured; `Memory` by average working set. |
+| `limit` | Required. The most groups to return, from 1 to 100. |
+
+The result is `{monitoringState, expectedTickCount, groups}`, highest first, ties by
+name. `expectedTickCount` covers the whole range. Each group has `name` and the
+statistics of a `processGroupSeries` bucket over the whole range. A group that was
+never measured ranks last by CPU. An average covers only the ticks that saved the
+group, so compare `tickCount` with `expectedTickCount`: a group saved on few ticks
+may rank high from a brief spike.
 
 C++ consumers link `sentinel_client` and include `sentinel/monitoring/client.h`.
 `MonitoringClient::request(method, params)` returns a `Response` with a result or a
