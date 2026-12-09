@@ -1,4 +1,5 @@
 #include "sentinel/monitoring/client.h"
+#include "sentinel/monitoring/history.h"
 #include "monitoring/runtime_inputs.h"
 
 #include <gtest/gtest.h>
@@ -195,6 +196,40 @@ protected:
     void TearDown() override {
         std::error_code ignored;
         std::filesystem::remove_all(directory, ignored);
+    }
+    /** One anomaly saved in its own tick, occurring and observed at `second`. */
+    struct SavedAnomaly {
+        int second{};
+        sentinel::detection::EventType type{};
+        sentinel::detection::EventState state{};
+        double value{};
+        std::vector<std::wstring> groups;
+    };
+    static void saveAnomalies(const std::filesystem::path& database, const std::vector<SavedAnomaly>& anomalies) {
+        sentinel::storage::SQLiteStore store(database);
+        for (const SavedAnomaly& item : anomalies) {
+            const std::chrono::steady_clock::time_point steady{std::chrono::seconds(item.second)};
+            const std::chrono::system_clock::time_point utc{std::chrono::seconds(item.second)};
+            sentinel::attribution::AnomalyEvent event;
+            event.detection = {.type = item.type, .state = item.state, .timestamp = steady, .value = item.value,
+                .occurredAtUtc = utc};
+            event.observedAt = {steady, utc};
+            if (!item.groups.empty()) {
+                event.processContext = sentinel::attribution::ProcessContext{.sampledAt = {steady, utc}};
+                for (const std::wstring& name : item.groups) {
+                    event.processContext->groups.push_back({.name = name, .cpuUsagePercent = 10.0,
+                        .workingSetBytes = 1000, .privateBytes = 500, .processCount = 2, .measuredProcessCount = 1});
+                }
+            }
+            store.writeTick(utc, sentinel::telemetry::SystemSample{.cpuUsagePercent = item.value,
+                .memoryUsedBytes = 73, .memoryAvailableBytes = 27, .utcTimestamp = utc}, std::nullopt, {event});
+        }
+    }
+    /** Answer history methods from `history` beside the monitor's status. */
+    [[nodiscard]] static MethodHandler historyMethods(const HistoryQueries& history) {
+        return [&history](const std::string& method, const nlohmann::json& params) {
+            return history.answer(method, params);
+        };
     }
 };
 
@@ -1391,6 +1426,35 @@ TEST_F(MonitoringTest, ProductionCliArchiveAddWhileOwnerSavesKeepsOwnerOperating
         std::to_wstring(owner.getId()));
     EXPECT_EQ(interrupt.wait(), 0u);
     EXPECT_EQ(owner.wait(), 0u);
+}
+
+using sentinel::detection::EventState;
+using sentinel::detection::EventType;
+
+TEST_F(MonitoringTest, AnomaliesQueryReturnsSavedAnomaliesInRangeWithProcessGroupsAndMonitoringState) {
+    const auto database = directory / "sentinel.db";
+    saveAnomalies(database, {{10, EventType::HighCpu, EventState::Started, 95, {L"Cursor", L"WSL"}},
+        {20, EventType::HighMemory, EventState::Started, 91, {}},
+        {30, EventType::HighCpu, EventState::Stopped, 40, {L"Cursor"}},
+        {40, EventType::SamplingDelay, EventState::Occurred, 2500, {}}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    monitor.poll();
+
+    // The range is half-open on the time each anomaly occurred.
+    const Response response = MonitoringClient(channel).request("anomalies", {{"from", 15'000}, {"to", 40'000}});
+    ASSERT_FALSE(response.error) << response.raw;
+    EXPECT_EQ(*response.result, nlohmann::json::parse(R"({
+        "monitoringState": "Operating",
+        "anomalies": [
+            {"type": "HighMemory", "state": "Started", "value": 91.0, "occurredUtcMs": 20000,
+             "observedUtcMs": 20000, "processContext": null},
+            {"type": "HighCpu", "state": "Stopped", "value": 40.0, "occurredUtcMs": 30000,
+             "observedUtcMs": 30000, "processContext": {"sampledUtcMs": 30000, "groups": [
+                {"name": "Cursor", "cpuUsagePercent": 10.0, "workingSetBytes": 1000, "privateBytes": 500,
+                 "processCount": 2, "measuredProcessCount": 1}]}}],
+        "nextCursor": null})"));
 }
 
 }  // namespace

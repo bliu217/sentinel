@@ -9,6 +9,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <variant>
 
 namespace sentinel::monitoring {
 
@@ -73,11 +74,21 @@ private:
     std::wstring channel_;
 };
 
+/** The owner's answer to one method: a result, or a typed refusal. */
+using MethodAnswer = std::variant<nlohmann::json, ProtocolError>;
+
+/**
+ * Answers methods beyond `status`, such as history queries. Returns nothing for a method it
+ * does not know, which the owner refuses as `UnknownMethod`. Called on a pipe thread.
+ */
+using MethodHandler = std::function<std::optional<MethodAnswer>(
+    const std::string& method, const nlohmann::json& params)>;
+
 /** Own one user-scoped endpoint until destruction; readers do not own monitoring. */
 class MonitoringOwner {
 public:
     explicit MonitoringOwner(std::function<MonitoringStatus()> read,
-        std::wstring channel = L"default");
+        std::wstring channel = L"default", MethodHandler methods = {});
     ~MonitoringOwner();
     MonitoringOwner(const MonitoringOwner&) = delete;
     MonitoringOwner& operator=(const MonitoringOwner&) = delete;

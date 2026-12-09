@@ -148,12 +148,14 @@ using LocalMemory = std::unique_ptr<void, LocalDeleter>;
 
 struct MonitoringOwner::Impl {
     std::function<MonitoringStatus()> read;
+    MethodHandler methods;
     Handle ownership;
     Handle stop{createEvent()};
     std::array<Handle, SERVER_COUNT> pipes;
     std::vector<std::jthread> servers;
 
-    Impl(std::function<MonitoringStatus()> reader, const std::wstring& channel) : read(std::move(reader)) {
+    Impl(std::function<MonitoringStatus()> reader, const std::wstring& channel, MethodHandler handler)
+        : read(std::move(reader)), methods(std::move(handler)) {
         const std::wstring endpoint = getEndpoint(channel);
         const std::wstring policy = L"D:P(A;;GA;;;" + getUserSid() + L")";
         PSECURITY_DESCRIPTOR rawDescriptor{};
@@ -197,7 +199,7 @@ struct MonitoringOwner::Impl {
                     response = detail::refuseOversizedRequest();
                 } else if (size > 0) {
                     const std::string request = readBody(pipe, size, stop.get());
-                    if (!request.empty()) response = detail::answerRequest(request, read);
+                    if (!request.empty()) response = detail::answerRequest(request, read, methods);
                 }
                 if (!response.empty() && writeMessage(pipe, response, stop.get())) {
                     // Wait until the client has read everything; disconnecting discards unread data.
@@ -212,8 +214,9 @@ struct MonitoringOwner::Impl {
     }
 };
 
-MonitoringOwner::MonitoringOwner(std::function<MonitoringStatus()> read, std::wstring channel)
-    : impl_(std::make_unique<Impl>(std::move(read), channel)) {}
+MonitoringOwner::MonitoringOwner(std::function<MonitoringStatus()> read, std::wstring channel,
+    MethodHandler methods)
+    : impl_(std::make_unique<Impl>(std::move(read), channel, std::move(methods))) {}
 MonitoringOwner::~MonitoringOwner() = default;
 
 MonitoringClient::MonitoringClient(std::wstring channel) : channel_(std::move(channel)) {}

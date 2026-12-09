@@ -20,9 +20,12 @@ inline constexpr std::size_t MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
 [[nodiscard]] std::string encodeRequest(const std::string& method, const nlohmann::json& params);
 
-/** Owner side: answer one encoded request with a result or a typed error. Never throws for bad input. */
+/**
+ * Owner side: answer one encoded request with a result or a typed error. `status` is answered
+ * from `readStatus`; any other method from `methods`, when set. Never throws for bad input.
+ */
 [[nodiscard]] std::string answerRequest(std::string_view request,
-    const std::function<MonitoringStatus()>& readStatus);
+    const std::function<MonitoringStatus()>& readStatus, const MethodHandler& methods = {});
 
 /** Owner side: the `TooLarge` refusal of a request longer than MAX_REQUEST_BYTES. */
 [[nodiscard]] std::string refuseOversizedRequest();

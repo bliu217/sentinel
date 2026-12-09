@@ -46,4 +46,12 @@ struct RuntimeInputs {
         [] { return std::chrono::system_clock::now(); }};
 };
 
+/** Clock and limits for history queries. Not a wire API. */
+struct HistoryInputs {
+    std::function<std::chrono::steady_clock::time_point()> steadyNow{
+        [] { return std::chrono::steady_clock::now(); }};
+    std::chrono::milliseconds timeLimit{2000};
+    std::int64_t pageSize{200};
+};
+
 }  // namespace sentinel::monitoring::detail
