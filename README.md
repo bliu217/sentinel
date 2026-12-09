@@ -25,9 +25,11 @@ The first collection is a CPU baseline and produces no sample. A Win32 failure i
 | --- | --- |
 | High CPU | Starts an episode after three consecutive samples at or above 90%; stops it after three consecutive samples below 90% |
 | High memory | Applies the same confirmation rules to `used / (used + available)` memory percentage |
-| Sampling delay | Emits an event when consecutive samples are more than 1.5 seconds apart |
+| Sampling delay | Emits an event when consecutive samples on an awake machine are more than 1.5 seconds apart |
 
 Detection uses `std::chrono::steady_clock`, so elapsed-time and delay detection are not affected by wall-clock changes. Resource events carry `Started` or `Stopped` state; sampling delays carry `Occurred` state. `AnomalyDetector` uses system telemetry only.
+
+Sleep and hibernation are never a sampling delay. The owner subscribes to Windows suspend and resume notifications without a window. Once Windows announces a suspend, the owner runs no further sampling pass until the machine resumes. On resume, the detector forgets its previous sample time, so the first pass after resume cannot raise a sampling delay, while a late pass on an awake machine still does. A resume counts even when its suspend notification was missed. A pass that a suspend or resume arrives during may span the sleep, so it is discarded unsaved and the next pass acts on the notification. If no resume arrives within one minute of awake time after a suspend (time asleep does not count), sampling continues as though the machine had resumed and the owner reports a `power` failure diagnostic (`await resume`), so a lost resume never stops monitoring. A suspension is recorded only as a `Suspension` monitoring gap: it is never an anomaly event, leaves anomaly episodes in progress unchanged, and does not start a new monitoring generation. If Windows refuses the subscription, the owner reports a `power` failure diagnostic and keeps monitoring, and a sleep then reads as a sampling delay.
 
 ### Process telemetry
 
@@ -54,10 +56,11 @@ The database also records **monitoring gaps**: intervals in which the owner save
 | Cause | Recorded when | Interval |
 | --- | --- | --- |
 | `Recovery` | The first new tick saves after a persistence failure, in the same transaction | From the last tick saved before the failure to that new tick |
+| `Suspension` | The first new tick saves after the machine resumes from sleep or hibernation, in the same transaction | From the last tick saved before the suspension to that new tick |
 | `OwnerStopped` | An owner starts after the previous owner recorded a clean stop (Ctrl+C, Ctrl+Break, or closing the console window) | From the last saved tick to the new owner's start |
 | `OwnerInterrupted` | An owner starts after the previous owner ended without a clean stop | From the last saved tick to the new owner's start |
 
-Gaps never overlap: a gap starts no earlier than the end of the latest one, so after an owner that saved no tick, the next owner's gap starts where the previous gap ended, and a gap that would cover no time is not recorded. Sentinel never guesses whether an interruption was a crash, power loss, logoff, or Windows shutdown. Gaps are not backfilled: gap tracking begins when an owner of this version first starts on a database, and that time is reported as `recordedSince`. Gap causes are stored as fixed integers; a stored cause this version does not know makes the `gaps` query `Unavailable` rather than being reported as another cause. The permanent project archive uses compact JSONL, with one anomaly or sample per line and a manifest describing the project.
+When the owner was also recovering when the machine slept, that one gap is `Suspension`: recovery accounts for seconds at most. Gaps never overlap: a gap starts no earlier than the end of the latest one, so after an owner that saved no tick, the next owner's gap starts where the previous gap ended, and a gap that would cover no time is not recorded. Sentinel never guesses whether an interruption was a crash, power loss, logoff, or Windows shutdown. Gaps are not backfilled: gap tracking begins when an owner of this version first starts on a database, and that time is reported as `recordedSince`. Gap causes are stored as fixed integers; a stored cause this version does not know makes the `gaps` query `Unavailable` rather than being reported as another cause. The permanent project archive uses compact JSONL, with one anomaly or sample per line and a manifest describing the project.
 
 ## Repository layout
 
@@ -264,8 +267,8 @@ may rank high from a brief burst.
 
 Unknown or malformed parameters are `InvalidParams`. The result is
 `{monitoringState, recordedSince, gaps, nextCursor}`. Gaps are ordered by start time,
-and each has `startUtcMs`, `endUtcMs`, and `cause` (`Recovery`, `OwnerStopped`, or
-`OwnerInterrupted`, described under Persistence). `recordedSince` is the UTC
+and each has `startUtcMs`, `endUtcMs`, and `cause` (`Recovery`, `Suspension`,
+`OwnerStopped`, or `OwnerInterrupted`, described under Persistence). `recordedSince` is the UTC
 millisecond time gaps have been recorded since: no gap is recorded before it, so
 missing ticks earlier than it are unexplained rather than evidence of an idle machine.
 It is `null` until an owner of this version has started on the database. `nextCursor`

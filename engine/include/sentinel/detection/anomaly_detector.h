@@ -34,6 +34,11 @@ struct DetectionEvent {
 class AnomalyDetector {
 public:
     [[nodiscard]] std::vector<DetectionEvent> analyze(const telemetry::SystemSample& sample);
+    /**
+     * Forget when the previous sample was taken, so the next sample cannot raise a sampling delay.
+     * For a resume from suspension: the time asleep is not lateness. Episodes are unaffected.
+     */
+    void forgetPreviousSampleTime() noexcept { previousTimestamp_.reset(); }
 
 private:
     struct EpisodeState {

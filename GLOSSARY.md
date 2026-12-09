@@ -17,7 +17,7 @@ A recorded interval in which the **Monitoring owner** saved no **Ticks**, with i
 _Avoid_: outage, hole, missing data
 
 **Suspension**:
-An interval during which the machine itself was asleep or hibernating, so no telemetry could exist. A suspension is never a **Sampling delay**.
+An interval during which the machine itself was asleep or hibernating, so no telemetry could exist. A suspension is never a **Sampling delay** or any other anomaly: it is recorded only as a **Monitoring gap**, and it does not by itself begin a new **Monitoring generation**.
 _Avoid_: sleep lag, pause
 
 ## Telemetry

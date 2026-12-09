@@ -5,6 +5,7 @@ target_include_directories(sentinel_text PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/inc
 add_library(sentinel_engine STATIC
     src/monitoring/monitor.cpp
     src/monitoring/history.cpp
+    src/monitoring/power_notifications.cpp
     src/paths.cpp
     src/telemetry/system_collector.cpp
     src/telemetry/process_collector.cpp
@@ -20,7 +21,7 @@ target_include_directories(sentinel_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/i
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(sentinel_engine PUBLIC sentinel_text sentinel_sqlite nlohmann_json::nlohmann_json)
 if(WIN32)
-    target_link_libraries(sentinel_engine PUBLIC ntdll Shell32 Ole32 Advapi32)
+    target_link_libraries(sentinel_engine PUBLIC ntdll Shell32 Ole32 Advapi32 PowrProf)
 endif()
 
 # The reusable client has no SQLite/collector dependency.

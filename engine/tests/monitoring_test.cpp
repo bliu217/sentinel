@@ -16,6 +16,7 @@
 #include <mutex>
 #include <filesystem>
 #include <fstream>
+#include <system_error>
 #include <thread>
 
 using namespace std::chrono_literals;
@@ -177,12 +178,16 @@ protected:
         std::to_wstring(nextId.fetch_add(1));
     const std::filesystem::path directory = std::filesystem::temp_directory_path() / channel;
     std::chrono::steady_clock::time_point now{};
+    /** How long the machine has slept: the awake clock is `now` without it. */
+    std::chrono::steady_clock::duration asleep{};
     bool hasWriteFailure{false};
     bool hasOpenFailure{false};
     bool hasMaintenanceFailure{false};
     bool hasUnresolvedCommit{false};
     detail::SamplingPass pass;
     std::vector<detail::PendingTick> saved;
+    /** Delivers a power notification to the monitor, as Windows would on suspend or resume. */
+    detail::PowerHandler notifyPower;
     struct Engine : detail::MonitoringEngine {
         MonitoringTest& test;
         explicit Engine(MonitoringTest& value) : test(value) {}
@@ -204,7 +209,10 @@ protected:
             return std::make_unique<Engine>(*this);
         }, [this] { return now; }, [this] {
             return std::chrono::system_clock::time_point{std::chrono::duration_cast<std::chrono::system_clock::duration>(now.time_since_epoch())};
-        }};
+        }, [this](detail::PowerHandler handler) {
+            notifyPower = std::move(handler);
+            return detail::PowerSubscription{};
+        }, [this] { return now - asleep; }};
     }
     void SetUp() override {
         std::filesystem::create_directories(directory);
@@ -2562,7 +2570,12 @@ struct ProductionEngineWithFailingSaves final : detail::MonitoringEngine {
     ProductionEngineWithFailingSaves(std::unique_ptr<detail::MonitoringEngine> engine,
         const detail::SamplingPass& input, const bool& refuse)
         : production(std::move(engine)), pass(input), refuseSaves(refuse) {}
-    detail::SamplingPass collect() override { return pass; }
+    /** Runs while a sampling pass collects, before the pass is returned. */
+    std::function<void()> whileCollecting;
+    detail::SamplingPass collect() override {
+        if (whileCollecting) whileCollecting();
+        return pass;
+    }
     sentinel::storage::WriteResult save(const detail::PendingTick& tick) override {
         if (refuseSaves) return {sentinel::storage::CommitOutcome::Uncommitted, "disk unavailable"};
         return production->save(tick);
@@ -2990,6 +3003,239 @@ TEST_F(MonitoringTest, ProductionCliOwnerRestartAfterCtrlCIsAStoppedGapAndAfterB
         std::to_wstring(third->getId()));
     EXPECT_EQ(interrupt.wait(), 0u);
     EXPECT_EQ(third->wait(), 0u);
+}
+
+/** An owner saving to a real database, with collection, clocks, and power notifications controlled. */
+class SuspensionTest : public MonitoringTest {
+protected:
+    const std::filesystem::path database = directory / "sentinel.db";
+    const sentinel::MonitoringConfig config;
+    struct Running {
+        Monitor monitor;
+        HistoryQueries history;
+        MonitoringOwner owner;
+        Running(SuspensionTest& test, detail::RuntimeInputs runtime)
+            : monitor(test.config, test.directory / "diagnostics.log", std::move(runtime)),
+              history(test.database, [this] { return monitor.read().health.state; }, 1s),
+              owner([this] { return monitor.read(); }, test.channel, historyMethods(history)) {}
+    };
+    /** Stopped before the test directory is removed, so nothing holds the database open. */
+    std::unique_ptr<Running> running;
+    const MonitoringClient client{channel};
+
+    void SetUp() override {
+        MonitoringTest::SetUp();
+        auto runtime = inputs();
+        runtime.createEngine = [this] {
+            auto engine = std::make_unique<ProductionEngineWithFailingSaves>(
+                detail::createWindowsEngine(config, database), pass, hasWriteFailure);
+            engine->whileCollecting = [this] {
+                if (std::exchange(hasSleepDuringNextCollection, false)) sleepDuringCollection();
+            };
+            return engine;
+        };
+        running = std::make_unique<Running>(*this, std::move(runtime));
+    }
+    void TearDown() override {
+        running.reset();
+        MonitoringTest::TearDown();
+    }
+    /** The next pass's collection spans a 40-minute sleep, and its sample is measured after the wake. */
+    bool hasSleepDuringNextCollection{false};
+    void setTime(std::chrono::seconds second) { now = std::chrono::steady_clock::time_point{second}; }
+    void sleepDuringCollection();
+    /** Set the clocks to `second` and run one sampling pass then, measuring `cpu` system CPU. */
+    void passAt(std::chrono::seconds second, double cpu = 42) {
+        setTime(second);
+        pass.system.sample->timestamp = now;
+        pass.system.sample->utcTimestamp = std::chrono::system_clock::time_point{second};
+        pass.system.sample->cpuUsagePercent = cpu;
+        running->monitor.poll();
+    }
+    [[nodiscard]] nlohmann::json resultOf(const std::string& method, std::chrono::seconds to) const {
+        const Response response = client.request(method, {{"from", 0}, {"to", to / 1ms}});
+        EXPECT_TRUE(response.result) << response.raw;
+        return response.result.value_or(nlohmann::json{});
+    }
+};
+
+constexpr std::chrono::seconds FORTY_MINUTES{40 * 60};
+
+void SuspensionTest::sleepDuringCollection() {
+    notifyPower(detail::PowerEvent::Suspend);
+    const auto woke = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()) + FORTY_MINUTES;
+    setTime(woke);
+    pass.system.sample->timestamp = now;
+    pass.system.sample->utcTimestamp = std::chrono::system_clock::time_point{woke};
+    notifyPower(detail::PowerEvent::Resume);
+}
+
+TEST_F(SuspensionTest, SuspensionIsRecordedAsASuspensionGapAndTheFirstPassAfterResumeRaisesNoSamplingDelay) {
+    passAt(0s);
+    passAt(1s);
+    notifyPower(detail::PowerEvent::Suspend);
+    passAt(2s); // Windows asks for no more work once it announces a suspend, so this pass saves nothing.
+    setTime(1s + FORTY_MINUTES);
+    notifyPower(detail::PowerEvent::Resume);
+    passAt(1s + FORTY_MINUTES);
+    passAt(2s + FORTY_MINUTES);
+
+    EXPECT_EQ(resultOf("gaps", 10s + FORTY_MINUTES), nlohmann::json::parse(R"({
+        "monitoringState": "Operating",
+        "recordedSince": 0,
+        "gaps": [{"startUtcMs": 1000, "endUtcMs": 2401000, "cause": "Suspension"}],
+        "nextCursor": null})"));
+    EXPECT_EQ(resultOf("anomalies", 10s + FORTY_MINUTES).at("anomalies"), nlohmann::json::array());
+    EXPECT_EQ(client.read().generation, 1u);
+}
+
+TEST_F(SuspensionTest, LatePassOnAnAwakeMachineStillRaisesASamplingDelayIncludingAfterAResume) {
+    passAt(0s);
+    passAt(1s);
+    passAt(1s + FORTY_MINUTES); // Late without any suspension: the machine or Sentinel ran late.
+    notifyPower(detail::PowerEvent::Suspend);
+    setTime(2s + 2 * FORTY_MINUTES);
+    notifyPower(detail::PowerEvent::Resume);
+    passAt(2s + 2 * FORTY_MINUTES);
+    passAt(3s + 2 * FORTY_MINUTES);
+    passAt(13s + 2 * FORTY_MINUTES); // Late again once awake: resuming excuses only the first pass.
+
+    const nlohmann::json anomalies = resultOf("anomalies", 20s + 2 * FORTY_MINUTES).at("anomalies");
+    ASSERT_EQ(anomalies.size(), 2u) << anomalies;
+    EXPECT_EQ(anomalies[0].at("type"), "SamplingDelay");
+    EXPECT_EQ(anomalies[0].at("occurredUtcMs"), 2'401'000);
+    EXPECT_DOUBLE_EQ(anomalies[0].at("value").get<double>(), 2'400'000.0);
+    EXPECT_EQ(anomalies[1].at("type"), "SamplingDelay");
+    EXPECT_EQ(anomalies[1].at("occurredUtcMs"), 4'813'000);
+    EXPECT_DOUBLE_EQ(anomalies[1].at("value").get<double>(), 10'000.0);
+    // The late pass is a sampling delay, not a gap; only the suspension is a gap.
+    const nlohmann::json gaps = resultOf("gaps", 20s + 2 * FORTY_MINUTES).at("gaps");
+    EXPECT_EQ(gaps, nlohmann::json::parse(R"([{"startUtcMs": 2401000, "endUtcMs": 4802000, "cause": "Suspension"}])"));
+}
+
+TEST_F(SuspensionTest, EpisodesInProgressAndTheMonitoringGenerationAreUnchangedAcrossASuspension) {
+    passAt(0s, 95);
+    passAt(1s, 96);
+    passAt(2s, 97);
+    const MonitoringStatus before = client.read();
+    ASSERT_EQ(before.episodesInProgress.size(), 1u);
+    ASSERT_EQ(before.generation, 1u);
+
+    notifyPower(detail::PowerEvent::Suspend);
+    setTime(2s + FORTY_MINUTES);
+    notifyPower(detail::PowerEvent::Resume);
+    passAt(3s + FORTY_MINUTES, 10);
+    const MonitoringStatus after = client.read();
+    EXPECT_EQ(after.generation, 1u);
+    ASSERT_EQ(after.episodesInProgress.size(), 1u);
+    EXPECT_EQ(after.episodesInProgress[0].type, sentinel::detection::EventType::HighCpu);
+    EXPECT_EQ(after.episodesInProgress[0].startedUtcMs, 0);
+    EXPECT_DOUBLE_EQ(after.episodesInProgress[0].valueAtStart, 95);
+
+    // The same episode continues: two more low passes confirm its end, in the same generation.
+    passAt(4s + FORTY_MINUTES, 10);
+    passAt(5s + FORTY_MINUTES, 10);
+    const MonitoringStatus ended = client.read();
+    EXPECT_TRUE(ended.episodesInProgress.empty());
+    EXPECT_EQ(ended.generation, 1u);
+    EXPECT_EQ(resultOf("anomalies", 10s + FORTY_MINUTES).at("anomalies"), nlohmann::json::parse(R"([
+        {"type": "HighCpu", "state": "Started", "value": 95.0, "occurredUtcMs": 0,
+         "observedUtcMs": 2000, "processContext": null},
+        {"type": "HighCpu", "state": "Stopped", "value": 10.0, "occurredUtcMs": 2403000,
+         "observedUtcMs": 2405000, "processContext": null}])"));
+}
+
+TEST_F(SuspensionTest, SuspensionWhileRecoveringIsRecordedAsOneSuspensionGap) {
+    passAt(0s);
+    passAt(1s);
+    hasWriteFailure = true; // The pass at 2s is not saved yet.
+    passAt(2s);
+    ASSERT_EQ(client.read().health.state, MonitoringState::Recovering);
+    notifyPower(detail::PowerEvent::Suspend);
+    setTime(2s + FORTY_MINUTES);
+    notifyPower(detail::PowerEvent::Resume);
+    hasWriteFailure = false;
+    passAt(2s + FORTY_MINUTES); // Recovery saves the pass from 2s, then the first pass after resume.
+    ASSERT_EQ(client.read().health.state, MonitoringState::Operating);
+
+    // Recovery accounts for seconds at most; the machine sleeping accounts for the rest.
+    EXPECT_EQ(resultOf("gaps", 10s + FORTY_MINUTES).at("gaps"), nlohmann::json::parse(R"([
+        {"startUtcMs": 2000, "endUtcMs": 2402000, "cause": "Suspension"}])"));
+    EXPECT_EQ(resultOf("anomalies", 10s + FORTY_MINUTES).at("anomalies"), nlohmann::json::array());
+}
+
+TEST_F(SuspensionTest, ResumeWhoseSuspendWasMissedIsStillASuspensionGapWithNoSamplingDelay) {
+    passAt(0s);
+    passAt(1s);
+    setTime(1s + FORTY_MINUTES); // The machine slept, but its suspend notification never arrived.
+    notifyPower(detail::PowerEvent::Resume);
+    passAt(1s + FORTY_MINUTES);
+    passAt(2s + FORTY_MINUTES);
+
+    EXPECT_EQ(resultOf("gaps", 10s + FORTY_MINUTES).at("gaps"), nlohmann::json::parse(R"([
+        {"startUtcMs": 1000, "endUtcMs": 2401000, "cause": "Suspension"}])"));
+    EXPECT_EQ(resultOf("anomalies", 10s + FORTY_MINUTES).at("anomalies"), nlohmann::json::array());
+}
+
+TEST_F(SuspensionTest, SuspendWithoutAResumePausesSamplingForAtMostAMinuteAwakeAndIsReported) {
+    passAt(0s);
+    passAt(1s);
+    notifyPower(detail::PowerEvent::Suspend);
+    asleep = FORTY_MINUTES; // The machine slept and woke, but its resume notification never arrived.
+    passAt(1s + FORTY_MINUTES);
+    passAt(60s + FORTY_MINUTES); // 59 seconds awake since the paused pass: still waiting for the resume.
+    ASSERT_FALSE(client.read().health.lastFailure);
+    passAt(61s + FORTY_MINUTES); // A minute awake without a resume: sampling continues.
+    passAt(62s + FORTY_MINUTES);
+
+    const MonitoringStatus status = client.read();
+    EXPECT_EQ(status.health.state, MonitoringState::Operating);
+    ASSERT_TRUE(status.health.lastFailure);
+    EXPECT_EQ(status.health.lastFailure->source, "power");
+    EXPECT_EQ(status.health.lastFailure->operation, "await resume");
+    EXPECT_EQ(resultOf("gaps", 70s + FORTY_MINUTES).at("gaps"), nlohmann::json::parse(R"([
+        {"startUtcMs": 1000, "endUtcMs": 2461000, "cause": "Suspension"}])"));
+    EXPECT_EQ(resultOf("anomalies", 70s + FORTY_MINUTES).at("anomalies"), nlohmann::json::array());
+}
+
+TEST_F(SuspensionTest, PassRunningWhenTheMachineSleepsRaisesNoSamplingDelayAndTheGapStartsBeforeTheSleep) {
+    passAt(0s);
+    passAt(1s);
+    hasSleepDuringNextCollection = true;
+    passAt(2s); // Suspend, sleep, and resume all arrive while this pass collects.
+    passAt(3s + FORTY_MINUTES);
+
+    EXPECT_EQ(resultOf("gaps", 10s + FORTY_MINUTES).at("gaps"), nlohmann::json::parse(R"([
+        {"startUtcMs": 1000, "endUtcMs": 2403000, "cause": "Suspension"}])"));
+    EXPECT_EQ(resultOf("anomalies", 10s + FORTY_MINUTES).at("anomalies"), nlohmann::json::array());
+}
+
+TEST_F(MonitoringTest, OwnerSubscribedToRealWindowsPowerNotificationsKeepsOperatingWithoutAFailure) {
+    auto runtime = inputs();
+    runtime.subscribePower = detail::subscribeToWindowsPower;
+    {
+        Monitor monitor({}, directory / "diagnostics.log", std::move(runtime));
+        monitor.poll();
+        const MonitoringStatus status = monitor.read();
+        EXPECT_EQ(status.health.state, MonitoringState::Operating);
+        EXPECT_FALSE(status.health.lastFailure) << status.health.lastFailure->message;
+    }
+}
+
+TEST_F(MonitoringTest, OwnerThatCannotSubscribeToPowerNotificationsKeepsMonitoringAndReportsIt) {
+    auto runtime = inputs();
+    runtime.subscribePower = [](detail::PowerHandler) -> detail::PowerSubscription {
+        throw std::system_error(ERROR_ACCESS_DENIED, std::system_category(), "PowerRegisterSuspendResumeNotification");
+    };
+    Monitor monitor({}, directory / "diagnostics.log", std::move(runtime));
+    monitor.poll();
+
+    const MonitoringStatus status = monitor.read();
+    EXPECT_EQ(status.health.state, MonitoringState::Operating);
+    EXPECT_EQ(saved.size(), 1u);
+    ASSERT_TRUE(status.health.lastFailure);
+    EXPECT_EQ(status.health.lastFailure->source, "power");
+    EXPECT_EQ(status.health.lastFailure->code, ERROR_ACCESS_DENIED);
 }
 
 }  // namespace

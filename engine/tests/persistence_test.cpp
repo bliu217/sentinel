@@ -178,17 +178,18 @@ TEST(SQLiteStore, StoredGapCausesKeepTheirMeaning) {
     sqlite3* db = nullptr;
     ASSERT_EQ(sqlite3_open16(database.c_str(), &db), SQLITE_OK);
     ASSERT_EQ(sqlite3_exec(db,
-        "INSERT INTO monitoring_gaps(start_utc_ms,end_utc_ms,cause) VALUES(1000,2000,0),(3000,4000,1),(5000,6000,2);",
+        "INSERT INTO monitoring_gaps(start_utc_ms,end_utc_ms,cause) VALUES(1000,2000,0),(3000,4000,1),(5000,6000,2),(7000,8000,3);",
         nullptr, nullptr, nullptr), SQLITE_OK);
     sqlite3_close(db);
 
     const sentinel::storage::SQLiteReader reader(database);
     const auto gaps = reader.readGaps({at(0), at(10), std::nullopt, 10});
-    ASSERT_EQ(gaps.size(), 3u);
+    ASSERT_EQ(gaps.size(), 4u);
     using sentinel::storage::GapCause;
     EXPECT_EQ(gaps[0].gap.cause, GapCause::Recovery);
     EXPECT_EQ(gaps[1].gap.cause, GapCause::OwnerStopped);
     EXPECT_EQ(gaps[2].gap.cause, GapCause::OwnerInterrupted);
+    EXPECT_EQ(gaps[3].gap.cause, GapCause::Suspension);
 }
 
 TEST(SQLiteStore, GapsBeforeRetentionDisappearWithTheirTicksAndRecordedSinceAdvances) {
