@@ -2,6 +2,7 @@
 #include "sentinel/text_encoding.h"
 
 #include <sqlite3.h>
+#include <windows.h>
 
 #include <algorithm>
 #include <memory>
@@ -593,6 +594,21 @@ private:
     return output;
 }
 
+/**
+ * Text compared as Windows compares file names: ordinal, ignoring case across all of Unicode,
+ * never ignoring accents. SQLite's own NOCASE folds only ASCII letters.
+ */
+constexpr const char* ORDINAL_NOCASE = "ORDINAL_NOCASE";
+
+int compareOrdinalIgnoringCase(void*, int leftBytes, const void* left, int rightBytes, const void* right) {
+    const int leftLength = leftBytes / static_cast<int>(sizeof(wchar_t));
+    const int rightLength = rightBytes / static_cast<int>(sizeof(wchar_t));
+    if (leftLength == 0 || rightLength == 0) return (leftLength > 0) - (rightLength > 0);
+    // CSTR_LESS_THAN, CSTR_EQUAL, and CSTR_GREATER_THAN are 1, 2, and 3.
+    return CompareStringOrdinal(static_cast<const wchar_t*>(left), leftLength,
+        static_cast<const wchar_t*>(right), rightLength, TRUE) - CSTR_EQUAL;
+}
+
 /** Read one page of anomalies by occurrence time without writing. */
 [[nodiscard]] std::vector<StoredAnomaly> readStoredAnomalies(sqlite3* db, const AnomalyQuery& query) {
     std::vector<StoredAnomaly> output;
@@ -613,7 +629,8 @@ private:
     if (!query.types.empty()) sql += " AND a.event_type IN (" + placeholders(query.types.size()) + ")";
     if (!query.groups.empty()) {
         sql += " AND EXISTS (SELECT 1 FROM anomaly_process_groups g WHERE g.anomaly_id=a.id "
-            "AND g.group_name COLLATE NOCASE IN (" + placeholders(query.groups.size()) + "))";
+            "AND g.group_name COLLATE " + std::string(ORDINAL_NOCASE) + " IN ("
+            + placeholders(query.groups.size()) + "))";
     }
     sql += " ORDER BY a.occurred_utc_ms,a.id LIMIT ?" + std::to_string(parameter);
     Statement anomalies(db, sql.c_str());
@@ -669,6 +686,10 @@ SQLiteReader::SQLiteReader(const std::filesystem::path& path, std::function<bool
     }
     try {
         sqlite3_extended_result_codes(db_, 1);
+        if (sqlite3_create_collation_v2(db_, ORDINAL_NOCASE, SQLITE_UTF16LE, nullptr, compareOrdinalIgnoringCase,
+                nullptr) != SQLITE_OK) {
+            throw SqliteError(db_, "Register ordinal case-insensitive collation");
+        }
         if (shouldStop) {
             // Installed before the first read, so opening and every lock wait are held to the stop condition.
             shouldStop_ = std::make_unique<std::function<bool()>>(std::move(shouldStop));

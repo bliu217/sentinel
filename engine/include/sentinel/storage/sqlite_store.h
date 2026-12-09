@@ -78,7 +78,10 @@ struct AnomalyQuery {
     std::chrono::system_clock::time_point to;
     /** Empty selects every type. */
     std::vector<detection::EventType> types;
-    /** Captured process group names, matched case-insensitively; empty selects every anomaly. */
+    /**
+     * Captured process group names, matched ignoring case as Windows file names are (any
+     * script, accents kept); empty selects every anomaly.
+     */
     std::vector<std::wstring> groups;
     /** Start after this anomaly; absent starts at `from`. */
     std::optional<AnomalyCursor> after;

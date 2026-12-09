@@ -1,6 +1,7 @@
 #include "sentinel/monitoring/client.h"
 #include "sentinel/monitoring/history.h"
 #include "monitoring/runtime_inputs.h"
+#include "sentinel/text_encoding.h"
 
 #include <gtest/gtest.h>
 #include <windows.h>
@@ -1507,6 +1508,33 @@ TEST_F(MonitoringTest, AnomaliesQueryFiltersByTypeAndByProcessGroupAliasAnswersI
     const auto& groups = aliased.result->at("anomalies").at(0).at("processContext").at("groups");
     EXPECT_EQ(groups.at(0).at("name"), "Cursor");
     EXPECT_EQ(groups.at(1).at("name"), "WSL");
+}
+
+TEST_F(MonitoringTest, AnomaliesQueryMatchesNonAsciiProcessGroupNamesCaseInsensitively) {
+    const auto database = directory / "sentinel.db";
+    saveAnomalies(database, {{1, EventType::HighCpu, EventState::Started, 95, {L"\u00c9diteur.exe"}},
+        {2, EventType::HighCpu, EventState::Started, 95, {L"\u041f\u0440\u0438\u0432\u0435\u0442.exe"}},
+        {3, EventType::HighCpu, EventState::Started, 95, {L"editeur.exe"}}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const auto occurred = [&](const std::wstring& group) {
+        const Response response = MonitoringClient(channel).request("anomalies",
+            {{"from", 0}, {"to", 10'000}, {"groups", {sentinel::text::toUtf8(group)}}});
+        EXPECT_TRUE(response.result) << response.raw;
+        std::vector<std::int64_t> seconds;
+        if (!response.result) return seconds;
+        for (const auto& anomaly : response.result->at("anomalies")) {
+            seconds.push_back(anomaly.at("occurredUtcMs").get<std::int64_t>() / 1000);
+        }
+        return seconds;
+    };
+    using Seconds = std::vector<std::int64_t>;
+    // Letters outside ASCII that differ only in case still match.
+    EXPECT_EQ(occurred(L"\u00e9DITEUR.EXE"), Seconds{1});
+    EXPECT_EQ(occurred(L"\u043f\u0420\u0418\u0412\u0415\u0422.EXE"), Seconds{2});
+    // Case folding never strips accents: an unaccented name is a different group.
+    EXPECT_EQ(occurred(L"EDITEUR.EXE"), Seconds{3});
 }
 
 TEST_F(MonitoringTest, AnomaliesQueryPagesOf200ReturnEveryAnomalyInTheRangeExactlyOnce) {
