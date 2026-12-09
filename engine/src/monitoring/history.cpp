@@ -137,16 +137,20 @@ struct HistoryQueries::Impl {
     std::function<MonitoringState()> readState;
     detail::HistoryInputs inputs;
 
-    /** Open a fresh read-only connection that gives up once the query's time limit passes. */
+    [[nodiscard]] bool isPast(SteadyClock::time_point deadline) const { return inputs.steadyNow() >= deadline; }
+
+    /**
+     * Open a fresh read-only connection on which opening, every lock wait, and every read give up
+     * once the query's time limit passes. SQLite failures reach `answer`, which tells a timeout apart.
+     */
     [[nodiscard]] std::unique_ptr<storage::SQLiteReader> open(SteadyClock::time_point deadline) const {
-        std::unique_ptr<storage::SQLiteReader> reader;
         try {
-            reader = std::make_unique<storage::SQLiteReader>(database);
+            return std::make_unique<storage::SQLiteReader>(database, [this, deadline] { return isPast(deadline); });
+        } catch (const storage::SQLiteError&) {
+            throw;
         } catch (const std::exception& error) {
             throwRefusal(unreadable(error));
         }
-        reader->interruptWhen([this, deadline] { return inputs.steadyNow() >= deadline; });
-        return reader;
     }
 
     [[nodiscard]] Json anomalies(const Json& params, SteadyClock::time_point deadline) const {
@@ -192,12 +196,13 @@ std::optional<MethodAnswer> HistoryQueries::answer(const std::string& method, co
     try {
         Json result = impl_->anomalies(params, deadline);
         // A query that finished only after its limit is still refused, so the limit holds end to end.
-        if (impl_->inputs.steadyNow() >= deadline) return timedOut();
+        if (impl_->isPast(deadline)) return timedOut();
         return result;
     } catch (const Refusal& refusal) {
         return refusal.error;
     } catch (const storage::SQLiteError& error) {
-        if (error.code() == SQLITE_INTERRUPT) return timedOut();
+        // A lock wait abandoned at the limit fails as busy, and a read in progress as interrupted.
+        if (error.code() == SQLITE_INTERRUPT || impl_->isPast(deadline)) return timedOut();
         return unreadable(error);
     }
 }

@@ -1672,6 +1672,31 @@ TEST_F(MonitoringTest, AnomaliesQueryPastItsTimeLimitIsUnavailableWithTimeoutWhi
     EXPECT_EQ(reader.readTicks(std::chrono::system_clock::time_point{}, std::chrono::system_clock::time_point{4s}).size(), 8u);
 }
 
+TEST_F(MonitoringTest, AnomaliesQueryOnALockedDatabaseTimesOutWithinItsLimitNotTheLockWait) {
+    const auto database = directory / "sentinel.db";
+    saveAnomalies(database, {{1, EventType::HighCpu, EventState::Started, 95, {L"Cursor"}}});
+    // Another connection holds an exclusive write lock, which blocks every reader until released.
+    sqlite3* holder = nullptr;
+    ASSERT_EQ(sqlite3_open16(database.c_str(), &holder), SQLITE_OK);
+    const auto closeHolder = std::unique_ptr<sqlite3, decltype(&sqlite3_close)>(holder, &sqlite3_close);
+    ASSERT_EQ(sqlite3_exec(holder, "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; "
+        "CREATE TABLE lock_holder(value INTEGER);", nullptr, nullptr, nullptr), SQLITE_OK) << sqlite3_errmsg(holder);
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    detail::HistoryInputs historyInputs;
+    historyInputs.timeLimit = 300ms;
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, std::move(historyInputs));
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+
+    const auto started = std::chrono::steady_clock::now();
+    const Response response = MonitoringClient(channel).request("anomalies", {{"from", 0}, {"to", 10'000}});
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    ASSERT_TRUE(response.error) << response.raw;
+    EXPECT_EQ(response.error->kind, ErrorKind::Unavailable);
+    EXPECT_EQ(response.error->reason, ErrorReason::Timeout) << response.raw;
+    // The lock wait is held to the query's limit, far below SQLite's own lock wait or the client's answer wait.
+    EXPECT_LT(elapsed, 1500ms);
+}
+
 /** Run `sentinel_test_cli` with `arguments`, returning its exit code and everything it printed to stdout. */
 [[nodiscard]] std::pair<DWORD, std::string> runCliPrinting(const std::wstring& arguments,
     const std::filesystem::path& output) {

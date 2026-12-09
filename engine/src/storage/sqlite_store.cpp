@@ -640,6 +640,15 @@ int checkStop(void* shouldStop) {
 
 /** SQLite virtual machine steps between stop checks. */
 constexpr int STOP_CHECK_INSTRUCTIONS = 1000;
+/** How long a stoppable reader sleeps between attempts to take a lock another connection holds. */
+constexpr int LOCK_RETRY_MILLISECONDS = 5;
+
+/** Retry a held lock until the reader's stop condition holds; zero gives up with `SQLITE_BUSY`. */
+int retryUnlessStopped(void* shouldStop, int) {
+    if (checkStop(shouldStop) != 0) return 0;
+    sqlite3_sleep(LOCK_RETRY_MILLISECONDS);
+    return 1;
+}
 
 }  // namespace
 
@@ -649,7 +658,7 @@ std::vector<StoredTick> SQLiteStore::readTicks(
     return readStoredTicks(db_, from, to, afterUtcMilliseconds, afterId, limit);
 }
 
-SQLiteReader::SQLiteReader(const std::filesystem::path& path) {
+SQLiteReader::SQLiteReader(const std::filesystem::path& path, std::function<bool()> shouldStop) {
     // Read-only: no file creation, schema migration, vacuum, or write of any kind.
     if (sqlite3_open_v2(text::toUtf8(path.wstring()).c_str(), &db_, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
         const int code = db_ != nullptr ? sqlite3_errcode(db_) : SQLITE_NOMEM;
@@ -660,7 +669,14 @@ SQLiteReader::SQLiteReader(const std::filesystem::path& path) {
     }
     try {
         sqlite3_extended_result_codes(db_, 1);
-        execute(db_, ("PRAGMA busy_timeout=" + std::to_string(BUSY_TIMEOUT_MILLISECONDS) + ";").c_str());
+        if (shouldStop) {
+            // Installed before the first read, so opening and every lock wait are held to the stop condition.
+            shouldStop_ = std::make_unique<std::function<bool()>>(std::move(shouldStop));
+            sqlite3_progress_handler(db_, STOP_CHECK_INSTRUCTIONS, checkStop, shouldStop_.get());
+            sqlite3_busy_handler(db_, retryUnlessStopped, shouldStop_.get());
+        } else {
+            execute(db_, ("PRAGMA busy_timeout=" + std::to_string(BUSY_TIMEOUT_MILLISECONDS) + ";").c_str());
+        }
         try {
             storeId_ = readStoreId(db_).value_or("");
         } catch (const SQLiteError& error) {
@@ -693,10 +709,6 @@ std::vector<StoredAnomaly> SQLiteReader::readAnomalies(const AnomalyQuery& query
     return readStoredAnomalies(db_, query);
 }
 
-void SQLiteReader::interruptWhen(std::function<bool()> shouldStop) {
-    shouldStop_ = std::make_unique<std::function<bool()>>(std::move(shouldStop));
-    sqlite3_progress_handler(db_, STOP_CHECK_INSTRUCTIONS, checkStop, shouldStop_.get());
-}
 
 void RetentionManager::apply(Clock::time_point now) {
     store_.pruneBefore(now - retentionPeriod_);

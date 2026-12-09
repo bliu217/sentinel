@@ -142,7 +142,13 @@ private:
  */
 class SQLiteReader {
 public:
-    explicit SQLiteReader(const std::filesystem::path& path);
+    /**
+     * Open `path` read-only. With `shouldStop`, every wait and read on this connection, opening
+     * included, gives up once it returns true: a lock wait throws an `SQLiteError` with code
+     * `SQLITE_BUSY`, and work in progress one with code `SQLITE_INTERRUPT`. Without it, a lock
+     * is waited for up to five seconds.
+     */
+    explicit SQLiteReader(const std::filesystem::path& path, std::function<bool()> shouldStop = {});
     ~SQLiteReader();
     SQLiteReader(const SQLiteReader&) = delete;
     SQLiteReader& operator=(const SQLiteReader&) = delete;
@@ -155,11 +161,6 @@ public:
         std::int64_t limit = 256) const;
     /** One page of anomalies in occurrence order, each with its captured process groups. */
     [[nodiscard]] std::vector<StoredAnomaly> readAnomalies(const AnomalyQuery& query) const;
-    /**
-     * Abandon a read in progress once `shouldStop` returns true; that read throws an `SQLiteError`
-     * with code `SQLITE_INTERRUPT`. Checked periodically while SQLite works.
-     */
-    void interruptWhen(std::function<bool()> shouldStop);
     [[nodiscard]] const std::string& storeId() const noexcept { return storeId_; }
 
 private:
