@@ -28,6 +28,10 @@ inline constexpr std::chrono::milliseconds ANSWER_WAIT = HISTORY_TIME_LIMIT + st
 inline constexpr std::int64_t HISTORY_PAGE_SIZE = 200;
 /** The most buckets in one series; a request for more is `InvalidParams`. */
 inline constexpr std::int64_t HISTORY_MAX_BUCKETS = 1000;
+/** The most process groups one ranking returns; a larger `limit` is `InvalidParams`. */
+inline constexpr std::int64_t HISTORY_MAX_RANKED_GROUPS = 100;
+/** The most process group names one `processGroupSeries` request names; more is `InvalidParams`. */
+inline constexpr std::int64_t HISTORY_MAX_SERIES_GROUPS = 20;
 
 [[nodiscard]] std::string encodeRequest(const std::string& method, const nlohmann::json& params);
 

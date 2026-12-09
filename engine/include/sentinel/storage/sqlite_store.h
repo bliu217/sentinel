@@ -90,11 +90,11 @@ struct AnomalyQuery {
 };
 
 /**
- * Ticks saved in `[from, to)`, summarised per bucket. Buckets start at `from` and step by
- * `bucket`; the last one ends at `to`, so it may be shorter. Times are whole milliseconds,
- * `from <= to`, and `bucket` is positive.
+ * The range `[from, to)` split into buckets that ticks are summarised per. Buckets start at
+ * `from` and step by `bucket`; the last one ends at `to`, so it may be shorter. Times are whole
+ * milliseconds, `from <= to`, and `bucket` is positive.
  */
-struct SystemSeriesQuery {
+struct BucketedRangeQuery {
     std::chrono::system_clock::time_point from;
     std::chrono::system_clock::time_point to;
     std::chrono::milliseconds bucket{};
@@ -117,6 +117,57 @@ struct SystemBucket {
     std::int64_t tickCount{};
     std::optional<MeasurementSummary<double>> cpuUsagePercent;
     std::optional<MeasurementSummary<std::int64_t>> memoryUsedBytes;
+};
+
+/** How many of a process group's members had a CPU measurement on one sampling pass. */
+struct ProcessGroupCoverage {
+    std::int64_t measuredProcessCount{};
+    std::int64_t processCount{};
+};
+
+/**
+ * One process group summarised over the ticks that saved it. CPU covers only the ticks on which
+ * at least one member was measured; memory covers every one of them. Summaries are absent when no
+ * tick qualifies.
+ */
+struct ProcessGroupStatistics {
+    /** Ticks that saved the group, whether or not any member was measured. */
+    std::int64_t tickCount{};
+    std::optional<MeasurementSummary<double>> cpuUsagePercent;
+    std::optional<MeasurementSummary<std::int64_t>> workingSetBytes;
+    std::optional<MeasurementSummary<std::int64_t>> privateBytes;
+    /**
+     * The tick with the smallest measured share of members; absent without a tick that saved
+     * members, or when any tick was saved before measured-member counts were recorded, so
+     * coverage is unknown.
+     */
+    std::optional<ProcessGroupCoverage> lowestCoverage;
+};
+
+struct ProcessGroupBucket {
+    std::chrono::system_clock::time_point start;
+    std::chrono::system_clock::time_point end;
+    ProcessGroupStatistics statistics;
+};
+
+enum class ProcessGroupMetric { Cpu, Memory };
+
+/**
+ * Process groups saved in `[from, to)`, ranked by average CPU over the ticks that measured them,
+ * or by average working set, highest first.
+ */
+struct ProcessGroupRankingQuery {
+    std::chrono::system_clock::time_point from;
+    std::chrono::system_clock::time_point to;
+    ProcessGroupMetric metric{};
+    /** The most groups to return. */
+    std::int64_t limit{};
+};
+
+struct RankedProcessGroup {
+    /** The group's canonical name, as grouping spells it. */
+    std::wstring name;
+    ProcessGroupStatistics statistics;
 };
 
 class SQLiteStore {
@@ -196,7 +247,19 @@ public:
     /** One page of anomalies in occurrence order, each with its captured process groups. */
     [[nodiscard]] std::vector<StoredAnomaly> readAnomalies(const AnomalyQuery& query) const;
     /** Every bucket of the range in time order, those without ticks included; the caller bounds `bucketCount`. */
-    [[nodiscard]] std::vector<SystemBucket> readSystemSeries(const SystemSeriesQuery& query) const;
+    [[nodiscard]] std::vector<SystemBucket> readSystemSeries(const BucketedRangeQuery& query) const;
+    /**
+     * One process group's buckets, laid out as `readSystemSeries` lays them out. `group` is any
+     * name of the group, its canonical name or a known executable alias, in any case; rows saved
+     * under any of those names are the group's.
+     */
+    [[nodiscard]] std::vector<ProcessGroupBucket> readProcessGroupSeries(const BucketedRangeQuery& query,
+        const std::wstring& group) const;
+    /**
+     * The highest-ranked process groups of the range, ties broken by name. Rows saved under any
+     * name of one group rank as that group.
+     */
+    [[nodiscard]] std::vector<RankedProcessGroup> readTopProcessGroups(const ProcessGroupRankingQuery& query) const;
     [[nodiscard]] const std::string& storeId() const noexcept { return storeId_; }
 
 private:

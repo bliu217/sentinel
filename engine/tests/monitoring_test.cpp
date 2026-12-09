@@ -257,6 +257,35 @@ protected:
             store.writeTick(utc, system, std::nullopt, {});
         }
     }
+    /** One process group as a tick saved it; coverage is unknown when `measured` is absent. */
+    struct SavedGroup {
+        std::wstring name;
+        std::optional<double> cpuUsagePercent;
+        std::uint64_t workingSetBytes{};
+        std::uint64_t privateBytes{};
+        std::size_t processCount{};
+        std::optional<std::size_t> measured;
+    };
+    /** One tick saved at `utcMs` with the process groups its sampling pass selected. */
+    struct SavedGroupTick {
+        std::int64_t utcMs{};
+        std::vector<SavedGroup> groups;
+    };
+    static void saveGroupTicks(const std::filesystem::path& database, const std::vector<SavedGroupTick>& ticks) {
+        sentinel::storage::SQLiteStore store(database);
+        for (const SavedGroupTick& tick : ticks) {
+            const std::chrono::system_clock::time_point utc{std::chrono::milliseconds(tick.utcMs)};
+            sentinel::telemetry::ProcessGroupSnapshot snapshot;
+            snapshot.time.utc = utc;
+            for (const SavedGroup& group : tick.groups) {
+                snapshot.groups.push_back({.name = group.name, .cpuUsagePercent = group.cpuUsagePercent,
+                    .workingSetBytes = group.workingSetBytes, .privateBytes = group.privateBytes,
+                    .processCount = group.processCount, .measuredProcessCount = group.measured});
+            }
+            store.writeTick(utc, sentinel::telemetry::SystemSample{.cpuUsagePercent = 50, .memoryUsedBytes = 73,
+                .memoryAvailableBytes = 27, .utcTimestamp = utc}, snapshot, {});
+        }
+    }
     /** Answer history methods from `history` beside the monitor's status. */
     [[nodiscard]] static MethodHandler historyMethods(const HistoryQueries& history) {
         return [&history](const std::string& method, const nlohmann::json& params) {
@@ -1897,6 +1926,72 @@ TEST_F(MonitoringTest, ProductionCliQuerySystemSeriesBucketsTheRunningOwnersSave
     EXPECT_EQ(owner.wait(), 0u);
 }
 
+TEST_F(MonitoringTest, ProductionCliQueriesProcessGroupSeriesAndTopProcessGroupsFromTheRunningOwnersSavedTicks) {
+    try {
+        static_cast<void>(MonitoringClient().read());
+        GTEST_SKIP() << "A monitoring owner already exists";
+    } catch (const ConnectionError&) {}
+    // Ticks the owner saved an hour ago, recent enough to survive its startup retention.
+    const std::int64_t from = (std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count() - 3600) * 1000;
+    saveGroupTicks(directory / "sentinel.db", {
+        {from, {{L"Cursor", 10, 9000, 900, 14, 14}, {L"WSL", 50, 5000, 500, 1, 1}}},
+        {from + 1'000, {{L"Cursor", 30, 7000, 700, 14, 11}, {L"WSL", 30, 3000, 300, 1, 1}}}});
+    const SharedCliDataDirectory shared(directory);
+    ChildProcess owner(quote(executableDirectory() / "sentinel_test_cli.exe") + L" start", true);
+    std::optional<MonitoringStatus> status;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        try { status = MonitoringClient().read(); if (status->snapshot) break; }
+        catch (const ConnectionError&) {}
+        std::this_thread::sleep_for(10ms);
+    }
+    ASSERT_TRUE(status);
+    ASSERT_TRUE(status->snapshot);
+
+    // Asked for by executable alias, answered under canonical names.
+    const auto [seriesCode, seriesPrinted] = runCliPrinting(L"query processGroupSeries --params " +
+        jsonArgument({{"from", from}, {"to", from + 10'000}, {"bucket", 5'000}, {"groups", {"cursor.exe", "vmmemwsl"}}}),
+        directory / "group-series.json");
+    ASSERT_EQ(seriesCode, 0u) << seriesPrinted;
+    const auto series = nlohmann::json::parse(seriesPrinted).at("result");
+    EXPECT_EQ(series.at("monitoringState"), "Operating");
+    ASSERT_EQ(series.at("groups").size(), 2u) << seriesPrinted;
+    const auto& cursor = series.at("groups").at(0);
+    EXPECT_EQ(cursor.at("name"), "Cursor");
+    EXPECT_EQ(cursor.at("buckets").at(0).at("tickCount"), 2);
+    EXPECT_EQ(cursor.at("buckets").at(0).at("expectedTickCount"), 5);
+    EXPECT_EQ(cursor.at("buckets").at(0).at("cpuUsagePercent"), nlohmann::json({{"min", 10.0}, {"avg", 20.0}, {"max", 30.0}}));
+    EXPECT_EQ(cursor.at("buckets").at(0).at("lowestCoverage"),
+        nlohmann::json({{"measuredProcessCount", 11}, {"processCount", 14}}));
+    EXPECT_EQ(cursor.at("buckets").at(1).at("tickCount"), 0);
+    EXPECT_EQ(series.at("groups").at(1).at("name"), "WSL");
+    EXPECT_EQ(series.at("groups").at(1).at("buckets").at(0).at("workingSetBytes").at("avg"), 4000.0);
+
+    const auto ranked = [&](const char* metric) {
+        const auto [code, printed] = runCliPrinting(L"query topProcessGroups --params " +
+            jsonArgument({{"from", from}, {"to", from + 10'000}, {"metric", metric}, {"limit", 2}}),
+            directory / "top.json");
+        EXPECT_EQ(code, 0u) << printed;
+        const auto json = nlohmann::json::parse(printed);
+        std::vector<std::string> names;
+        for (const auto& group : json.at("result").at("groups")) names.push_back(group.at("name"));
+        return names;
+    };
+    EXPECT_EQ(ranked("Cpu"), (std::vector<std::string>{"WSL", "Cursor"}));
+    EXPECT_EQ(ranked("Memory"), (std::vector<std::string>{"Cursor", "WSL"}));
+
+    const auto [badCode, bad] = runCliPrinting(L"query topProcessGroups --params " +
+        jsonArgument({{"from", from}, {"to", from + 10'000}, {"metric", "Disk"}, {"limit", 2}}), directory / "bad.json");
+    EXPECT_EQ(badCode, 2u);
+    EXPECT_EQ(nlohmann::json::parse(bad).at("error").at("kind"), "InvalidParams");
+
+    ChildProcess interrupt(quote(executableDirectory() / "sentinel_test_owner.exe") + L" --interrupt " +
+        std::to_wstring(owner.getId()));
+    EXPECT_EQ(interrupt.wait(), 0u);
+    EXPECT_EQ(owner.wait(), 0u);
+}
+
 TEST_F(MonitoringTest, AnomaliesPageOverTheFourMebibyteResponseLimitIsRefusedAsTooLarge) {
     // Twenty anomalies, each capturing a group with a 250,000-character name: about 5 MB as one page.
     std::vector<SavedAnomaly> anomalies;
@@ -2109,6 +2204,346 @@ TEST_F(MonitoringTest, SystemSeriesQueryAnswersWhileRecoveringAndFailedAndIsUnav
     ASSERT_TRUE(unreadable.error) << unreadable.raw;
     EXPECT_EQ(unreadable.error->kind, ErrorKind::Unavailable);
     EXPECT_EQ(unreadable.error->reason, ErrorReason::Unreadable);
+}
+
+TEST_F(MonitoringTest, ProcessGroupSeriesReturnsPerBucketStatisticsAndLowestCoverageForNamedGroupsUnderCanonicalNames) {
+    const auto database = directory / "sentinel.db";
+    // Two 3-second buckets from 10 s; ticks outside [10 s, 16 s) and unrequested groups are ignored.
+    saveGroupTicks(database, {
+        {9'000, {{L"Cursor", 99, 9999, 9999, 14, 14}}},
+        {10'000, {{L"Cursor", 10, 100, 50, 14, 14}, {L"WSL", 5, 1000, 900, 1, 1}, {L"other.exe", 90, 1, 1, 1, 1}}},
+        {11'000, {{L"Cursor", 20, 300, 70, 14, 11}, {L"other.exe", 90, 1, 1, 1, 1}}},
+        {12'000, {{L"Cursor", 30, 200, 60, 12, 12}, {L"WSL", 15, 3000, 1100, 1, 1}}},
+        {14'000, {{L"Cursor", 40, 400, 80, 10, 9}}},
+        {16'000, {{L"Cursor", 99, 9999, 9999, 14, 1}, {L"WSL", 99, 9999, 9999, 1, 1}}}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    monitor.poll();
+
+    // An executable alias and a name in another case both answer under the canonical name.
+    const Response response = MonitoringClient(channel).request("processGroupSeries",
+        {{"from", 10'000}, {"to", 16'000}, {"bucket", 3'000}, {"groups", {"CURSOR.EXE", "wsl"}}});
+    ASSERT_FALSE(response.error) << response.raw;
+    EXPECT_EQ(*response.result, nlohmann::json::parse(R"({
+        "monitoringState": "Operating",
+        "groups": [
+            {"name": "Cursor", "buckets": [
+                {"startUtcMs": 10000, "endUtcMs": 13000, "tickCount": 3, "expectedTickCount": 3,
+                 "cpuUsagePercent": {"min": 10.0, "avg": 20.0, "max": 30.0},
+                 "workingSetBytes": {"min": 100, "avg": 200.0, "max": 300},
+                 "privateBytes": {"min": 50, "avg": 60.0, "max": 70},
+                 "lowestCoverage": {"measuredProcessCount": 11, "processCount": 14}},
+                {"startUtcMs": 13000, "endUtcMs": 16000, "tickCount": 1, "expectedTickCount": 3,
+                 "cpuUsagePercent": {"min": 40.0, "avg": 40.0, "max": 40.0},
+                 "workingSetBytes": {"min": 400, "avg": 400.0, "max": 400},
+                 "privateBytes": {"min": 80, "avg": 80.0, "max": 80},
+                 "lowestCoverage": {"measuredProcessCount": 9, "processCount": 10}}]},
+            {"name": "WSL", "buckets": [
+                {"startUtcMs": 10000, "endUtcMs": 13000, "tickCount": 2, "expectedTickCount": 3,
+                 "cpuUsagePercent": {"min": 5.0, "avg": 10.0, "max": 15.0},
+                 "workingSetBytes": {"min": 1000, "avg": 2000.0, "max": 3000},
+                 "privateBytes": {"min": 900, "avg": 1000.0, "max": 1100},
+                 "lowestCoverage": {"measuredProcessCount": 1, "processCount": 1}},
+                {"startUtcMs": 13000, "endUtcMs": 16000, "tickCount": 0, "expectedTickCount": 3,
+                 "cpuUsagePercent": null, "workingSetBytes": null, "privateBytes": null,
+                 "lowestCoverage": null}]}]})"));
+}
+
+TEST_F(MonitoringTest, ProcessGroupSeriesCountsPassesWithoutMeasuredMembersButLeavesThemOutOfCpu) {
+    const auto database = directory / "sentinel.db";
+    saveGroupTicks(database, {
+        {0, {{L"Cursor", 10, 100, 10, 3, 1}}},
+        // Every member new: no CPU, but the pass ran and its memory was read.
+        {1'000, {{L"Cursor", std::nullopt, 400, 40, 3, 0}}},
+        {2'000, {{L"Cursor", 30, 100, 10, 3, 2}}},
+        {3'000, {{L"Cursor", std::nullopt, 200, 20, 2, 0}}}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+
+    const Response response = MonitoringClient(channel).request("processGroupSeries",
+        {{"from", 0}, {"to", 4'000}, {"bucket", 3'000}, {"groups", {"Cursor"}}});
+    ASSERT_FALSE(response.error) << response.raw;
+    EXPECT_EQ(response.result->at("groups").at(0).at("buckets"), nlohmann::json::parse(R"([
+        {"startUtcMs": 0, "endUtcMs": 3000, "tickCount": 3, "expectedTickCount": 3,
+         "cpuUsagePercent": {"min": 10.0, "avg": 20.0, "max": 30.0},
+         "workingSetBytes": {"min": 100, "avg": 200.0, "max": 400},
+         "privateBytes": {"min": 10, "avg": 20.0, "max": 40},
+         "lowestCoverage": {"measuredProcessCount": 0, "processCount": 3}},
+        {"startUtcMs": 3000, "endUtcMs": 4000, "tickCount": 1, "expectedTickCount": 1,
+         "cpuUsagePercent": null,
+         "workingSetBytes": {"min": 200, "avg": 200.0, "max": 200},
+         "privateBytes": {"min": 20, "avg": 20.0, "max": 20},
+         "lowestCoverage": {"measuredProcessCount": 0, "processCount": 2}}])"));
+}
+
+TEST_F(MonitoringTest, ProcessGroupSeriesReportsCoverageUnknownForHistorySavedBeforeMeasuredMemberCounts) {
+    const auto database = directory / "sentinel.db";
+    // Rows saved before measured-member counts existed have none.
+    saveGroupTicks(database, {
+        {0, {{L"WSL", 10, 100, 10, 1, std::nullopt}}},
+        {1'000, {{L"WSL", 20, 100, 10, 1, std::nullopt}}},
+        // A bucket mixing old and new rows: the old row's coverage could be the lowest.
+        {2'000, {{L"WSL", 30, 100, 10, 1, std::nullopt}}},
+        {3'000, {{L"WSL", 40, 100, 10, 4, 1}}},
+        {4'000, {{L"WSL", 50, 100, 10, 4, 3}}}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+
+    const Response response = MonitoringClient(channel).request("processGroupSeries",
+        {{"from", 0}, {"to", 6'000}, {"bucket", 2'000}, {"groups", {"vmmemWSL", "Never-Saved.exe"}}});
+    ASSERT_FALSE(response.error) << response.raw;
+    const auto& groups = response.result->at("groups");
+    ASSERT_EQ(groups.size(), 2u) << response.raw;
+    EXPECT_EQ(groups.at(0).at("name"), "WSL");
+    const auto& buckets = groups.at(0).at("buckets");
+    EXPECT_EQ(buckets.at(0).at("tickCount"), 2);
+    EXPECT_TRUE(buckets.at(0).at("lowestCoverage").is_null()) << buckets.at(0);
+    EXPECT_EQ(buckets.at(0).at("cpuUsagePercent").at("avg"), 15.0);
+    EXPECT_EQ(buckets.at(1).at("tickCount"), 2);
+    EXPECT_TRUE(buckets.at(1).at("lowestCoverage").is_null()) << buckets.at(1);
+    EXPECT_EQ(buckets.at(2).at("lowestCoverage"), nlohmann::json({{"measuredProcessCount", 3}, {"processCount", 4}}));
+    // A group the range never saved has empty buckets under the name grouping gives it.
+    EXPECT_EQ(groups.at(1).at("name"), "never-saved.exe");
+    for (const auto& bucket : groups.at(1).at("buckets")) {
+        EXPECT_EQ(bucket.at("tickCount"), 0);
+        EXPECT_TRUE(bucket.at("cpuUsagePercent").is_null());
+        EXPECT_TRUE(bucket.at("lowestCoverage").is_null());
+    }
+}
+
+TEST_F(MonitoringTest, ProcessGroupSeriesAnswersEachGroupOnceAndRefusesMalformedParamsWithInvalidParams) {
+    const auto database = directory / "sentinel.db";
+    saveGroupTicks(database, {{0, {{L"Cursor", 10, 100, 10, 1, 1}}}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const MonitoringClient client(channel);
+    const auto series = [](nlohmann::json groups, std::int64_t to = 10'000) {
+        return nlohmann::json{{"from", 0}, {"to", to}, {"bucket", 1'000}, {"groups", std::move(groups)}};
+    };
+
+    // Names that mean one group answer it once.
+    const Response repeated = client.request("processGroupSeries", series({"cursor.exe", "Cursor", "CURSOR"}));
+    ASSERT_TRUE(repeated.result) << repeated.raw;
+    ASSERT_EQ(repeated.result->at("groups").size(), 1u);
+    EXPECT_EQ(repeated.result->at("groups").at(0).at("name"), "Cursor");
+
+    nlohmann::json unknown = series({"Cursor"});
+    unknown["metric"] = "Cpu";
+    nlohmann::json withoutGroups = series({"Cursor"});
+    withoutGroups.erase("groups");
+    nlohmann::json withoutBucket = series({"Cursor"});
+    withoutBucket.erase("bucket");
+    for (const nlohmann::json& params : {withoutGroups, series(nlohmann::json::array()), series("Cursor"),
+            series({""}), series({7}), withoutBucket, series({"Cursor"}, 1'000'001), unknown,
+            nlohmann::json{{"from", 10'000}, {"to", 0}, {"bucket", 1'000}, {"groups", {"Cursor"}}}}) {
+        const Response response = client.request("processGroupSeries", params);
+        ASSERT_TRUE(response.error) << params.dump();
+        EXPECT_EQ(response.error->kind, ErrorKind::InvalidParams) << params.dump();
+        EXPECT_FALSE(response.error->message.empty());
+    }
+
+    // At most 20 names in one request.
+    nlohmann::json twenty = nlohmann::json::array();
+    for (int index = 0; index < 20; ++index) twenty.push_back("group" + std::to_string(index) + ".exe");
+    const Response atLimit = client.request("processGroupSeries", series(twenty));
+    ASSERT_TRUE(atLimit.result) << atLimit.raw;
+    EXPECT_EQ(atLimit.result->at("groups").size(), 20u);
+    twenty.push_back("cursor.exe");
+    const Response overLimit = client.request("processGroupSeries", series(twenty));
+    ASSERT_TRUE(overLimit.error);
+    EXPECT_EQ(overLimit.error->kind, ErrorKind::InvalidParams);
+}
+
+TEST_F(MonitoringTest, ProcessGroupSeriesMatchesRowsSavedUnderAnyAliasOfTheGroupAndAnswersTheCanonicalName) {
+    const auto database = directory / "sentinel.db";
+    // One group saved under several of its executable aliases.
+    saveGroupTicks(database, {
+        {0, {{L"vmmemwsl", 10, 100, 10, 1, 1}}},
+        {1'000, {{L"vmmem.exe", 20, 200, 20, 1, 1}}},
+        {2'000, {{L"WSL", 30, 300, 30, 1, 1}}},
+        {3'000, {{L"VmmemWSL.exe", 40, 400, 40, 2, 1}}}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const MonitoringClient client(channel);
+
+    for (const char* requested : {"VMMEM", "vmmemwsl", "wsl"}) {
+        const Response response = client.request("processGroupSeries",
+            {{"from", 0}, {"to", 4'000}, {"bucket", 4'000}, {"groups", {requested}}});
+        ASSERT_TRUE(response.result) << requested << ": " << response.raw;
+        const auto& group = response.result->at("groups").at(0);
+        EXPECT_EQ(group.at("name"), "WSL") << requested;
+        EXPECT_EQ(group.at("buckets").at(0).at("tickCount"), 4) << requested;
+        EXPECT_EQ(group.at("buckets").at(0).at("cpuUsagePercent"),
+            nlohmann::json({{"min", 10.0}, {"avg", 25.0}, {"max", 40.0}})) << requested;
+        EXPECT_EQ(group.at("buckets").at(0).at("lowestCoverage"),
+            nlohmann::json({{"measuredProcessCount", 1}, {"processCount", 2}})) << requested;
+    }
+}
+
+TEST_F(MonitoringTest, ProcessGroupSeriesGivesNoCoverageForTicksThatSavedTheGroupWithoutMembers) {
+    const auto database = directory / "sentinel.db";
+    saveGroupTicks(database, {
+        {0, {{L"Cursor", std::nullopt, 100, 10, 0, 0}}},
+        {1'000, {{L"Cursor", 10, 100, 10, 4, 1}}},
+        {2'000, {{L"Cursor", std::nullopt, 100, 10, 0, 0}}}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+
+    const Response response = MonitoringClient(channel).request("processGroupSeries",
+        {{"from", 0}, {"to", 4'000}, {"bucket", 2'000}, {"groups", {"Cursor"}}});
+    ASSERT_TRUE(response.result) << response.raw;
+    const auto& buckets = response.result->at("groups").at(0).at("buckets");
+    // A member-less tick has no measured share, so it never stands in for the lowest.
+    EXPECT_EQ(buckets.at(0).at("lowestCoverage"), nlohmann::json({{"measuredProcessCount", 1}, {"processCount", 4}}));
+    EXPECT_EQ(buckets.at(1).at("tickCount"), 1);
+    EXPECT_TRUE(buckets.at(1).at("lowestCoverage").is_null()) << buckets.at(1);
+}
+
+TEST_F(MonitoringTest, TopProcessGroupsRanksRowsSavedUnderAliasesAsOneCanonicalGroup) {
+    const auto database = directory / "sentinel.db";
+    saveGroupTicks(database, {
+        {0, {{L"vmmemwsl", 10, 900, 90, 1, 1}, {L"chrome.exe", 30, 500, 50, 4, 4}}},
+        {1'000, {{L"WSL", 50, 900, 90, 1, 1}, {L"Chrome.EXE", 30, 500, 50, 4, 2}}}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+
+    const Response response = MonitoringClient(channel).request("topProcessGroups",
+        {{"from", 0}, {"to", 2'000}, {"metric", "Cpu"}, {"limit", 10}});
+    ASSERT_TRUE(response.result) << response.raw;
+    const auto& groups = response.result->at("groups");
+    ASSERT_EQ(groups.size(), 2u) << response.raw;
+    // WSL averages 30 over both ticks and chrome.exe 30: tied, so by name.
+    EXPECT_EQ(groups.at(0).at("name"), "chrome.exe");
+    EXPECT_EQ(groups.at(0).at("tickCount"), 2);
+    EXPECT_EQ(groups.at(0).at("lowestCoverage"), nlohmann::json({{"measuredProcessCount", 2}, {"processCount", 4}}));
+    EXPECT_EQ(groups.at(1).at("name"), "WSL");
+    EXPECT_EQ(groups.at(1).at("tickCount"), 2);
+    EXPECT_EQ(groups.at(1).at("cpuUsagePercent"), nlohmann::json({{"min", 10.0}, {"avg", 30.0}, {"max", 50.0}}));
+}
+
+TEST_F(MonitoringTest, TopProcessGroupsRanksGroupsByAverageCpuAndByAverageWorkingSetOverTheRange) {
+    const auto database = directory / "sentinel.db";
+    saveGroupTicks(database, {
+        {0, {{L"Cursor", 50, 100, 10, 2, 2}, {L"chrome.exe", 10, 900, 90, 8, 8},
+            {L"WSL", std::nullopt, 500, 50, 2, 0}, {L"code.exe", std::nullopt, 50, 5, 1, 0}}},
+        {1'000, {{L"Cursor", 30, 100, 10, 2, 2}, {L"chrome.exe", 20, 700, 70, 8, 6},
+            {L"WSL", std::nullopt, 500, 50, 2, 0}}},
+        {2'000, {{L"Cursor", 40, 100, 10, 2, 1}, {L"WSL", 5, 500, 50, 2, 1}}},
+        // Outside the range: would otherwise put chrome.exe first by both measures.
+        {10'000, {{L"chrome.exe", 99, 99'999, 99, 8, 8}}}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    monitor.poll();
+    const MonitoringClient client(channel);
+    const auto top = [&](const char* metric, int limit) {
+        const Response response = client.request("topProcessGroups",
+            {{"from", 0}, {"to", 10'000}, {"metric", metric}, {"limit", limit}});
+        EXPECT_TRUE(response.result) << response.raw;
+        return response.result.value_or(nlohmann::json::object());
+    };
+    const auto names = [](const nlohmann::json& result) {
+        std::vector<std::string> list;
+        for (const auto& group : result.at("groups")) list.push_back(group.at("name"));
+        return list;
+    };
+
+    // Average CPU over the passes that measured a member: Cursor 40, chrome.exe 15, WSL 5; code.exe never had CPU.
+    const nlohmann::json byCpu = top("Cpu", 10);
+    EXPECT_EQ(byCpu.at("monitoringState"), "Operating");
+    EXPECT_EQ(byCpu.at("expectedTickCount"), 10);
+    EXPECT_EQ(names(byCpu), (std::vector<std::string>{"Cursor", "chrome.exe", "WSL", "code.exe"}));
+    EXPECT_EQ(byCpu.at("groups").at(2), nlohmann::json::parse(R"({
+        "name": "WSL", "tickCount": 3,
+        "cpuUsagePercent": {"min": 5.0, "avg": 5.0, "max": 5.0},
+        "workingSetBytes": {"min": 500, "avg": 500.0, "max": 500},
+        "privateBytes": {"min": 50, "avg": 50.0, "max": 50},
+        "lowestCoverage": {"measuredProcessCount": 0, "processCount": 2}})"));
+    EXPECT_TRUE(byCpu.at("groups").at(3).at("cpuUsagePercent").is_null());
+    // Average working set: chrome.exe 800, WSL 500, Cursor 100, code.exe 50; the limit keeps the first three.
+    const nlohmann::json byMemory = top("Memory", 3);
+    EXPECT_EQ(names(byMemory), (std::vector<std::string>{"chrome.exe", "WSL", "Cursor"}));
+    EXPECT_EQ(byMemory.at("groups").at(0).at("lowestCoverage"),
+        nlohmann::json({{"measuredProcessCount", 6}, {"processCount", 8}}));
+    EXPECT_EQ(byMemory.at("groups").at(0).at("tickCount"), 2);
+}
+
+TEST_F(MonitoringTest, TopProcessGroupsRefusesMalformedParamsWithInvalidParamsAndRanksNothingInAnEmptyRange) {
+    const auto database = directory / "sentinel.db";
+    saveGroupTicks(database, {{0, {{L"Cursor", 10, 100, 10, 1, 1}}}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const MonitoringClient client(channel);
+    const nlohmann::json valid{{"from", 0}, {"to", 10'000}, {"metric", "Cpu"}, {"limit", 5}};
+    const auto with = [&](const char* name, nlohmann::json value) {
+        nlohmann::json params = valid;
+        params[name] = std::move(value);
+        return params;
+    };
+    const auto without = [&](const char* name) {
+        nlohmann::json params = valid;
+        params.erase(name);
+        return params;
+    };
+
+    // The most a ranking returns is 100 groups.
+    ASSERT_TRUE(client.request("topProcessGroups", with("limit", 100)).result);
+    for (const nlohmann::json& params : {without("metric"), without("limit"), without("from"), with("metric", "cpu"),
+            with("metric", "WorkingSet"), with("metric", 0), with("limit", 0), with("limit", 101), with("limit", 1.5),
+            with("limit", "5"), with("groups", {"Cursor"}), with("from", 20'000)}) {
+        const Response response = client.request("topProcessGroups", params);
+        ASSERT_TRUE(response.error) << params.dump();
+        EXPECT_EQ(response.error->kind, ErrorKind::InvalidParams) << params.dump();
+        EXPECT_FALSE(response.error->message.empty());
+    }
+    const Response empty = client.request("topProcessGroups", with("from", 10'000));
+    ASSERT_TRUE(empty.result) << empty.raw;
+    EXPECT_TRUE(empty.result->at("groups").empty());
+    EXPECT_EQ(empty.result->at("expectedTickCount"), 0);
+}
+
+TEST_F(MonitoringTest, ProcessGroupQueriesAnswerWhileFailedAndAreUnavailableWhenUnreadable) {
+    const auto database = directory / "sentinel.db";
+    saveGroupTicks(database, {{0, {{L"Cursor", 10, 100, 10, 1, 1}}}, {1'000, {{L"Cursor", 30, 300, 30, 1, 1}}}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const nlohmann::json series{{"from", 0}, {"to", 2'000}, {"bucket", 2'000}, {"groups", {"Cursor"}}};
+    const nlohmann::json top{{"from", 0}, {"to", 2'000}, {"metric", "Memory"}, {"limit", 1}};
+    monitor.poll();
+    hasWriteFailure = true; // Injected persistence failure: every save is refused.
+    for (const auto delay : {1s, 1s, 2s, 4s}) {
+        now += delay;
+        monitor.poll();
+    }
+    ASSERT_EQ(monitor.read().health.state, MonitoringState::Failed);
+
+    const Response failedSeries = MonitoringClient(channel).request("processGroupSeries", series);
+    ASSERT_TRUE(failedSeries.result) << failedSeries.raw;
+    EXPECT_EQ(failedSeries.result->at("monitoringState"), "Failed");
+    EXPECT_EQ(failedSeries.result->at("groups").at(0).at("buckets").at(0).at("cpuUsagePercent").at("avg"), 20.0);
+    const Response failedTop = MonitoringClient(channel).request("topProcessGroups", top);
+    ASSERT_TRUE(failedTop.result) << failedTop.raw;
+    EXPECT_EQ(failedTop.result->at("monitoringState"), "Failed");
+    EXPECT_EQ(failedTop.result->at("groups").at(0).at("name"), "Cursor");
+
+    // A database that cannot be read is Unavailable, never empty buckets or an empty ranking.
+    const HistoryQueries missing(directory / "missing.db", [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner missingOwner([&] { return monitor.read(); }, channel + L"-missing", historyMethods(missing));
+    for (const auto& [method, params] : {std::pair{"processGroupSeries", series}, std::pair{"topProcessGroups", top}}) {
+        const Response unreadable = MonitoringClient(channel + L"-missing").request(method, params);
+        ASSERT_TRUE(unreadable.error) << method << ": " << unreadable.raw;
+        EXPECT_EQ(unreadable.error->kind, ErrorKind::Unavailable) << method;
+        EXPECT_EQ(unreadable.error->reason, ErrorReason::Unreadable) << method;
+    }
 }
 
 }  // namespace

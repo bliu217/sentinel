@@ -27,6 +27,11 @@ struct ProcessGroupSnapshot {
 };
 
 [[nodiscard]] std::wstring processGroupName(const std::wstring& imageName);
+/**
+ * The group a caller means by `requested`: an image name or known executable alias names its
+ * group, and a group's own name in any case names it as grouping spells it (`cursor` is Cursor).
+ */
+[[nodiscard]] std::wstring canonicalProcessGroupName(const std::wstring& requested);
 [[nodiscard]] ProcessGroupSnapshot aggregateProcesses(const ProcessSnapshot& snapshot);
 [[nodiscard]] ProcessGroupSnapshot selectProcessGroups(
     ProcessGroupSnapshot snapshot,

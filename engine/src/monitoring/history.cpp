@@ -7,9 +7,11 @@
 
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <charconv>
 #include <map>
 #include <set>
+#include <utility>
 
 namespace sentinel::monitoring {
 namespace {
@@ -181,9 +183,9 @@ struct UtcRange {
     return std::chrono::milliseconds(value->get<std::int64_t>());
 }
 
-[[nodiscard]] storage::SystemSeriesQuery parseSeriesQuery(const Json& params) {
-    const UtcRange range = requireRange(params, {"bucket"});
-    const storage::SystemSeriesQuery query{range.from, range.to, requirePositiveMillis(params, "bucket")};
+/** `range` split into buckets of the required `bucket` milliseconds, at most the series limit. */
+[[nodiscard]] storage::BucketedRangeQuery requireBuckets(const UtcRange& range, const Json& params) {
+    const storage::BucketedRangeQuery query{range.from, range.to, requirePositiveMillis(params, "bucket")};
     if (const std::int64_t count = query.bucketCount(); count > detail::HISTORY_MAX_BUCKETS) {
         refuseParams("The range holds " + std::to_string(count) + " buckets; at most "
             + std::to_string(detail::HISTORY_MAX_BUCKETS) + " are allowed, so choose a larger bucket");
@@ -197,12 +199,79 @@ template<class T>
     return {{"min", summary->minimum}, {"avg", summary->average}, {"max", summary->maximum}};
 }
 
-/** Expected ticks are the whole sampling intervals that fit the bucket's length. */
-[[nodiscard]] Json encodeBucket(const storage::SystemBucket& bucket, std::chrono::milliseconds sampleInterval) {
+/** Expected ticks are the whole sampling intervals that fit between `start` and `end`. */
+[[nodiscard]] std::int64_t expectedTicks(std::chrono::system_clock::time_point start,
+    std::chrono::system_clock::time_point end, std::chrono::milliseconds sampleInterval) {
+    return (end - start) / sampleInterval;
+}
+
+/** A bucket's times and the ticks one per `sampleInterval` would have given it. */
+template<class Bucket>
+[[nodiscard]] Json encodeBucketTimes(const Bucket& bucket, std::chrono::milliseconds sampleInterval) {
     return {{"startUtcMs", detail::millis(bucket.start)}, {"endUtcMs", detail::millis(bucket.end)},
-        {"tickCount", bucket.tickCount}, {"expectedTickCount", (bucket.end - bucket.start) / sampleInterval},
-        {"cpuUsagePercent", encodeSummary(bucket.cpuUsagePercent)},
-        {"memoryUsedBytes", encodeSummary(bucket.memoryUsedBytes)}};
+        {"expectedTickCount", expectedTicks(bucket.start, bucket.end, sampleInterval)}};
+}
+
+[[nodiscard]] Json encodeBucket(const storage::SystemBucket& bucket, std::chrono::milliseconds sampleInterval) {
+    Json encoded = encodeBucketTimes(bucket, sampleInterval);
+    encoded["tickCount"] = bucket.tickCount;
+    encoded["cpuUsagePercent"] = encodeSummary(bucket.cpuUsagePercent);
+    encoded["memoryUsedBytes"] = encodeSummary(bucket.memoryUsedBytes);
+    return encoded;
+}
+
+/** A process group's statistics; `lowestCoverage` is null without ticks and when coverage is unknown. */
+void encodeGroupStatistics(Json& encoded, const storage::ProcessGroupStatistics& statistics) {
+    encoded["tickCount"] = statistics.tickCount;
+    encoded["cpuUsagePercent"] = encodeSummary(statistics.cpuUsagePercent);
+    encoded["workingSetBytes"] = encodeSummary(statistics.workingSetBytes);
+    encoded["privateBytes"] = encodeSummary(statistics.privateBytes);
+    encoded["lowestCoverage"] = statistics.lowestCoverage
+        ? Json{{"measuredProcessCount", statistics.lowestCoverage->measuredProcessCount},
+              {"processCount", statistics.lowestCoverage->processCount}}
+        : Json(nullptr);
+}
+
+[[nodiscard]] Json encodeGroupBucket(const storage::ProcessGroupBucket& bucket,
+    std::chrono::milliseconds sampleInterval) {
+    Json encoded = encodeBucketTimes(bucket, sampleInterval);
+    encodeGroupStatistics(encoded, bucket.statistics);
+    return encoded;
+}
+
+[[nodiscard]] storage::ProcessGroupMetric requireMetric(const Json& params) {
+    const auto value = params.find("metric");
+    if (value != params.end() && *value == "Cpu") return storage::ProcessGroupMetric::Cpu;
+    if (value != params.end() && *value == "Memory") return storage::ProcessGroupMetric::Memory;
+    refuseParams("metric must be Cpu or Memory");
+}
+
+[[nodiscard]] std::int64_t requireRankingLimit(const Json& params) {
+    const auto value = params.find("limit");
+    if (value == params.end() || !value->is_number_integer() || value->get<std::int64_t>() < 1
+        || value->get<std::int64_t>() > detail::HISTORY_MAX_RANKED_GROUPS) {
+        refuseParams("limit must be a whole number from 1 to " + std::to_string(detail::HISTORY_MAX_RANKED_GROUPS));
+    }
+    return value->get<std::int64_t>();
+}
+
+/**
+ * The canonical names of the required `groups`, from one to the series limit of names, each
+ * group once: names that mean the same group, such as `cursor.exe` and `Cursor`, are one group.
+ */
+[[nodiscard]] std::vector<std::wstring> requireGroups(const Json& params) {
+    const auto value = params.find("groups");
+    if (value == params.end() || !value->is_array() || value->empty()
+        || std::cmp_greater(value->size(), detail::HISTORY_MAX_SERIES_GROUPS)) {
+        refuseParams("groups must be an array of 1 to " + std::to_string(detail::HISTORY_MAX_SERIES_GROUPS)
+            + " process group names");
+    }
+    std::vector<std::wstring> groups;
+    for (const std::string& name : optionalNames(params, "groups")) {
+        std::wstring canonical = telemetry::canonicalProcessGroupName(text::fromUtf8(name));
+        if (std::ranges::find(groups, canonical) == groups.end()) groups.push_back(std::move(canonical));
+    }
+    return groups;
 }
 
 }  // namespace
@@ -243,12 +312,42 @@ struct HistoryQueries::Impl {
     }
 
     [[nodiscard]] Json systemSeries(const Json& params, SteadyClock::time_point deadline) const {
-        const storage::SystemSeriesQuery query = parseSeriesQuery(params);
+        const storage::BucketedRangeQuery query = requireBuckets(requireRange(params, {"bucket"}), params);
         Json buckets = Json::array();
         for (const storage::SystemBucket& bucket : open(deadline)->readSystemSeries(query)) {
             buckets.push_back(encodeBucket(bucket, sampleInterval));
         }
         return {{"monitoringState", readState()}, {"buckets", std::move(buckets)}};
+    }
+
+    [[nodiscard]] Json processGroupSeries(const Json& params, SteadyClock::time_point deadline) const {
+        const UtcRange range = requireRange(params, {"bucket", "groups"});
+        const storage::BucketedRangeQuery query = requireBuckets(range, params);
+        const std::vector<std::wstring> requested = requireGroups(params);
+        const auto reader = open(deadline);
+        Json groups = Json::array();
+        for (const std::wstring& group : requested) {
+            Json buckets = Json::array();
+            for (const storage::ProcessGroupBucket& bucket : reader->readProcessGroupSeries(query, group)) {
+                buckets.push_back(encodeGroupBucket(bucket, sampleInterval));
+            }
+            groups.push_back({{"name", text::toUtf8(group)}, {"buckets", std::move(buckets)}});
+        }
+        return {{"monitoringState", readState()}, {"groups", std::move(groups)}};
+    }
+
+    [[nodiscard]] Json topProcessGroups(const Json& params, SteadyClock::time_point deadline) const {
+        const UtcRange range = requireRange(params, {"metric", "limit"});
+        const storage::ProcessGroupRankingQuery query{range.from, range.to, requireMetric(params),
+            requireRankingLimit(params)};
+        Json groups = Json::array();
+        for (const storage::RankedProcessGroup& group : open(deadline)->readTopProcessGroups(query)) {
+            Json encoded{{"name", text::toUtf8(group.name)}};
+            encodeGroupStatistics(encoded, group.statistics);
+            groups.push_back(std::move(encoded));
+        }
+        return {{"monitoringState", readState()},
+            {"expectedTickCount", expectedTicks(range.from, range.to, sampleInterval)}, {"groups", std::move(groups)}};
     }
 };
 
@@ -270,7 +369,8 @@ HistoryQueries::~HistoryQueries() = default;
 std::optional<MethodAnswer> HistoryQueries::answer(const std::string& method, const Json& params) const {
     using Query = Json (Impl::*)(const Json&, SteadyClock::time_point) const;
     static const std::map<std::string, Query, std::less<>> queries{
-        {"anomalies", &Impl::anomalies}, {"systemSeries", &Impl::systemSeries}};
+        {"anomalies", &Impl::anomalies}, {"systemSeries", &Impl::systemSeries},
+        {"processGroupSeries", &Impl::processGroupSeries}, {"topProcessGroups", &Impl::topProcessGroups}};
     const auto query = queries.find(method);
     if (query == queries.end()) return std::nullopt;
     const SteadyClock::time_point deadline = impl_->inputs.steadyNow() + impl_->inputs.timeLimit;
