@@ -1967,4 +1967,44 @@ TEST_F(MonitoringTest, SystemSeriesQueryReportsPartialAndEmptyBucketsWithoutInte
          "cpuUsagePercent": null, "memoryUsedBytes": null}])"));
 }
 
+TEST_F(MonitoringTest, SystemSeriesQueryRefusesMoreThan1000BucketsAndMalformedParamsWithInvalidParams) {
+    const auto database = directory / "sentinel.db";
+    saveSystemTicks(database, {{0, 10, 100}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const MonitoringClient client(channel);
+    const auto series = [](std::int64_t from, std::int64_t to, nlohmann::json bucket) {
+        return nlohmann::json{{"from", from}, {"to", to}, {"bucket", std::move(bucket)}};
+    };
+
+    // Exactly 1,000 buckets is answered, the last one shorter than the rest.
+    const Response most = client.request("systemSeries", series(0, 999'500, 1'000));
+    ASSERT_TRUE(most.result) << most.raw.substr(0, 200);
+    EXPECT_EQ(most.result->at("buckets").size(), 1000u);
+    EXPECT_EQ(most.result->at("buckets").back().at("endUtcMs"), 999'500);
+    // One millisecond more needs a 1,001st bucket.
+    for (const nlohmann::json& params : {series(0, 1'000'001, 1'000), series(0, 86'400'000, 60'000),
+            series(INT64_MIN, INT64_MAX, INT64_MAX)}) {
+        const Response tooMany = client.request("systemSeries", params);
+        ASSERT_TRUE(tooMany.error) << params.dump();
+        EXPECT_EQ(tooMany.error->kind, ErrorKind::InvalidParams) << params.dump();
+        EXPECT_FALSE(tooMany.error->message.empty());
+    }
+
+    nlohmann::json unknown = series(0, 10'000, 1'000);
+    unknown["groups"] = {"cursor"};
+    for (const nlohmann::json& params : {nlohmann::json::object(), nlohmann::json{{"from", 0}, {"to", 10'000}},
+            series(0, 10'000, 0), series(0, 10'000, -1'000), series(0, 10'000, 1.5), series(0, 10'000, "1m"),
+            series(10'000, 0, 1'000), nlohmann::json{{"from", "0"}, {"to", 10'000}, {"bucket", 1'000}}, unknown}) {
+        const Response response = client.request("systemSeries", params);
+        ASSERT_TRUE(response.error) << params.dump();
+        EXPECT_EQ(response.error->kind, ErrorKind::InvalidParams) << params.dump();
+    }
+    // An empty range has no buckets.
+    const Response empty = client.request("systemSeries", series(5'000, 5'000, 1'000));
+    ASSERT_TRUE(empty.result) << empty.raw;
+    EXPECT_TRUE(empty.result->at("buckets").empty());
+}
+
 }  // namespace
