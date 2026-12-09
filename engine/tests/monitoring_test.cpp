@@ -322,6 +322,57 @@ TEST_F(MonitoringTest, ClientSendsOneVersionedRequestAndIgnoresUnknownResponseFi
     }
 }
 
+TEST_F(MonitoringTest, StatusListsEpisodesInProgressUntilANewGenerationBegins) {
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    MonitoringOwner owner([&] { return monitor.read(); }, channel);
+    const MonitoringClient client(channel);
+    const auto collectAt = [&](int second, double cpu) {
+        now = std::chrono::steady_clock::time_point{std::chrono::seconds(second)};
+        pass.system.sample->timestamp = now;
+        pass.system.sample->utcTimestamp = std::chrono::system_clock::time_point{std::chrono::seconds(second)};
+        pass.system.sample->cpuUsagePercent = cpu;
+        monitor.poll();
+    };
+    collectAt(0, 10);
+    collectAt(1, 95);
+    collectAt(2, 97);
+    EXPECT_TRUE(client.read().episodesInProgress.empty()); // Two high samples do not confirm an episode.
+    collectAt(3, 99);
+    const MonitoringStatus confirmed = client.read();
+    ASSERT_EQ(confirmed.episodesInProgress.size(), 1u);
+    EXPECT_EQ(confirmed.episodesInProgress[0].type, sentinel::detection::EventType::HighCpu);
+    EXPECT_EQ(confirmed.episodesInProgress[0].startedUtcMs, 1000);
+    EXPECT_DOUBLE_EQ(confirmed.episodesInProgress[0].valueAtStart, 95);
+    const nlohmann::json listed = client.request("status").result->at("episodesInProgress");
+    EXPECT_EQ(listed, nlohmann::json::parse(R"([{"type":"HighCpu","startedUtcMs":1000,"valueAtStart":95.0}])"));
+
+    hasWriteFailure = true;
+    collectAt(4, 99);
+    ASSERT_EQ(client.read().health.state, MonitoringState::Recovering);
+    hasWriteFailure = false;
+    collectAt(5, 99); // Still high, but the recovered generation has not confirmed anything.
+    const MonitoringStatus recovered = client.read();
+    ASSERT_EQ(recovered.health.state, MonitoringState::Operating);
+    EXPECT_EQ(recovered.generation, 2u);
+    EXPECT_TRUE(recovered.episodesInProgress.empty());
+    EXPECT_EQ(client.request("status").result->at("episodesInProgress"), nlohmann::json::array());
+    for (const auto& tick : saved) {
+        for (const auto& event : tick.anomalies) {
+            EXPECT_NE(event.detection.state, sentinel::detection::EventState::Stopped) << "No episode ending is invented";
+        }
+    }
+
+    collectAt(6, 99);
+    collectAt(7, 99);
+    const MonitoringStatus restarted = client.read();
+    ASSERT_EQ(restarted.episodesInProgress.size(), 1u);
+    EXPECT_EQ(restarted.episodesInProgress[0].startedUtcMs, 5000);
+    collectAt(8, 10);
+    collectAt(9, 10);
+    collectAt(10, 10);
+    EXPECT_TRUE(client.read().episodesInProgress.empty()); // A confirmed stop ends the episode.
+}
+
 TEST_F(MonitoringTest, SourceWarmupFailureAndRecoveryRemainDistinctFromSavedData) {
     pass.system.sample.reset();
     pass.system.report.isBaseline = true;

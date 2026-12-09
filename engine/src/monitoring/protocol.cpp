@@ -52,6 +52,14 @@ NLOHMANN_JSON_SERIALIZE_ENUM(CollectionOperation, {
 
 }  // namespace sentinel::telemetry
 
+namespace sentinel::detection {
+
+NLOHMANN_JSON_SERIALIZE_ENUM(EventType, {
+    {EventType::HighCpu, "HighCpu"}, {EventType::HighMemory, "HighMemory"},
+    {EventType::SamplingDelay, "SamplingDelay"}})
+
+}  // namespace sentinel::detection
+
 namespace sentinel::monitoring {
 
 void to_json(Json& json, const Diagnostic& value) {
@@ -66,6 +74,16 @@ void from_json(const Json& json, Diagnostic& value) {
     json.at("message").get_to(value.message);
     decodeOptional(json.at("code"), value.code);
     json.at("generation").get_to(value.generation);
+}
+
+void to_json(Json& json, const EpisodeInProgress& value) {
+    json = {{"type", value.type}, {"startedUtcMs", value.startedUtcMs}, {"valueAtStart", value.valueAtStart}};
+}
+
+void from_json(const Json& json, EpisodeInProgress& value) {
+    json.at("type").get_to(value.type);
+    json.at("startedUtcMs").get_to(value.startedUtcMs);
+    json.at("valueAtStart").get_to(value.valueAtStart);
 }
 
 void to_json(Json& json, const SourceHealth& value) {
@@ -167,7 +185,7 @@ namespace {
 [[nodiscard]] Json statusToJson(const MonitoringStatus& status) {
     return Json{{"ownerId", status.ownerId}, {"generation", status.generation},
         {"health", status.health}, {"snapshot", encodeOptional(status.snapshot)},
-        {"diagnostics", status.diagnostics}};
+        {"diagnostics", status.diagnostics}, {"episodesInProgress", status.episodesInProgress}};
 }
 
 [[nodiscard]] std::string respond(Json result) {
@@ -240,6 +258,7 @@ MonitoringStatus decodeStatus(const Json& json) {
     json.at("health").get_to(result.health);
     decodeOptional(json.at("snapshot"), result.snapshot);
     json.at("diagnostics").get_to(result.diagnostics);
+    json.at("episodesInProgress").get_to(result.episodesInProgress);
     return result;
 }
 

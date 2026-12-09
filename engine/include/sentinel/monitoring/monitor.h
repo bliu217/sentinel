@@ -1,5 +1,6 @@
 #pragma once
 
+#include "sentinel/detection/anomaly_detector.h"
 #include "sentinel/monitoring_config.h"
 #include "sentinel/telemetry/collection_result.h"
 #include "sentinel/telemetry/system_collector.h"
@@ -55,6 +56,13 @@ struct MonitoringHealth {
     bool hasLoggingFailure{false};
 };
 
+/** A saved Started event whose Stopped event has not been saved in the current generation. */
+struct EpisodeInProgress {
+    detection::EventType type{};
+    std::int64_t startedUtcMs{};
+    double valueAtStart{};
+};
+
 /** Copyable values suitable for a WebView2 or MCP bridge. */
 struct MonitoringStatus {
     std::string ownerId;
@@ -62,6 +70,8 @@ struct MonitoringStatus {
     MonitoringHealth health;
     std::optional<SavedSnapshot> snapshot;
     std::vector<Diagnostic> diagnostics;
+    /** Empty after a new monitoring generation begins: episodes never span generations. */
+    std::vector<EpisodeInProgress> episodesInProgress;
 };
 
 namespace detail { struct RuntimeInputs; }
