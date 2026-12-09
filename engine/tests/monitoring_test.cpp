@@ -1843,6 +1843,60 @@ TEST_F(MonitoringTest, ProductionCliQueryAnomaliesReadsTheRunningOwnersDatabaseF
     EXPECT_EQ(owner.wait(), 0u);
 }
 
+TEST_F(MonitoringTest, ProductionCliQuerySystemSeriesBucketsTheRunningOwnersSavedTicks) {
+    try {
+        static_cast<void>(MonitoringClient().read());
+        GTEST_SKIP() << "A monitoring owner already exists";
+    } catch (const ConnectionError&) {}
+    // Ticks the owner saved an hour ago, recent enough to survive its startup retention.
+    const std::int64_t from = (std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count() - 3600) * 1000;
+    saveSystemTicks(directory / "sentinel.db", {{from, 10, 100}, {from + 1'000, 20, 200}, {from + 2'000, 60, 600},
+        {from + 7'000, 40, 400}});
+    const SharedCliDataDirectory shared(directory);
+    ChildProcess owner(quote(executableDirectory() / "sentinel_test_cli.exe") + L" start", true);
+    std::optional<MonitoringStatus> status;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        try { status = MonitoringClient().read(); if (status->snapshot) break; }
+        catch (const ConnectionError&) {}
+        std::this_thread::sleep_for(10ms);
+    }
+    ASSERT_TRUE(status);
+    ASSERT_TRUE(status->snapshot);
+
+    // The production owner samples once a second, so each 5-second bucket expects five ticks.
+    const auto [code, printed] = runCliPrinting(L"query systemSeries --params " +
+        jsonArgument({{"from", from}, {"to", from + 15'000}, {"bucket", 5'000}}), directory / "series.json");
+    ASSERT_EQ(code, 0u) << printed;
+    const auto json = nlohmann::json::parse(printed);
+    EXPECT_EQ(json.at("protocol"), 2);
+    const auto& result = json.at("result");
+    EXPECT_EQ(result.at("monitoringState"), "Operating");
+    const auto& buckets = result.at("buckets");
+    ASSERT_EQ(buckets.size(), 3u) << printed;
+    EXPECT_EQ(buckets.at(0).at("startUtcMs"), from);
+    EXPECT_EQ(buckets.at(0).at("tickCount"), 3);
+    EXPECT_EQ(buckets.at(0).at("expectedTickCount"), 5);
+    EXPECT_EQ(buckets.at(0).at("cpuUsagePercent"), nlohmann::json({{"min", 10.0}, {"avg", 30.0}, {"max", 60.0}}));
+    EXPECT_EQ(buckets.at(0).at("memoryUsedBytes"), nlohmann::json({{"min", 100}, {"avg", 300.0}, {"max", 600}}));
+    EXPECT_EQ(buckets.at(1).at("tickCount"), 1);
+    EXPECT_EQ(buckets.at(1).at("cpuUsagePercent").at("avg"), 40.0);
+    EXPECT_EQ(buckets.at(2).at("tickCount"), 0);
+    EXPECT_TRUE(buckets.at(2).at("cpuUsagePercent").is_null());
+    EXPECT_TRUE(buckets.at(2).at("memoryUsedBytes").is_null());
+
+    const auto [tooManyCode, tooMany] = runCliPrinting(L"query systemSeries --params " +
+        jsonArgument({{"from", from}, {"to", from + 86'400'000}, {"bucket", 1'000}}), directory / "too-many.json");
+    EXPECT_EQ(tooManyCode, 2u);
+    EXPECT_EQ(nlohmann::json::parse(tooMany).at("error").at("kind"), "InvalidParams");
+
+    ChildProcess interrupt(quote(executableDirectory() / "sentinel_test_owner.exe") + L" --interrupt " +
+        std::to_wstring(owner.getId()));
+    EXPECT_EQ(interrupt.wait(), 0u);
+    EXPECT_EQ(owner.wait(), 0u);
+}
+
 TEST_F(MonitoringTest, AnomaliesPageOverTheFourMebibyteResponseLimitIsRefusedAsTooLarge) {
     // Twenty anomalies, each capturing a group with a 250,000-character name: about 5 MB as one page.
     std::vector<SavedAnomaly> anomalies;
