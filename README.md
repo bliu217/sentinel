@@ -158,7 +158,7 @@ runs longer than 2 seconds is `Unavailable` with reason `Timeout`. A result over
 | --- | --- |
 | `from`, `to` | Required. UTC milliseconds since the Unix epoch; the half-open range `[from, to)` of occurrence times. |
 | `types` | Optional. Anomaly types to include: `HighCpu`, `HighMemory`, `SamplingDelay`. |
-| `groups` | Optional. Process groups to include: an anomaly matches when it captured any of them. Names match case-insensitively and accept known executable aliases, so `cursor.exe` finds **Cursor** and `vmmemWSL` finds **WSL**; a bare name such as `notepad` also finds `notepad.exe`. |
+| `groups` | Optional. Process groups to include: an anomaly matches when it captured any of them. Names match case-insensitively, in any script, and accept known executable aliases, so `cursor.exe` finds **Cursor** and `vmmemWSL` finds **WSL**. Other groups are named by their executable, such as `notepad.exe`. |
 | `cursor` | Optional. The `nextCursor` of the previous page. |
 
 Unknown or malformed parameters are `InvalidParams`. The result is
@@ -180,11 +180,6 @@ away from a UI thread. `ConnectionError` means transport failed and is never a
 typed error; a reachable owner reports monitoring failures through
 `MonitoringStatus::health`. Neither operation starts or stops the owner. GUI and
 MCP integration remain future work.
-
-An embedding host serves history by constructing `MonitoringOwner` with a
-`MethodHandler` for methods beyond `status`; `HistoryQueries`
-(`sentinel/monitoring/history.h`, in `sentinel_engine`) is that handler for the
-owner's database. A method the handler does not know is `UnknownMethod`.
 
 The engine's reusable `Monitor` owns orchestration, attribution, persistence, and
 retention. Replay uses a stable identity saved transactionally with each tick;

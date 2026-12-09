@@ -1497,7 +1497,9 @@ TEST_F(MonitoringTest, AnomaliesQueryFiltersByTypeAndByProcessGroupAliasAnswersI
     EXPECT_EQ(occurred({{"groups", {"CURSOR"}}}), (Seconds{1, 5}));
     EXPECT_EQ(occurred({{"groups", {"wsl"}}}), (Seconds{1, 2}));
     EXPECT_EQ(occurred({{"groups", {"VmmemWSL.exe"}}}), (Seconds{1, 2}));
-    EXPECT_EQ(occurred({{"groups", {"Notepad"}}}), (Seconds{3}));
+    EXPECT_EQ(occurred({{"groups", {"NOTEPAD.EXE"}}}), (Seconds{3}));
+    // Only known executable aliases stand for a group: a bare name is not its executable.
+    EXPECT_EQ(occurred({{"groups", {"notepad"}}}), Seconds{});
     EXPECT_EQ(occurred({{"groups", {"cursor.exe", "notepad.exe"}}}), (Seconds{1, 3, 5}));
     EXPECT_EQ(occurred({{"groups", {"cursor"}}, {"types", {"HighMemory"}}}), (Seconds{5}));
     EXPECT_EQ(occurred({{"groups", {"code.exe"}}}), Seconds{});

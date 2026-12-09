@@ -77,9 +77,8 @@ void requireKnownParams(const Json& params, const std::set<std::string>& known) 
 }
 
 /**
- * The saved group names a requested name can mean: itself, the group a known executable alias
- * belongs to (`cursor.exe` is Cursor), and the group of that name as an executable (`notepad`
- * is `notepad.exe`). Saved names are matched case-insensitively.
+ * The saved group names a requested name can mean: itself, and the group a known executable
+ * alias belongs to (`cursor.exe` is Cursor). Saved names are matched case-insensitively.
  */
 [[nodiscard]] std::vector<std::wstring> parseGroups(const Json& params) {
     std::vector<std::wstring> groups;
@@ -87,7 +86,6 @@ void requireKnownParams(const Json& params, const std::set<std::string>& known) 
         const std::wstring requested = text::fromUtf8(name);
         groups.push_back(requested);
         groups.push_back(telemetry::processGroupName(requested));
-        groups.push_back(telemetry::processGroupName(requested + L".exe"));
     }
     return groups;
 }
