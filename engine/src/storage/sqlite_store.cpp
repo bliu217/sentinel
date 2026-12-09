@@ -214,13 +214,19 @@ void insertGap(sqlite3* db, std::int64_t startUtcMilliseconds, std::int64_t endU
 }
 
 /**
- * Record the part of a gap from when gaps are recorded since: history before gap tracking, or
- * since removed to make room, keeps no part of a gap. Nothing is recorded when no part is left.
+ * Record the part of a gap not already explained. History before gap tracking, or since removed
+ * to make room, keeps no part of a gap, and time an earlier gap covers is not covered twice: after
+ * an owner that saved no tick, the next gap starts where the latest one ended. Nothing is
+ * recorded when no part is left, so a gap always covers some time.
  */
 void insertRecordedGap(sqlite3* db, std::int64_t startUtcMilliseconds, std::int64_t endUtcMilliseconds,
     GapCause cause) {
     const std::int64_t recordedSince = readMetadataInteger(db, GAPS_RECORDED_SINCE).value_or(INT64_MIN);
-    const std::int64_t start = std::max(startUtcMilliseconds, recordedSince);
+    std::int64_t start = std::max(startUtcMilliseconds, recordedSince);
+    Statement latestEnd(db, "SELECT max(end_utc_ms) FROM monitoring_gaps");
+    if (latestEnd.stepRow() && sqlite3_column_type(latestEnd.get(), 0) != SQLITE_NULL) {
+        start = std::max(start, sqlite3_column_int64(latestEnd.get(), 0));
+    }
     if (start < endUtcMilliseconds) insertGap(db, start, endUtcMilliseconds, cause);
 }
 

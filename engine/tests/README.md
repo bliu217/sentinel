@@ -123,7 +123,8 @@ one that started earlier; pages of 200 returning every gap exactly once; `Invali
 for malformed or unknown parameters; answers while `Failed`; `Unavailable` when the
 database cannot be read or holds a gap cause this version does not know; and a clean
 stop that cannot open the database while recovering, which is reported as a failure and
-leaves the next owner to record `OwnerInterrupted`. Through the production CLI entry point, an owner stopped with
+leaves the next owner to record `OwnerInterrupted`; and, after an owner that saved no
+tick, a next gap that starts where the earlier one ended instead of overlapping it. Through the production CLI entry point, an owner stopped with
 Ctrl+C and then restarted yields an `OwnerStopped` gap, and a killed owner then restarted
 yields an `OwnerInterrupted` gap, read with `sentinel query gaps`. `persistence_test.cpp`
 checks that stored gap causes keep their meaning, that gaps older than retention or

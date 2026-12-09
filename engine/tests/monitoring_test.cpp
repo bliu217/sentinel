@@ -2797,6 +2797,55 @@ TEST_F(MonitoringTest, CleanStopThatCannotOpenTheDatabaseIsReportedAndTheNextOwn
         R"([{"startUtcMs": 1000, "endUtcMs": 10000, "cause": "OwnerInterrupted"}])"));
 }
 
+TEST_F(MonitoringTest, DowntimeAfterAnOwnerThatSavedNoTickStartsWhereTheEarlierGapEnded) {
+    const auto database = directory / "sentinel.db";
+    const sentinel::MonitoringConfig config;
+    const auto ownerInputs = [&] {
+        auto runtime = inputs();
+        runtime.createEngine = [&] {
+            return std::make_unique<ProductionEngineWithFailingSaves>(detail::createWindowsEngine(config, database),
+                pass, hasWriteFailure);
+        };
+        return runtime;
+    };
+    const auto stopCleanly = [](Monitor& monitor) {
+        std::stop_source stop;
+        stop.request_stop();
+        monitor.run(stop.get_token());
+    };
+    {
+        Monitor first(config, directory / "diagnostics.log", ownerInputs());
+        now = std::chrono::steady_clock::time_point{0s};
+        first.poll();
+        now = std::chrono::steady_clock::time_point{1s};
+        first.poll();
+        ASSERT_EQ(first.read().health.state, MonitoringState::Operating);
+        stopCleanly(first);
+    }
+    {
+        Monitor second(config, directory / "diagnostics.log", ownerInputs());
+        hasWriteFailure = true; // Injected persistence failure: this owner never saves a tick.
+        now = std::chrono::steady_clock::time_point{10s};
+        second.poll();
+        ASSERT_EQ(second.read().health.state, MonitoringState::Recovering);
+        stopCleanly(second);
+        hasWriteFailure = false;
+    }
+    Monitor third(config, directory / "diagnostics.log", ownerInputs());
+    now = std::chrono::steady_clock::time_point{20s};
+    third.poll();
+    ASSERT_EQ(third.read().health.state, MonitoringState::Operating);
+    const HistoryQueries history(database, [&] { return third.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return third.read(); }, channel, historyMethods(history));
+
+    // Together the gaps cover the last tick to the third start once, without overlapping.
+    const Response gaps = MonitoringClient(channel).request("gaps", {{"from", 0}, {"to", 30'000}});
+    ASSERT_TRUE(gaps.result) << gaps.raw;
+    EXPECT_EQ(gaps.result->at("gaps"), nlohmann::json::parse(R"([
+        {"startUtcMs": 1000, "endUtcMs": 10000, "cause": "OwnerStopped"},
+        {"startUtcMs": 10000, "endUtcMs": 20000, "cause": "OwnerStopped"}])"));
+}
+
 TEST_F(MonitoringTest, OwnerDowntimeIsAStoppedGapAfterACleanStopAndAnInterruptedGapOtherwise) {
     const auto database = directory / "sentinel.db";
     const sentinel::MonitoringConfig config;
