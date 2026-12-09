@@ -119,6 +119,62 @@ struct SystemBucket {
     std::optional<MeasurementSummary<std::int64_t>> memoryUsedBytes;
 };
 
+/** How many of a process group's members had a CPU measurement on one sampling pass. */
+struct ProcessGroupCoverage {
+    std::int64_t measuredProcessCount{};
+    std::int64_t processCount{};
+};
+
+/**
+ * One process group summarised over the ticks that saved it. CPU covers only the ticks on which
+ * at least one member was measured; memory covers every one of them. Summaries are absent when no
+ * tick qualifies.
+ */
+struct ProcessGroupStatistics {
+    /** Ticks that saved the group, whether or not any member was measured. */
+    std::int64_t tickCount{};
+    std::optional<MeasurementSummary<double>> cpuUsagePercent;
+    std::optional<MeasurementSummary<std::int64_t>> workingSetBytes;
+    std::optional<MeasurementSummary<std::int64_t>> privateBytes;
+    /**
+     * The tick with the smallest measured share of members; absent without ticks, or when any of
+     * them was saved before measured-member counts were recorded, so coverage is unknown.
+     */
+    std::optional<ProcessGroupCoverage> lowestCoverage;
+};
+
+struct ProcessGroupBucket {
+    std::chrono::system_clock::time_point start;
+    std::chrono::system_clock::time_point end;
+    ProcessGroupStatistics statistics;
+};
+
+/** One process group's series over the buckets of a `SystemSeriesQuery`. */
+struct ProcessGroupSeries {
+    /** The name the group was saved under in the range; absent when the range never saved it. */
+    std::optional<std::wstring> savedName;
+    std::vector<ProcessGroupBucket> buckets;
+};
+
+enum class ProcessGroupMetric { Cpu, Memory };
+
+/**
+ * Process groups saved in `[from, to)`, ranked by average CPU over the ticks that measured them,
+ * or by average working set, highest first.
+ */
+struct ProcessGroupRankingQuery {
+    std::chrono::system_clock::time_point from;
+    std::chrono::system_clock::time_point to;
+    ProcessGroupMetric metric{};
+    /** The most groups to return. */
+    std::int64_t limit{};
+};
+
+struct RankedProcessGroup {
+    std::wstring name;
+    ProcessGroupStatistics statistics;
+};
+
 class SQLiteStore {
 public:
     explicit SQLiteStore(const std::filesystem::path& path, std::uint64_t maxBytes = 2ULL * 1024 * 1024 * 1024,
@@ -197,6 +253,14 @@ public:
     [[nodiscard]] std::vector<StoredAnomaly> readAnomalies(const AnomalyQuery& query) const;
     /** Every bucket of the range in time order, those without ticks included; the caller bounds `bucketCount`. */
     [[nodiscard]] std::vector<SystemBucket> readSystemSeries(const SystemSeriesQuery& query) const;
+    /**
+     * One process group's buckets, laid out as `readSystemSeries` lays them out. `names` are the
+     * saved names the group may have, matched ignoring case as Windows file names are.
+     */
+    [[nodiscard]] ProcessGroupSeries readProcessGroupSeries(const SystemSeriesQuery& query,
+        const std::vector<std::wstring>& names) const;
+    /** The highest-ranked process groups of the range, ties broken by name. */
+    [[nodiscard]] std::vector<RankedProcessGroup> readTopProcessGroups(const ProcessGroupRankingQuery& query) const;
     [[nodiscard]] const std::string& storeId() const noexcept { return storeId_; }
 
 private:

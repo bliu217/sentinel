@@ -16,16 +16,29 @@ namespace {
     return text;
 }
 
-}  // namespace
-
-std::wstring processGroupName(const std::wstring& imageName) {
+/** Known executable aliases, lowercase, and the group each belongs to. */
+const std::unordered_map<std::wstring, std::wstring>& canonicalNames() {
     // The system process list names the WSL virtual machine host without an extension.
     static const std::unordered_map<std::wstring, std::wstring> CANONICAL_NAMES{
         {L"cursor.exe", L"Cursor"},
         {L"vmmemwsl", L"WSL"}, {L"vmmemwsl.exe", L"WSL"}, {L"vmmem", L"WSL"}, {L"vmmem.exe", L"WSL"}};
+    return CANONICAL_NAMES;
+}
+
+}  // namespace
+
+std::wstring processGroupName(const std::wstring& imageName) {
     std::wstring normalized = lower(imageName);
-    const auto canonical = CANONICAL_NAMES.find(normalized);
-    return canonical == CANONICAL_NAMES.end() ? normalized : canonical->second;
+    const auto canonical = canonicalNames().find(normalized);
+    return canonical == canonicalNames().end() ? normalized : canonical->second;
+}
+
+std::wstring canonicalProcessGroupName(const std::wstring& requested) {
+    std::wstring name = processGroupName(requested);
+    for (const auto& [alias, canonical] : canonicalNames()) {
+        if (lower(canonical) == name) return canonical;
+    }
+    return name;
 }
 
 ProcessGroupSnapshot aggregateProcesses(const ProcessSnapshot& snapshot) {

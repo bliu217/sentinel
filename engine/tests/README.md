@@ -97,6 +97,20 @@ range, a distant but representable range answered exactly, answers while `Recove
 and `Failed`, and `Unavailable` when the database cannot be read.
 `sentinel query systemSeries --params ...` buckets a real CLI owner's saved ticks.
 
+The `processGroupSeries` and `topProcessGroups` history queries are exercised against
+the same kind of owner: per-bucket CPU, working set, and private bytes statistics for
+two groups requested by executable alias and in another case and answered under
+canonical names, the lowest member coverage of each bucket (such as 11 of 14), passes
+without a measured member counted in `tickCount` but left out of CPU, coverage unknown
+(`null`) for rows saved before measured-member counts, including a bucket that mixes
+them with newer rows, empty buckets for a group never saved, one answer for names that
+mean the same group, ranking by average CPU (a never-measured group last) and by
+average working set within the range and limit, `InvalidParams` for malformed or
+unknown parameters, answers while `Failed`, and `Unavailable` when the database cannot
+be read. `sentinel query processGroupSeries` and `sentinel query topProcessGroups`
+read a real CLI owner's saved ticks. `persistence_test.cpp` reads both from an
+unmigrated database as coverage unknown.
+
 `persistence_test.cpp` additionally covers stable tick replay after reopen,
 rollback, and failures after commit or during maintenance.
 Regression coverage also checks original SQLite error codes after rollback and
