@@ -10,6 +10,7 @@
 #include <fstream>
 #include <mutex>
 #include <random>
+#include <system_error>
 #include <utility>
 
 namespace sentinel::monitoring {
@@ -128,14 +129,55 @@ struct Monitor::Impl {
     bool hasRecoveryGap{false};
     /** The latest saved tick of this owner, or its recorded start before any. */
     std::optional<UtcClock::time_point> lastSavedUtc;
+    /** The machine resumed since the last tick was saved, so the next new tick ends a suspension gap. */
+    bool hasSuspensionGap{false};
+    /** Guards the power state, which power notifications change from a thread of their own. */
+    std::mutex powerMutex;
+    /** A suspend was announced and its resume has not arrived: sampling waits for it. */
+    bool isSuspended{false};
+    /** A resume arrived that sampling has not yet acted on. */
+    bool hasResumed{false};
+    /** Declared last so it ends, and stops calling into this object, before anything else is destroyed. */
+    detail::PowerSubscription powerSubscription;
 
     Impl(MonitoringConfig value, std::filesystem::path log, detail::RuntimeInputs runtime)
         : config(std::move(value)), logPath(std::move(log)), inputs(std::move(runtime)) {
         config.validate();
-        if (!inputs.createEngine || !inputs.steadyNow || !inputs.utcNow) {
-            throw std::invalid_argument("Monitoring requires engine and clock inputs");
+        if (!inputs.createEngine || !inputs.steadyNow || !inputs.utcNow || !inputs.subscribePower) {
+            throw std::invalid_argument("Monitoring requires engine, clock, and power inputs");
         }
         status.ownerId = createOwnerId();
+        try {
+            powerSubscription = inputs.subscribePower([this](detail::PowerEvent event) { notifyPower(event); });
+        } catch (const std::system_error& error) {
+            report("power", "subscribe", error.what(), error.code().value(), true);
+        }
+    }
+
+    /** Called from the power notification's thread; sampling acts on it at its next poll. */
+    void notifyPower(detail::PowerEvent event) {
+        const std::lock_guard lock(powerMutex);
+        if (event == detail::PowerEvent::Suspend) {
+            isSuspended = true;
+        } else if (std::exchange(isSuspended, false)) {
+            hasResumed = true;
+        }
+    }
+
+    /**
+     * Whether the machine is suspending, when sampling waits. After a resume, the time asleep is
+     * neither a sampling delay nor unexplained: the next new tick ends a suspension gap instead.
+     */
+    [[nodiscard]] bool awaitResume() {
+        {
+            const std::lock_guard lock(powerMutex);
+            if (isSuspended) return true;
+            if (!std::exchange(hasResumed, false)) return false;
+        }
+        detector.forgetPreviousSampleTime();
+        hasSuspensionGap = true;
+        report("power", "resume", "Machine resumed from suspension; the time asleep is a monitoring gap, not a sampling delay");
+        return false;
     }
 
     void report(std::string source, std::string operation, std::string message,
@@ -306,10 +348,14 @@ struct Monitor::Impl {
             }
             return;
         }
-        // The first new tick after a persistence failure ends the gap since the last saved one.
-        // A replayed tick from before the failure is saved first, so it never ends the gap.
-        if (std::exchange(hasRecoveryGap, false) && lastSavedUtc && *lastSavedUtc < tick.utc) {
-            tick.gap = storage::MonitoringGap{*lastSavedUtc, tick.utc, storage::GapCause::Recovery};
+        // The first new tick after a suspension or a persistence failure ends the gap since the last
+        // saved one. A replayed tick from before the failure is saved first, so it never ends the gap.
+        // When the machine also slept, the gap is a suspension: recovery accounts for seconds at most.
+        const bool hasSuspended = std::exchange(hasSuspensionGap, false);
+        const bool hasRecovered = std::exchange(hasRecoveryGap, false);
+        if ((hasSuspended || hasRecovered) && lastSavedUtc && *lastSavedUtc < tick.utc) {
+            tick.gap = storage::MonitoringGap{*lastSavedUtc, tick.utc,
+                hasSuspended ? storage::GapCause::Suspension : storage::GapCause::Recovery};
         }
         pending = std::move(tick);
         if (savePending()) finishSuccessfulPass();
@@ -336,6 +382,7 @@ struct Monitor::Impl {
         const std::lock_guard workLock(pollMutex);
         const SteadyClock::time_point now = inputs.steadyNow();
         if (status.health.state == MonitoringState::Failed || status.health.state == MonitoringState::Stopped) return;
+        if (awaitResume()) return;
         if (hasStarted && now < nextWork) return;
         nextWork = now + config.sampleInterval;
         try {
@@ -363,6 +410,7 @@ struct Monitor::Impl {
                     engine->recordOwnerStart(started);
                     hasRecordedOwnerStart = true;
                     hasRecoveryGap = false;
+                    hasSuspensionGap = false;
                     lastSavedUtc = started;
                 }
                 applyRetention(now);

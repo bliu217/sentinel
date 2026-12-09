@@ -45,12 +45,26 @@ public:
 [[nodiscard]] std::unique_ptr<MonitoringEngine> createWindowsEngine(
     const MonitoringConfig& config, const std::filesystem::path& databasePath);
 
+/** A Windows power notification: the machine is about to sleep or hibernate, or has resumed from it. */
+enum class PowerEvent { Suspend, Resume };
+/** Receives power notifications, possibly on a thread of the system's choosing. */
+using PowerHandler = std::function<void(PowerEvent)>;
+/** Holds a power-notification subscription; releasing the last reference ends it. */
+using PowerSubscription = std::shared_ptr<void>;
+
+/**
+ * Subscribe to the machine's suspend and resume notifications without a window. Throws
+ * std::system_error when Windows refuses the subscription.
+ */
+[[nodiscard]] PowerSubscription subscribeToWindowsPower(PowerHandler handler);
+
 struct RuntimeInputs {
     std::function<std::unique_ptr<MonitoringEngine>()> createEngine;
     std::function<std::chrono::steady_clock::time_point()> steadyNow{
         [] { return std::chrono::steady_clock::now(); }};
     std::function<std::chrono::system_clock::time_point()> utcNow{
         [] { return std::chrono::system_clock::now(); }};
+    std::function<PowerSubscription(PowerHandler)> subscribePower{subscribeToWindowsPower};
 };
 
 /** Clock and limits for history queries. Not a wire API. */

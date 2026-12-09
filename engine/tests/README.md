@@ -127,10 +127,22 @@ leaves the next owner to record `OwnerInterrupted`; and, after an owner that sav
 tick, a next gap that starts where the earlier one ended instead of overlapping it. Through the production CLI entry point, an owner stopped with
 Ctrl+C and then restarted yields an `OwnerStopped` gap, and a killed owner then restarted
 yields an `OwnerInterrupted` gap, read with `sentinel query gaps`. `persistence_test.cpp`
-checks that stored gap causes keep their meaning, that gaps older than retention or
+checks that stored gap causes, including `Suspension`, keep their meaning, that gaps older than retention or
 removed by the size cap disappear with their ticks while `recordedSince` advances, that
 after retention removes every tick the next downtime gap starts at `recordedSince`, and
 that an unmigrated database has no gaps and no `recordedSince` until an owner starts.
+
+Suspension is exercised through the client against an owner saving to a real temporary
+SQLite database, with suspend and resume delivered through an injected power-notification
+input and controlled clocks (`SuspensionTest`): a suspend and a resume 40 minutes later
+yield one `Suspension` gap and no sampling delay, with no pass saved between them; a
+late pass on an awake machine, before a suspension and after the first pass following a
+resume, still raises a sampling delay and is not a gap; an anomaly episode in progress
+and the monitoring generation are unchanged across a suspension, and the episode later
+ends in the same generation; and a suspension while recovering is one `Suspension` gap.
+The owner subscribes to real Windows power notifications without a window or elevation,
+and an owner whose subscription is refused keeps monitoring and reports a `power`
+failure. Putting the machine to sleep is checked manually with `sentinel query gaps`.
 
 `persistence_test.cpp` additionally covers stable tick replay after reopen,
 rollback, and failures after commit or during maintenance.

@@ -207,6 +207,7 @@ void insertGap(sqlite3* db, std::int64_t startUtcMilliseconds, std::int64_t endU
     case static_cast<std::int64_t>(GapCause::Recovery):
     case static_cast<std::int64_t>(GapCause::OwnerStopped):
     case static_cast<std::int64_t>(GapCause::OwnerInterrupted):
+    case static_cast<std::int64_t>(GapCause::Suspension):
         return static_cast<GapCause>(stored);
     default:
         throw SQLiteError(SQLITE_ERROR, "Unknown stored monitoring gap cause " + std::to_string(stored));

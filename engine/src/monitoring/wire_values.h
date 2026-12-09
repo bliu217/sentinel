@@ -53,7 +53,7 @@ namespace sentinel::storage {
 
 NLOHMANN_JSON_SERIALIZE_ENUM(GapCause, {
     {GapCause::Recovery, "Recovery"}, {GapCause::OwnerStopped, "OwnerStopped"},
-    {GapCause::OwnerInterrupted, "OwnerInterrupted"}})
+    {GapCause::OwnerInterrupted, "OwnerInterrupted"}, {GapCause::Suspension, "Suspension"}})
 
 }  // namespace sentinel::storage
 

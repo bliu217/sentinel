@@ -184,6 +184,8 @@ enum class GapCause {
     OwnerStopped = 1,
     /** No owner ran after the previous owner ended without a clean stop: a crash, power loss, or shutdown. */
     OwnerInterrupted = 2,
+    /** The machine was asleep or hibernating. */
+    Suspension = 3,
 };
 
 /** A monitoring gap: from the last tick saved before it to the time saving resumed. */
