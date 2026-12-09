@@ -123,27 +123,36 @@ struct UtcRange {
     return groups;
 }
 
-/** The cursor is opaque to clients: the occurrence time and id of the last anomaly sent. */
-[[nodiscard]] std::string encodeCursor(const storage::AnomalyCursor& cursor) {
-    return std::to_string(cursor.occurredUtcMilliseconds) + "." + std::to_string(cursor.id);
+/** A page cursor as clients see it: opaque text naming the time and id of the last item sent. */
+[[nodiscard]] std::string encodeCursor(const storage::PageCursor& cursor) {
+    return std::to_string(cursor.utcMilliseconds) + "." + std::to_string(cursor.id);
 }
 
-[[nodiscard]] std::optional<storage::AnomalyCursor> parseCursor(const Json& params) {
+/** The optional `cursor` of a paged method whose pages list `items`. */
+[[nodiscard]] std::optional<storage::PageCursor> parseCursor(const Json& params, const std::string& items) {
     const auto value = params.find("cursor");
     if (value == params.end() || value->is_null()) return std::nullopt;
-    const auto invalid = [] { refuseParams("cursor must be a nextCursor from an earlier anomalies page"); };
+    const auto invalid = [&items] { refuseParams("cursor must be a nextCursor from an earlier " + items + " page"); };
     if (!value->is_string()) invalid();
     const std::string& text = value->get_ref<const std::string&>();
     const std::size_t dot = text.find('.', 1);
     if (dot == std::string::npos) invalid();
-    storage::AnomalyCursor cursor;
+    storage::PageCursor cursor;
     const char* end = text.data() + text.size();
-    const auto occurred = std::from_chars(text.data(), text.data() + dot, cursor.occurredUtcMilliseconds);
+    const auto time = std::from_chars(text.data(), text.data() + dot, cursor.utcMilliseconds);
     const auto id = std::from_chars(text.data() + dot + 1, end, cursor.id);
-    if (occurred.ec != std::errc{} || occurred.ptr != text.data() + dot || id.ec != std::errc{} || id.ptr != end) {
+    if (time.ec != std::errc{} || time.ptr != text.data() + dot || id.ec != std::errc{} || id.ptr != end) {
         invalid();
     }
     return cursor;
+}
+
+/** Set a paged query to start after the request's `cursor` and read one page of `items`. */
+template<class Query>
+void selectPage(Query& query, const Json& params, const std::string& items, std::int64_t pageSize) {
+    query.after = parseCursor(params, items);
+    // One more than a page shows whether another page follows.
+    query.limit = pageSize + 1;
 }
 
 [[nodiscard]] Json encodeAnomaly(const storage::StoredAnomaly& anomaly) {
@@ -168,10 +177,19 @@ struct UtcRange {
     query.to = range.to;
     query.types = parseTypes(params);
     query.groups = parseGroups(params);
-    query.after = parseCursor(params);
-    // One more than a page shows whether another page follows.
-    query.limit = pageSize + 1;
+    selectPage(query, params, "anomalies", pageSize);
     return query;
+}
+
+[[nodiscard]] storage::GapQuery parseGapQuery(const Json& params, std::int64_t pageSize) {
+    const UtcRange range = requireRange(params, {"cursor"});
+    storage::GapQuery query{range.from, range.to};
+    selectPage(query, params, "gaps", pageSize);
+    return query;
+}
+
+[[nodiscard]] Json encodeGap(const storage::MonitoringGap& gap) {
+    return {{"startUtcMs", detail::millis(gap.start)}, {"endUtcMs", detail::millis(gap.end)}, {"cause", gap.cause}};
 }
 
 /** A whole number of milliseconds greater than zero. */
@@ -311,6 +329,23 @@ struct HistoryQueries::Impl {
         return {{"monitoringState", readState()}, {"anomalies", std::move(list)}, {"nextCursor", std::move(next)}};
     }
 
+    [[nodiscard]] Json gaps(const Json& params, SteadyClock::time_point deadline) const {
+        const storage::GapQuery query = parseGapQuery(params, inputs.pageSize);
+        const auto reader = open(deadline);
+        std::vector<storage::StoredGap> found = reader->readGaps(query);
+        Json next = nullptr;
+        if (static_cast<std::int64_t>(found.size()) > inputs.pageSize) {
+            found.resize(static_cast<std::size_t>(inputs.pageSize));
+            next = encodeCursor({detail::millis(found.back().gap.start), found.back().id});
+        }
+        Json list = Json::array();
+        for (const storage::StoredGap& gap : found) list.push_back(encodeGap(gap.gap));
+        const auto recordedSince = reader->gapsRecordedSince();
+        return {{"monitoringState", readState()},
+            {"recordedSince", recordedSince ? Json(detail::millis(*recordedSince)) : Json(nullptr)},
+            {"gaps", std::move(list)}, {"nextCursor", std::move(next)}};
+    }
+
     [[nodiscard]] Json systemSeries(const Json& params, SteadyClock::time_point deadline) const {
         const storage::BucketedRangeQuery query = requireBuckets(requireRange(params, {"bucket"}), params);
         Json buckets = Json::array();
@@ -370,7 +405,8 @@ std::optional<MethodAnswer> HistoryQueries::answer(const std::string& method, co
     using Query = Json (Impl::*)(const Json&, SteadyClock::time_point) const;
     static const std::map<std::string, Query, std::less<>> queries{
         {"anomalies", &Impl::anomalies}, {"systemSeries", &Impl::systemSeries},
-        {"processGroupSeries", &Impl::processGroupSeries}, {"topProcessGroups", &Impl::topProcessGroups}};
+        {"processGroupSeries", &Impl::processGroupSeries}, {"topProcessGroups", &Impl::topProcessGroups},
+        {"gaps", &Impl::gaps}};
     const auto query = queries.find(method);
     if (query == queries.end()) return std::nullopt;
     const SteadyClock::time_point deadline = impl_->inputs.steadyNow() + impl_->inputs.timeLimit;

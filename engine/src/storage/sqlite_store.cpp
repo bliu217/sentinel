@@ -171,6 +171,80 @@ void bindProcessGroup(Statement& statement, std::int64_t ownerId, std::size_t or
 #define PROCESS_GROUP_COLUMNS \
     "group_name,cpu_percent,working_set_bytes,private_bytes,process_count,measured_process_count"
 
+/** Metadata keys: when gap tracking began (UTC ms), and the time the last owner stopped cleanly (UTC ms). */
+constexpr const char* GAPS_RECORDED_SINCE = "gaps_recorded_since_utc_ms";
+constexpr const char* CLEAN_STOP_UTC_MS = "owner_clean_stop_utc_ms";
+
+/** A metadata value saved as integer text, or nothing when the key is absent. */
+[[nodiscard]] std::optional<std::int64_t> readMetadataInteger(sqlite3* db, const char* key) {
+    Statement query(db, "SELECT CAST(value AS INTEGER) FROM metadata WHERE key=?1");
+    query.bind(1, std::string(key));
+    if (!query.stepRow()) return std::nullopt;
+    return sqlite3_column_int64(query.get(), 0);
+}
+
+void writeMetadataInteger(sqlite3* db, const char* key, std::int64_t value) {
+    Statement write(db, "INSERT OR REPLACE INTO metadata(key,value) VALUES(?1,?2)");
+    write.bind(1, std::string(key));
+    write.bind(2, std::to_string(value));
+    write.stepDone();
+}
+
+void insertGap(sqlite3* db, std::int64_t startUtcMilliseconds, std::int64_t endUtcMilliseconds, GapCause cause) {
+    Statement gap(db, "INSERT INTO monitoring_gaps(start_utc_ms,end_utc_ms,cause) VALUES(?1,?2,?3)");
+    gap.bind(1, startUtcMilliseconds);
+    gap.bind(2, endUtcMilliseconds);
+    gap.bind(3, static_cast<std::int64_t>(cause));
+    gap.stepDone();
+}
+
+/**
+ * A stored gap cause. A value this version does not know fails the read rather than passing
+ * as some known cause.
+ */
+[[nodiscard]] GapCause readGapCause(std::int64_t stored) {
+    switch (stored) {
+    case static_cast<std::int64_t>(GapCause::Recovery):
+    case static_cast<std::int64_t>(GapCause::OwnerStopped):
+    case static_cast<std::int64_t>(GapCause::OwnerInterrupted):
+        return static_cast<GapCause>(stored);
+    default:
+        throw SQLiteError(SQLITE_ERROR, "Unknown stored monitoring gap cause " + std::to_string(stored));
+    }
+}
+
+/**
+ * Record the part of a gap not already explained. History before gap tracking, or since removed
+ * to make room, keeps no part of a gap, and time an earlier gap covers is not covered twice: after
+ * an owner that saved no tick, the next gap starts where the latest one ended. Nothing is
+ * recorded when no part is left, so a gap always covers some time.
+ */
+void insertRecordedGap(sqlite3* db, std::int64_t startUtcMilliseconds, std::int64_t endUtcMilliseconds,
+    GapCause cause) {
+    const std::int64_t recordedSince = readMetadataInteger(db, GAPS_RECORDED_SINCE).value_or(INT64_MIN);
+    std::int64_t start = std::max(startUtcMilliseconds, recordedSince);
+    Statement latestEnd(db, "SELECT max(end_utc_ms) FROM monitoring_gaps");
+    if (latestEnd.stepRow() && sqlite3_column_type(latestEnd.get(), 0) != SQLITE_NULL) {
+        start = std::max(start, sqlite3_column_int64(latestEnd.get(), 0));
+    }
+    if (start < endUtcMilliseconds) insertGap(db, start, endUtcMilliseconds, cause);
+}
+
+/** Run `work` in one immediate transaction, rolled back if it throws. */
+template<class Work>
+void inTransaction(sqlite3* db, Work&& work) {
+    execute(db, "BEGIN IMMEDIATE");
+    try {
+        work();
+        execute(db, "COMMIT");
+    } catch (...) {
+        if (sqlite3_get_autocommit(db) == 0) {
+            try { execute(db, "ROLLBACK"); } catch (...) {}
+        }
+        throw;
+    }
+}
+
 [[nodiscard]] std::string newStoreId() {
     std::random_device source;
     constexpr char digits[] = "0123456789abcdef";
@@ -185,8 +259,8 @@ void bindProcessGroup(Statement& statement, std::int64_t ownerId, std::size_t or
 SQLiteStore::SQLiteStore(const std::filesystem::path& path, std::uint64_t maxBytes,
     std::function<void(WriteStage)> writeCheckpoint)
     : maxBytes_(maxBytes), writeCheckpoint_(std::move(writeCheckpoint)) {
-    if (maxBytes != 0 && maxBytes < 64 * 1024) {
-        throw std::invalid_argument("SQLite size cap must be at least 64 KiB");
+    if (maxBytes != 0 && maxBytes < 128 * 1024) {
+        throw std::invalid_argument("SQLite size cap must be at least 128 KiB");
     }
     std::filesystem::create_directories(path.parent_path());
     if (sqlite3_open16(path.c_str(), &db_) != SQLITE_OK) {
@@ -236,6 +310,10 @@ SQLiteStore::SQLiteStore(const std::filesystem::path& path, std::uint64_t maxByt
             "working_set_bytes INTEGER NOT NULL, private_bytes INTEGER NOT NULL,"
             "process_count INTEGER NOT NULL, PRIMARY KEY(anomaly_id,group_order));");
         addMeasuredProcessCount(db_, "anomaly_process_groups");
+        // Gaps are rare, so they are read without an index, which also keeps the smallest size cap usable.
+        execute(db_, "CREATE TABLE IF NOT EXISTS monitoring_gaps ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, start_utc_ms INTEGER NOT NULL, end_utc_ms INTEGER NOT NULL,"
+            "cause INTEGER NOT NULL);");
         execute(db_, "CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;");
         bool hasRowIdMetadata = false;
         {
@@ -281,15 +359,15 @@ void SQLiteStore::writeTick(
     Clock::time_point tickUtc,
     const std::optional<telemetry::SystemSample>& system,
     const std::optional<telemetry::ProcessGroupSnapshot>& processContext,
-    const std::vector<attribution::AnomalyEvent>& anomalies) {
-    const WriteResult result = saveTick(newStoreId(), tickUtc, system, processContext, anomalies);
+    const std::vector<attribution::AnomalyEvent>& anomalies, const std::optional<MonitoringGap>& gap) {
+    const WriteResult result = saveTick(newStoreId(), tickUtc, system, processContext, anomalies, gap);
     if (result.outcome != CommitOutcome::Committed) throw std::runtime_error(result.error);
 }
 
 WriteResult SQLiteStore::saveTick(const std::string& identity, Clock::time_point tickUtc,
     const std::optional<telemetry::SystemSample>& system,
     const std::optional<telemetry::ProcessGroupSnapshot>& processContext,
-    const std::vector<attribution::AnomalyEvent>& anomalies) {
+    const std::vector<attribution::AnomalyEvent>& anomalies, const std::optional<MonitoringGap>& gap) {
     WriteResult result;
     try {
         if (identity.empty()) throw std::invalid_argument("Tick identity must not be empty");
@@ -314,28 +392,21 @@ WriteResult SQLiteStore::saveTick(const std::string& identity, Clock::time_point
                 throw std::runtime_error("A single tick is too large for the SQLite size cap");
             }
             for (;;) {
-                execute(db_, "BEGIN IMMEDIATE;");
                 try {
-                    writeTickOnce(identity, tickUtc, system, processContext, anomalies);
-                    if (writeCheckpoint_) writeCheckpoint_(WriteStage::BeforeCommit);
-                    execute(db_, "COMMIT;");
-                    result.outcome = CommitOutcome::Committed;
-                    if (writeCheckpoint_) writeCheckpoint_(WriteStage::AfterCommit);
+                    inTransaction(db_, [&] {
+                        writeTickOnce(identity, tickUtc, system, processContext, anomalies, gap);
+                        if (writeCheckpoint_) writeCheckpoint_(WriteStage::BeforeCommit);
+                    });
                     break;
                 } catch (const SqliteError& error) {
-                    if (sqlite3_get_autocommit(db_) == 0) {
-                        try { execute(db_, "ROLLBACK;"); } catch (...) {}
-                    }
+                    // A full database makes room by removing the oldest ticks, then tries again.
                     const std::int64_t count = countTicks();
                     if (error.code() != SQLITE_FULL || count <= 1 ||
                         !deleteOldest(std::min<std::int64_t>(256, count - 1))) throw;
-                } catch (...) {
-                    if (sqlite3_get_autocommit(db_) == 0) {
-                        try { execute(db_, "ROLLBACK;"); } catch (...) {}
-                    }
-                    throw;
                 }
             }
+            result.outcome = CommitOutcome::Committed;
+            if (writeCheckpoint_) writeCheckpoint_(WriteStage::AfterCommit);
         }
     } catch (const std::exception& error) {
         result.error = error.what();
@@ -371,7 +442,7 @@ void SQLiteStore::writeTickOnce(
     const std::string& identity, Clock::time_point tickUtc,
     const std::optional<telemetry::SystemSample>& system,
     const std::optional<telemetry::ProcessGroupSnapshot>& processContext,
-    const std::vector<attribution::AnomalyEvent>& anomalies) {
+    const std::vector<attribution::AnomalyEvent>& anomalies, const std::optional<MonitoringGap>& gap) {
         Statement tick(db_, "INSERT INTO ticks(utc_ms,system_utc_ms,cpu_percent,memory_used_bytes,"
             "memory_available_bytes,process_utc_ms,replay_identity) VALUES(?1,?2,?3,?4,?5,?6,?7)");
         tick.bind(1, millis(tickUtc));
@@ -420,20 +491,73 @@ void SQLiteStore::writeTickOnce(
             }
             event.reset();
         }
+        if (gap) insertRecordedGap(db_, millis(gap->start), millis(gap->end), gap->cause);
+}
+
+void SQLiteStore::recordOwnerStart(Clock::time_point now) {
+    inTransaction(db_, [&] {
+        const std::int64_t started = millis(now);
+        const std::optional<std::int64_t> recordedSince = readMetadataInteger(db_, GAPS_RECORDED_SINCE);
+        if (!recordedSince) {
+            // Gap tracking begins here; history saved before it is never given gaps.
+            writeMetadataInteger(db_, GAPS_RECORDED_SINCE, started);
+        } else {
+            Statement lastTick(db_, "SELECT max(utc_ms) FROM ticks");
+            const bool hasTick = lastTick.stepRow() && sqlite3_column_type(lastTick.get(), 0) != SQLITE_NULL;
+            const std::int64_t last = hasTick ? sqlite3_column_int64(lastTick.get(), 0) : INT64_MIN;
+            insertRecordedGap(db_, last, started, readMetadataInteger(db_, CLEAN_STOP_UTC_MS)
+                ? GapCause::OwnerStopped : GapCause::OwnerInterrupted);
+        }
+        // This owner has not stopped; only its own clean stop can record one.
+        Statement forget(db_, "DELETE FROM metadata WHERE key=?1");
+        forget.bind(1, std::string(CLEAN_STOP_UTC_MS));
+        forget.stepDone();
+    });
+}
+
+void SQLiteStore::recordCleanStop(Clock::time_point now) {
+    writeMetadataInteger(db_, CLEAN_STOP_UTC_MS, millis(now));
+}
+
+void SQLiteStore::forgetGapsBefore(std::int64_t cutoffUtcMilliseconds) {
+    Statement remove(db_, "DELETE FROM monitoring_gaps WHERE end_utc_ms<=?1");
+    remove.bind(1, cutoffUtcMilliseconds);
+    remove.stepDone();
+    Statement clip(db_, "UPDATE monitoring_gaps SET start_utc_ms=?1 WHERE start_utc_ms<?1");
+    clip.bind(1, cutoffUtcMilliseconds);
+    clip.stepDone();
+    if (const auto recordedSince = readMetadataInteger(db_, GAPS_RECORDED_SINCE);
+            recordedSince && *recordedSince < cutoffUtcMilliseconds) {
+        writeMetadataInteger(db_, GAPS_RECORDED_SINCE, cutoffUtcMilliseconds);
+    }
 }
 
 void SQLiteStore::pruneBefore(Clock::time_point cutoff) {
-    Statement remove(db_, "DELETE FROM ticks WHERE utc_ms < ?1");
-    remove.bind(1, millis(cutoff));
-    remove.stepDone();
+    inTransaction(db_, [&] {
+        Statement remove(db_, "DELETE FROM ticks WHERE utc_ms < ?1");
+        remove.bind(1, millis(cutoff));
+        remove.stepDone();
+        forgetGapsBefore(millis(cutoff));
+    });
     execute(db_, "PRAGMA incremental_vacuum;");
 }
 
 bool SQLiteStore::deleteOldest(std::int64_t count) {
-    if (countTicks() == 0) return false;
-    Statement remove(db_, "DELETE FROM ticks WHERE id IN (SELECT id FROM ticks ORDER BY utc_ms,id LIMIT ?1)");
-    remove.bind(1, count);
-    remove.stepDone();
+    // The oldest tick kept bounds the gaps kept, so at least one tick always stays.
+    std::int64_t cutoff{};
+    {
+        Statement oldestKept(db_, "SELECT utc_ms FROM ticks ORDER BY utc_ms,id LIMIT 1 OFFSET ?1");
+        oldestKept.bind(1, count);
+        if (!oldestKept.stepRow()) return false;
+        cutoff = sqlite3_column_int64(oldestKept.get(), 0);
+    }
+    inTransaction(db_, [&] {
+        Statement remove(db_, "DELETE FROM ticks WHERE id IN (SELECT id FROM ticks ORDER BY utc_ms,id LIMIT ?1)");
+        remove.bind(1, count);
+        remove.stepDone();
+        // Gaps before the oldest tick kept go with the ticks around them.
+        forgetGapsBefore(cutoff);
+    });
     return true;
 }
 
@@ -667,7 +791,7 @@ void processGroupOf(sqlite3_context* context, int, sqlite3_value** arguments) {
     Statement anomalies(db, sql.c_str());
     anomalies.bind(1, millis(query.from));
     anomalies.bind(2, millis(query.to));
-    anomalies.bind(3, query.after ? query.after->occurredUtcMilliseconds : INT64_MIN);
+    anomalies.bind(3, query.after ? query.after->utcMilliseconds : INT64_MIN);
     anomalies.bind(4, query.after ? query.after->id : std::int64_t{0});
     int next = 5;
     for (const detection::EventType type : query.types) anomalies.bind(next++, static_cast<std::int64_t>(type));
@@ -904,6 +1028,33 @@ std::vector<RankedProcessGroup> SQLiteReader::readTopProcessGroups(const Process
     rows.bind(":limit", query.limit);
     while (rows.stepRow()) ranked.push_back({rows.readWideText(KEY), readGroupStatistics(rows)});
     return ranked;
+}
+
+std::vector<StoredGap> SQLiteReader::readGaps(const GapQuery& query) const {
+    std::vector<StoredGap> output;
+    // An empty range overlaps nothing, and a database older than gap tracking has no gaps.
+    if (query.from >= query.to || !hasTable(db_, "monitoring_gaps")) return output;
+    Statement gaps(db_, "SELECT id,start_utc_ms,end_utc_ms,cause FROM monitoring_gaps "
+        "WHERE start_utc_ms<:to AND end_utc_ms>:from "
+        "AND (start_utc_ms>:after_start OR (start_utc_ms=:after_start AND id>:after_id)) "
+        "ORDER BY start_utc_ms,id LIMIT :limit");
+    gaps.bind(":from", millis(query.from));
+    gaps.bind(":to", millis(query.to));
+    gaps.bind(":after_start", query.after ? query.after->utcMilliseconds : INT64_MIN);
+    gaps.bind(":after_id", query.after ? query.after->id : std::int64_t{0});
+    gaps.bind(":limit", query.limit);
+    while (gaps.stepRow()) {
+        sqlite3_stmt* const row = gaps.get();
+        output.push_back({sqlite3_column_int64(row, 0), MonitoringGap{fromMillis(sqlite3_column_int64(row, 1)),
+            fromMillis(sqlite3_column_int64(row, 2)), readGapCause(sqlite3_column_int64(row, 3))}});
+    }
+    return output;
+}
+
+std::optional<Clock::time_point> SQLiteReader::gapsRecordedSince() const {
+    const std::optional<std::int64_t> recordedSince = readMetadataInteger(db_, GAPS_RECORDED_SINCE);
+    if (!recordedSince) return std::nullopt;
+    return fromMillis(*recordedSince);
 }
 
 std::vector<SystemBucket> SQLiteReader::readSystemSeries(const BucketedRangeQuery& query) const {

@@ -31,6 +31,8 @@ namespace detail { struct HistoryInputs; }
  *   private bytes, and the bucket's lowest member coverage, null when unknown.
  * - `topProcessGroups {from, to, metric, limit}`: process groups ranked by average CPU or
  *   working set over `[from, to)`, at most 100.
+ * - `gaps {from, to, cursor?}`: monitoring gaps that overlap `[from, to)`, each with its start,
+ *   end, and cause, in pages of 200, with `recordedSince`, the time gaps have been recorded since.
  * Group names match case-insensitively and by known executable alias, history saved under any
  * name of a group is that group's, and answers use canonical names.
  */
