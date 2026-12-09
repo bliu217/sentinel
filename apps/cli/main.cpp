@@ -4,6 +4,8 @@
 #include "sentinel/storage/sqlite_store.h"
 #include "sentinel/text_encoding.h"
 
+#include <nlohmann/json.hpp>
+
 #include <chrono>
 #include <iostream>
 #include <filesystem>
@@ -20,6 +22,8 @@ namespace {
 
 // Windows allows a console close handler about five seconds before ending the process.
 constexpr DWORD CLOSE_STOP_WAIT_MILLISECONDS = 3000;
+// A reachable owner refused a query with a typed error; transport and usage failures exit with 1.
+constexpr int QUERY_REFUSED = 2;
 
 // Manual-reset events that are never closed, so a handler thread can wait on them until process exit.
 HANDLE g_stopRequested = nullptr;
@@ -67,6 +71,7 @@ void printUsage() {
     std::cerr << "Usage:\n"
               << "  sentinel start [--max-db-size-mib N]\n"
               << "  sentinel status\n"
+              << "  sentinel query METHOD [--params JSON]\n"
               << "  sentinel archive create SLUG --name NAME\n"
               << "  sentinel archive add SLUG --from UTC --to UTC [--app EXE]... "
                  "[--events cpu,memory,collection-lag] [--include-samples]\n";
@@ -163,6 +168,26 @@ void printUsage() {
     return 0;
 }
 
+/** Print the owner's raw response; a typed error exits with QUERY_REFUSED, a transport failure with 1. */
+[[nodiscard]] int queryCommand(const std::string& method, const nlohmann::json& params) {
+    const sentinel::monitoring::Response response = sentinel::monitoring::MonitoringClient().request(method, params);
+    std::cout << response.raw << '\n';
+    return response.error ? QUERY_REFUSED : 0;
+}
+
+[[nodiscard]] int queryCommand(int argc, char* argv[]) {
+    if (argc != 3 && (argc != 5 || std::string_view(argv[3]) != "--params")) {
+        printUsage(); return 1;
+    }
+    nlohmann::json params = nlohmann::json::object();
+    if (argc == 5) {
+        params = nlohmann::json::parse(
+            sentinel::text::toUtf8(sentinel::text::fromAnsiCodePage(argv[4])), nullptr, false);
+        if (params.is_discarded()) throw std::invalid_argument("--params must be JSON");
+    }
+    return queryCommand(argv[2], params);
+}
+
 [[nodiscard]] int startCommand(int argc, char* argv[]) {
     sentinel::MonitoringConfig config;
     if (argc != 2) {
@@ -198,9 +223,10 @@ int main(int argc, char* argv[]) {
             return startCommand(argc, argv);
         }
         if (argc == 2 && std::string_view(argv[1]) == "status") {
-            std::cout << sentinel::monitoring::serializeStatus(
-                sentinel::monitoring::MonitoringClient().read()) << '\n';
-            return 0;
+            return queryCommand("status", nlohmann::json::object());
+        }
+        if (argc >= 2 && std::string_view(argv[1]) == "query") {
+            return queryCommand(argc, argv);
         }
         if (argc >= 2 && std::string_view(argv[1]) == "archive") {
             return archiveCommand(argc, argv);

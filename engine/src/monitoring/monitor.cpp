@@ -215,7 +215,21 @@ struct Monitor::Impl {
         const std::lock_guard lock(statusMutex);
         status.snapshot = SavedSnapshot{status.ownerId, pending->generation, ++sequence,
             toMilliseconds(pending->utc), pending->system, pending->processes};
+        // A pass replayed from an earlier generation cannot reopen an episode in this one.
+        if (pending->generation == status.generation) trackEpisodes(pending->anomalies, pending->utc);
         pending.reset();
+    }
+
+    void trackEpisodes(const std::vector<attribution::AnomalyEvent>& anomalies, UtcClock::time_point tickUtc) {
+        std::vector<EpisodeInProgress>& episodes = status.episodesInProgress;
+        for (const attribution::AnomalyEvent& anomaly : anomalies) {
+            const detection::DetectionEvent& event = anomaly.detection;
+            if (event.state == detection::EventState::Occurred) continue;
+            std::erase_if(episodes, [&](const EpisodeInProgress& episode) { return episode.type == event.type; });
+            if (event.state == detection::EventState::Started) {
+                episodes.push_back({event.type, toMilliseconds(event.occurredAtUtc.value_or(tickUtc)), event.value});
+            }
+        }
     }
 
     [[nodiscard]] bool savePending() {
@@ -316,6 +330,7 @@ struct Monitor::Impl {
                         const std::lock_guard lock(statusMutex);
                         ++status.health.recoveryAttempts;
                         ++status.generation;
+                        status.episodesInProgress.clear();
                         status.health.nextRecoveryUtcMs.reset();
                         status.health.system = {};
                         status.health.processes = {};

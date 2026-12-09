@@ -96,6 +96,63 @@ public:
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
 }
 
+[[nodiscard]] std::wstring currentUserSid() {
+    HANDLE token{};
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) throw std::runtime_error("No token");
+    DWORD size{};
+    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+    std::vector<std::byte> user(size);
+    const BOOL hasUser = GetTokenInformation(token, TokenUser, user.data(), size, &size);
+    CloseHandle(token);
+    LPWSTR text{};
+    if (!hasUser || !ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid, &text)) {
+        throw std::runtime_error("No user SID");
+    }
+    std::wstring sid(text);
+    LocalFree(text);
+    return sid;
+}
+
+/** A hand-written owner endpoint that answers one request with a fixed response. */
+class ScriptedOwner {
+public:
+    ScriptedOwner(const std::wstring& channel, std::string response)
+        : name_(L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel),
+          pipe_(CreateNamedPipeW(name_.c_str(),
+              PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 0, 0, 0, nullptr)),
+          server_([this, response = std::move(response)] { serve(response); }) {}
+    ~ScriptedOwner() {
+        // Release a server still waiting because the client never connected.
+        const HANDLE unblock = CreateFileW(name_.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (unblock != INVALID_HANDLE_VALUE) CloseHandle(unblock);
+        server_.join();
+        CloseHandle(pipe_);
+    }
+    ScriptedOwner(const ScriptedOwner&) = delete;
+    ScriptedOwner& operator=(const ScriptedOwner&) = delete;
+    /** The request as the client sent it; valid after the client has its response. */
+    [[nodiscard]] const std::string& request() const { return request_; }
+private:
+    void serve(const std::string& response) {
+        if (!ConnectNamedPipe(pipe_, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) return;
+        std::uint32_t size{};
+        DWORD transferred{};
+        if (!ReadFile(pipe_, &size, sizeof(size), &transferred, nullptr)) return;
+        request_.resize(size);
+        if (!ReadFile(pipe_, request_.data(), size, &transferred, nullptr)) return;
+        size = static_cast<std::uint32_t>(response.size());
+        WriteFile(pipe_, &size, sizeof(size), &transferred, nullptr);
+        WriteFile(pipe_, response.data(), size, &transferred, nullptr);
+        std::byte acknowledgement{};
+        static_cast<void>(ReadFile(pipe_, &acknowledgement, 1, &transferred, nullptr));
+        DisconnectNamedPipe(pipe_);
+    }
+    std::wstring name_;
+    HANDLE pipe_;
+    std::string request_;
+    std::thread server_;
+};
+
 class MonitoringTest : public testing::Test {
 protected:
     inline static std::atomic<unsigned> nextId{0};
@@ -156,6 +213,240 @@ TEST_F(MonitoringTest, ClientReadsOnlySavedPassAndKeepsIndependentCopies) {
     first.snapshot->system->cpuUsagePercent = 0;
     EXPECT_DOUBLE_EQ(client.readAsync().get().snapshot->system->cpuUsagePercent, 42);
     EXPECT_THROW(MonitoringOwner duplicate([&] { return monitor.read(); }, channel), std::runtime_error);
+}
+
+TEST_F(MonitoringTest, StatusRequestReturnsHealthSnapshotAndDiagnosticsWithEnumsAsNames) {
+    pass.processes.report.operation = sentinel::telemetry::CollectionOperation::ReadProcessList;
+    pass.processes.report.errorCode = ERROR_ACCESS_DENIED;
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    MonitoringOwner owner([&] { return monitor.read(); }, channel);
+    monitor.poll();
+
+    const Response response = MonitoringClient(channel).request("status");
+    ASSERT_FALSE(response.error);
+    ASSERT_TRUE(response.result);
+    const auto envelope = nlohmann::json::parse(response.raw);
+    EXPECT_EQ(envelope.at("protocol"), 2);
+    EXPECT_FALSE(envelope.contains("error"));
+    const nlohmann::json& status = *response.result;
+    EXPECT_EQ(status.at("health").at("state"), "Operating");
+    EXPECT_EQ(status.at("health").at("system").at("availability"), "Available");
+    EXPECT_EQ(status.at("health").at("system").at("operation"), "None");
+    EXPECT_EQ(status.at("health").at("processes").at("availability"), "Unavailable");
+    EXPECT_EQ(status.at("health").at("processes").at("operation"), "ReadProcessList");
+    EXPECT_EQ(status.at("health").at("processes").at("errorCode").get<DWORD>(), ERROR_ACCESS_DENIED);
+    EXPECT_EQ(status.at("snapshot").at("system").at("cpuUsagePercent"), 42);
+    EXPECT_EQ(status.at("snapshot").at("sequence"), 1);
+    EXPECT_TRUE(std::any_of(status.at("diagnostics").begin(), status.at("diagnostics").end(),
+        [](const nlohmann::json& item) { return item.at("operation") == "NtQuerySystemInformation"; }));
+
+    const MonitoringStatus typed = MonitoringClient(channel).readAsync().get();
+    EXPECT_EQ(typed.health.processes.report.operation, sentinel::telemetry::CollectionOperation::ReadProcessList);
+    EXPECT_EQ(typed.ownerId, status.at("ownerId").get<std::string>());
+    EXPECT_EQ(MonitoringClient(channel).requestAsync("status").get().result->at("ownerId").get<std::string>(), typed.ownerId);
+}
+
+TEST_F(MonitoringTest, ReachableOwnerRefusesUnknownMethodsAndMalformedParamsWithTypedErrors) {
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    MonitoringOwner owner([&] { return monitor.read(); }, channel);
+    monitor.poll();
+    const MonitoringClient client(channel);
+
+    const Response unknown = client.request("statuses");
+    ASSERT_TRUE(unknown.error);
+    EXPECT_FALSE(unknown.result);
+    EXPECT_EQ(unknown.error->kind, ErrorKind::UnknownMethod);
+    EXPECT_EQ(nlohmann::json::parse(unknown.raw).at("error").at("kind"), "UnknownMethod");
+
+    for (const nlohmann::json& params : {nlohmann::json::array({1}), nlohmann::json("all"),
+            nlohmann::json{{"limit", 5}}}) {
+        const Response malformed = client.request("status", params);
+        ASSERT_TRUE(malformed.error) << params.dump();
+        EXPECT_EQ(malformed.error->kind, ErrorKind::InvalidParams) << params.dump();
+        EXPECT_FALSE(malformed.error->message.empty());
+        EXPECT_EQ(nlohmann::json::parse(malformed.raw).at("error").at("kind"), "InvalidParams");
+    }
+    // A refused request leaves the owner serving the next one.
+    EXPECT_EQ(client.read().snapshot->sequence, 1u);
+}
+
+TEST_F(MonitoringTest, StatusOverTheResponseLimitIsRefusedAsTooLarge) {
+    // Twenty selected groups with 250,000-character names make a status of about 5 MB.
+    pass.processes.sample.emplace();
+    for (std::uint32_t index = 0; index < 20; ++index) {
+        const bool isBusy = index < 10;
+        pass.processes.sample->processes.push_back({.identity = {100 + index, 1},
+            .imageName = std::wstring(250'000, static_cast<wchar_t>(L'a' + index)) + L".exe",
+            .cpuUsagePercent = isBusy ? 5.0 + index : 0.0, .workingSetBytes = isBusy ? 1 : 1000u + index});
+    }
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    MonitoringOwner owner([&] { return monitor.read(); }, channel);
+    monitor.poll();
+    ASSERT_EQ(monitor.read().snapshot->processes->groups.size(), 20u);
+
+    const Response response = MonitoringClient(channel).request("status");
+    ASSERT_TRUE(response.error);
+    EXPECT_EQ(response.error->kind, ErrorKind::TooLarge);
+    EXPECT_LT(response.raw.size(), 1024u);
+    EXPECT_THROW(static_cast<void>(MonitoringClient(channel).read()), RequestError);
+}
+
+TEST_F(MonitoringTest, OwnerRefusesAnOversizedRequestAsTooLargeWithoutReadingIt) {
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    MonitoringOwner owner([&] { return monitor.read(); }, channel);
+    monitor.poll();
+    // The shared client refuses oversized params before sending, so announce one by hand.
+    EXPECT_THROW(static_cast<void>(MonitoringClient(channel).request("status",
+        {{"padding", std::string(70'000, 'x')}})), std::invalid_argument);
+    const std::wstring name = L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel;
+    const HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    ASSERT_NE(pipe, INVALID_HANDLE_VALUE);
+    std::uint32_t size = 64 * 1024 + 1;
+    DWORD transferred{};
+    ASSERT_TRUE(WriteFile(pipe, &size, sizeof(size), &transferred, nullptr));
+    size = 0;
+    ASSERT_TRUE(ReadFile(pipe, &size, sizeof(size), &transferred, nullptr));
+    ASSERT_GT(size, 0u);
+    std::string response(size, '\0');
+    ASSERT_TRUE(ReadFile(pipe, response.data(), size, &transferred, nullptr));
+    const std::byte acknowledgement{};
+    static_cast<void>(WriteFile(pipe, &acknowledgement, 1, &transferred, nullptr));
+    CloseHandle(pipe);
+    const auto refusal = nlohmann::json::parse(response);
+    EXPECT_EQ(refusal.at("protocol"), 2);
+    EXPECT_EQ(refusal.at("error").at("kind"), "TooLarge");
+    EXPECT_FALSE(refusal.at("error").at("message").get<std::string>().empty());
+    // The refusal leaves the owner serving the next request.
+    EXPECT_EQ(MonitoringClient(channel).read().snapshot->sequence, 1u);
+}
+
+TEST_F(MonitoringTest, UnreachableOwnerIsAConnectionErrorNeverATypedError) {
+    const MonitoringClient client(channel);
+    EXPECT_THROW(static_cast<void>(client.request("status")), ConnectionError);
+    EXPECT_THROW(static_cast<void>(client.request("statuses")), ConnectionError);
+    EXPECT_THROW(static_cast<void>(client.requestAsync("status").get()), ConnectionError);
+    EXPECT_THROW(static_cast<void>(client.read()), ConnectionError);
+}
+
+TEST_F(MonitoringTest, ClientSendsOneVersionedRequestAndIgnoresUnknownResponseFields) {
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    monitor.poll();
+    nlohmann::json status;
+    {
+        // Capture a real status result, then answer from a scripted owner with fields this client predates.
+        MonitoringOwner owner([&] { return monitor.read(); }, channel);
+        status = *MonitoringClient(channel).request("status").result;
+    }
+    status["futureSummary"] = {{"anything", 1}};
+    status["health"]["futureHealth"] = "Degraded";
+    status["snapshot"]["system"]["futureMetric"] = 7;
+    const nlohmann::json response{{"protocol", 2}, {"result", status}, {"elapsedMs", 3}};
+    {
+        ScriptedOwner scripted(channel, response.dump());
+        const MonitoringStatus read = MonitoringClient(channel).read();
+        EXPECT_EQ(read.ownerId, status.at("ownerId").get<std::string>());
+        EXPECT_EQ(read.health.state, MonitoringState::Operating);
+        EXPECT_DOUBLE_EQ(read.snapshot->system->cpuUsagePercent, 42);
+        const nlohmann::json request = nlohmann::json::parse(scripted.request());
+        EXPECT_EQ(request, (nlohmann::json{{"protocol", 2}, {"method", "status"}, {"params", nlohmann::json::object()}}));
+    }
+    const nlohmann::json refusal{{"protocol", 2}, {"error", {{"kind", "Unavailable"}, {"message", "History is busy"},
+        {"reason", "Timeout"}, {"retryAfterMs", 50}}}};
+    {
+        ScriptedOwner scripted(channel, refusal.dump());
+        const Response refused = MonitoringClient(channel).request("anything", {{"from", 0}});
+        ASSERT_TRUE(refused.error);
+        EXPECT_EQ(refused.error->kind, ErrorKind::Unavailable);
+        EXPECT_EQ(refused.error->kindName, "Unavailable");
+        EXPECT_EQ(refused.error->reason, "Timeout");
+        EXPECT_EQ(refused.raw, refusal.dump());
+        EXPECT_EQ(nlohmann::json::parse(scripted.request()).at("params"), (nlohmann::json{{"from", 0}}));
+    }
+    {
+        ScriptedOwner scripted(channel, refusal.dump());
+        try {
+            static_cast<void>(MonitoringClient(channel).read());
+            ADD_FAILURE() << "A refused status must throw";
+        } catch (const RequestError& error) {
+            EXPECT_EQ(error.error().kind, ErrorKind::Unavailable);
+        }
+    }
+}
+
+TEST_F(MonitoringTest, ErrorKindAddedByANewerOwnerIsStillATypedErrorNotAConnectionError) {
+    const nlohmann::json refusal{{"protocol", 2}, {"error", {{"kind", "RateLimited"},
+        {"message", "Too many requests"}, {"retryAfterMs", 50}}}};
+    {
+        ScriptedOwner scripted(channel, refusal.dump());
+        const Response refused = MonitoringClient(channel).request("status");
+        ASSERT_TRUE(refused.error);
+        EXPECT_FALSE(refused.result);
+        EXPECT_EQ(refused.error->kind, ErrorKind::Unrecognized);
+        EXPECT_EQ(refused.error->kindName, "RateLimited");
+        EXPECT_EQ(refused.error->message, "Too many requests");
+        EXPECT_EQ(refused.raw, refusal.dump());
+    }
+    {
+        ScriptedOwner scripted(channel, refusal.dump());
+        try {
+            static_cast<void>(MonitoringClient(channel).read());
+            ADD_FAILURE() << "A refused status must throw";
+        } catch (const RequestError& error) {
+            EXPECT_EQ(error.error().kind, ErrorKind::Unrecognized);
+            EXPECT_EQ(error.error().kindName, "RateLimited");
+        }
+    }
+}
+
+TEST_F(MonitoringTest, StatusListsEpisodesInProgressUntilANewGenerationBegins) {
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    MonitoringOwner owner([&] { return monitor.read(); }, channel);
+    const MonitoringClient client(channel);
+    const auto collectAt = [&](int second, double cpu) {
+        now = std::chrono::steady_clock::time_point{std::chrono::seconds(second)};
+        pass.system.sample->timestamp = now;
+        pass.system.sample->utcTimestamp = std::chrono::system_clock::time_point{std::chrono::seconds(second)};
+        pass.system.sample->cpuUsagePercent = cpu;
+        monitor.poll();
+    };
+    collectAt(0, 10);
+    collectAt(1, 95);
+    collectAt(2, 97);
+    EXPECT_TRUE(client.read().episodesInProgress.empty()); // Two high samples do not confirm an episode.
+    collectAt(3, 99);
+    const MonitoringStatus confirmed = client.read();
+    ASSERT_EQ(confirmed.episodesInProgress.size(), 1u);
+    EXPECT_EQ(confirmed.episodesInProgress[0].type, sentinel::detection::EventType::HighCpu);
+    EXPECT_EQ(confirmed.episodesInProgress[0].startedUtcMs, 1000);
+    EXPECT_DOUBLE_EQ(confirmed.episodesInProgress[0].valueAtStart, 95);
+    const nlohmann::json listed = client.request("status").result->at("episodesInProgress");
+    EXPECT_EQ(listed, nlohmann::json::parse(R"([{"type":"HighCpu","startedUtcMs":1000,"valueAtStart":95.0}])"));
+
+    hasWriteFailure = true;
+    collectAt(4, 99);
+    ASSERT_EQ(client.read().health.state, MonitoringState::Recovering);
+    hasWriteFailure = false;
+    collectAt(5, 99); // Still high, but the recovered generation has not confirmed anything.
+    const MonitoringStatus recovered = client.read();
+    ASSERT_EQ(recovered.health.state, MonitoringState::Operating);
+    EXPECT_EQ(recovered.generation, 2u);
+    EXPECT_TRUE(recovered.episodesInProgress.empty());
+    EXPECT_EQ(client.request("status").result->at("episodesInProgress"), nlohmann::json::array());
+    for (const auto& tick : saved) {
+        for (const auto& event : tick.anomalies) {
+            EXPECT_NE(event.detection.state, sentinel::detection::EventState::Stopped) << "No episode ending is invented";
+        }
+    }
+
+    collectAt(6, 99);
+    collectAt(7, 99);
+    const MonitoringStatus restarted = client.read();
+    ASSERT_EQ(restarted.episodesInProgress.size(), 1u);
+    EXPECT_EQ(restarted.episodesInProgress[0].startedUtcMs, 5000);
+    collectAt(8, 10);
+    collectAt(9, 10);
+    collectAt(10, 10);
+    EXPECT_TRUE(client.read().episodesInProgress.empty()); // A confirmed stop ends the episode.
 }
 
 TEST_F(MonitoringTest, SourceWarmupFailureAndRecoveryRemainDistinctFromSavedData) {
@@ -848,7 +1139,8 @@ TEST_F(MonitoringTest, StatusReportsMeasuredMembersOfEachProcessGroup) {
     ASSERT_EQ(command.wait(), 0u);
     std::ifstream printed(output);
     const auto json = nlohmann::json::parse(printed);
-    const auto& group = json.at("snapshot").at("processes").at("groups").at(0);
+    EXPECT_EQ(json.at("protocol"), 2);
+    const auto& group = json.at("result").at("snapshot").at("processes").at("groups").at(0);
     EXPECT_EQ(group.at("name"), "Cursor");
     EXPECT_EQ(group.at("processCount"), 2);
     EXPECT_EQ(group.at("measuredProcessCount"), 1);
@@ -970,6 +1262,67 @@ TEST_F(MonitoringTest, ProductionCliEntryPointStopsCleanlyWhenItsConsoleCloses) 
         EXPECT_NE(contents.find("Monitoring stopped cooperatively"), std::string::npos) << contents;
         std::error_code ignored;
         std::filesystem::remove_all(dataDirectory, ignored);
+    }
+}
+
+TEST_F(MonitoringTest, ProductionCliQueryAndStatusPrintTheVersionTwoStatus) {
+    try {
+        static_cast<void>(MonitoringClient().read());
+        GTEST_SKIP() << "A monitoring owner already exists";
+    } catch (const ConnectionError&) {}
+    const SharedCliDataDirectory shared(directory);
+    const auto cli = [&](const std::wstring& arguments, const std::string& name) {
+        const auto output = directory / name;
+        ChildProcess command(L"cmd.exe /d /c \"" + quote(executableDirectory() / "sentinel_test_cli.exe") + L" " +
+            arguments + L" > " + quote(output) + L"\"");
+        const DWORD code = command.wait();
+        return std::pair{code, fileContents(output)};
+    };
+    const auto [unreachableCode, unreachable] = cli(L"query status", "unreachable.json");
+    EXPECT_EQ(unreachableCode, 1u);
+    EXPECT_TRUE(unreachable.empty()) << unreachable;
+    {
+        ChildProcess owner(quote(executableDirectory() / "sentinel_test_cli.exe") + L" start", true);
+        std::optional<MonitoringStatus> status;
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            try { status = MonitoringClient().read(); if (status->snapshot) break; }
+            catch (const ConnectionError&) {}
+            std::this_thread::sleep_for(10ms);
+        }
+        ASSERT_TRUE(status);
+        ASSERT_TRUE(status->snapshot);
+
+        for (const auto& [arguments, name] : {std::pair{L"query status", "query.json"},
+                std::pair{L"query status --params {}", "query-params.json"}, std::pair{L"status", "status.json"}}) {
+            const auto [code, printed] = cli(arguments, name);
+            ASSERT_EQ(code, 0u) << printed;
+            const auto json = nlohmann::json::parse(printed);
+            EXPECT_EQ(json.at("protocol"), 2);
+            const auto& result = json.at("result");
+            EXPECT_EQ(result.at("ownerId"), status->ownerId);
+            EXPECT_EQ(result.at("health").at("state"), "Operating");
+            EXPECT_TRUE(result.at("health").at("system").at("availability").is_string());
+            EXPECT_TRUE(result.at("health").at("processes").at("operation").is_string());
+            EXPECT_GE(result.at("snapshot").at("sequence").get<std::uint64_t>(), status->snapshot->sequence);
+            EXPECT_TRUE(result.at("diagnostics").is_array());
+            EXPECT_TRUE(result.at("episodesInProgress").is_array());
+        }
+
+        const auto [unknownCode, unknown] = cli(L"query statuses", "unknown.json");
+        EXPECT_EQ(unknownCode, 2u);
+        EXPECT_EQ(nlohmann::json::parse(unknown).at("error").at("kind"), "UnknownMethod");
+        const auto [invalidCode, invalid] = cli(L"query status --params [1]", "invalid.json");
+        EXPECT_EQ(invalidCode, 2u);
+        EXPECT_EQ(nlohmann::json::parse(invalid).at("error").at("kind"), "InvalidParams");
+        const auto [notJsonCode, notJson] = cli(L"query status --params not-json", "not-json.json");
+        EXPECT_EQ(notJsonCode, 1u);
+        EXPECT_TRUE(notJson.empty()) << notJson;
+
+        ChildProcess interrupt(quote(executableDirectory() / "sentinel_test_owner.exe") + L" --interrupt " +
+            std::to_wstring(owner.getId()));
+        EXPECT_EQ(interrupt.wait(), 0u);
+        EXPECT_EQ(owner.wait(), 0u);
     }
 }
 

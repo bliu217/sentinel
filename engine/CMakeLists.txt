@@ -23,7 +23,7 @@ if(WIN32)
 endif()
 
 # The reusable client has no SQLite/collector dependency.
-add_library(sentinel_client STATIC src/monitoring/status_codec.cpp src/monitoring/pipe_transport.cpp)
+add_library(sentinel_client STATIC src/monitoring/protocol.cpp src/monitoring/pipe_transport.cpp)
 target_include_directories(sentinel_client PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(sentinel_client PUBLIC sentinel_text nlohmann_json::nlohmann_json Advapi32)
 

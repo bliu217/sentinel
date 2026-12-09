@@ -1,5 +1,7 @@
 #include "sentinel/monitoring/client.h"
 
+#include "protocol.h"
+
 #include <windows.h>
 #include <sddl.h>
 
@@ -12,7 +14,6 @@ namespace {
 
 constexpr DWORD IO_TIMEOUT_MS = 2000;
 constexpr DWORD SERVER_COUNT = 4;
-constexpr std::uint32_t MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
 class Handle {
 public:
@@ -101,6 +102,31 @@ using LocalMemory = std::unique_ptr<void, LocalDeleter>;
     return true;
 }
 
+/** Write one length-prefixed message. */
+[[nodiscard]] bool writeMessage(HANDLE pipe, std::string message, HANDLE stop = nullptr) {
+    std::uint32_t size = static_cast<std::uint32_t>(message.size());
+    return transfer(pipe, &size, sizeof(size), true, stop) && transfer(pipe, message.data(), size, true, stop);
+}
+
+/** Read a length prefix; zero when absent or interrupted. */
+[[nodiscard]] std::uint32_t readSize(HANDLE pipe, HANDLE stop = nullptr) {
+    std::uint32_t size{};
+    return transfer(pipe, &size, sizeof(size), false, stop) ? size : 0;
+}
+
+/** Read a message body of `size` bytes; empty when interrupted. */
+[[nodiscard]] std::string readBody(HANDLE pipe, std::uint32_t size, HANDLE stop = nullptr) {
+    std::string message(size, '\0');
+    if (!transfer(pipe, message.data(), size, false, stop)) return {};
+    return message;
+}
+
+/** Read one length-prefixed message of at most `limit` bytes; empty when absent, oversized, or interrupted. */
+[[nodiscard]] std::string readMessage(HANDLE pipe, std::size_t limit) {
+    const std::uint32_t size = readSize(pipe);
+    return size == 0 || size > limit ? std::string{} : readBody(pipe, size);
+}
+
 [[nodiscard]] bool acceptClient(HANDLE pipe, HANDLE stop) {
     const Handle event = createEvent();
     OVERLAPPED operation{};
@@ -164,15 +190,19 @@ struct MonitoringOwner::Impl {
                     DisconnectNamedPipe(pipe);
                     continue;
                 }
-                std::string response = serializeStatus(read());
-                if (response.size() <= MAX_RESPONSE_BYTES) {
-                    std::uint32_t size = static_cast<std::uint32_t>(response.size());
-                    if (transfer(pipe, &size, sizeof(size), true, stop.get())) {
-                        if (transfer(pipe, response.data(), size, true, stop.get())) {
-                            std::byte acknowledgement{};
-                            static_cast<void>(transfer(pipe, &acknowledgement, 1, false, stop.get()));
-                        }
-                    }
+                const std::uint32_t size = readSize(pipe, stop.get());
+                std::string response;
+                if (size > detail::MAX_REQUEST_BYTES) {
+                    // Refused from its length prefix alone; the oversized body is never read.
+                    response = detail::refuseOversizedRequest();
+                } else if (size > 0) {
+                    const std::string request = readBody(pipe, size, stop.get());
+                    if (!request.empty()) response = detail::answerRequest(request, read);
+                }
+                if (!response.empty() && writeMessage(pipe, response, stop.get())) {
+                    // Wait until the client has read everything; disconnecting discards unread data.
+                    std::byte acknowledgement{};
+                    static_cast<void>(transfer(pipe, &acknowledgement, 1, false, stop.get()));
                 }
             } catch (const std::exception&) {
                 // A disconnected/broken reader must not stop collection or other readers.
@@ -188,7 +218,12 @@ MonitoringOwner::~MonitoringOwner() = default;
 
 MonitoringClient::MonitoringClient(std::wstring channel) : channel_(std::move(channel)) {}
 
-MonitoringStatus MonitoringClient::read() const {
+RequestError::RequestError(ProtocolError error)
+    : std::runtime_error(error.message), error_(std::move(error)) {}
+
+Response MonitoringClient::request(const std::string& method, const nlohmann::json& params) const {
+    const std::string request = detail::encodeRequest(method, params);
+    if (request.size() > detail::MAX_REQUEST_BYTES) throw std::invalid_argument("Request parameters are too large");
     const std::wstring name = L"\\\\.\\pipe\\" + getEndpoint(channel_);
     const ULONGLONG deadline = GetTickCount64() + IO_TIMEOUT_MS;
     Handle pipe;
@@ -206,16 +241,26 @@ MonitoringStatus MonitoringClient::read() const {
     if (!process.isValid() || getUserSid(process.get()) != getUserSid()) {
         throw ConnectionError("Monitoring endpoint does not belong to the current Windows user");
     }
-    std::uint32_t size{};
-    if (!transfer(pipe.get(), &size, sizeof(size), false) || size == 0 || size > MAX_RESPONSE_BYTES) {
-        throw ConnectionError("Invalid or interrupted monitoring response");
-    }
-    std::string response(size, '\0');
-    if (!transfer(pipe.get(), response.data(), size, false)) throw ConnectionError("Monitoring response timed out or disconnected");
+    if (!writeMessage(pipe.get(), request)) throw ConnectionError("Monitoring request timed out or disconnected");
+    std::string response = readMessage(pipe.get(), detail::MAX_RESPONSE_BYTES);
+    if (response.empty()) throw ConnectionError("Invalid or interrupted monitoring response");
     std::byte acknowledgement{};
     static_cast<void>(transfer(pipe.get(), &acknowledgement, 1, true));
-    try { return deserializeStatus(response); }
+    try { return detail::decodeResponse(std::move(response)); }
     catch (const std::exception& error) { throw ConnectionError(std::string("Invalid monitoring response: ") + error.what()); }
+}
+
+std::future<Response> MonitoringClient::requestAsync(std::string method, nlohmann::json params) const {
+    return std::async(std::launch::async, [client = *this, method = std::move(method), params = std::move(params)] {
+        return client.request(method, params);
+    });
+}
+
+MonitoringStatus MonitoringClient::read() const {
+    Response response = request("status");
+    if (response.error) throw RequestError(std::move(*response.error));
+    try { return detail::decodeStatus(*response.result); }
+    catch (const std::exception& error) { throw ConnectionError(std::string("Invalid monitoring status: ") + error.what()); }
 }
 
 std::future<MonitoringStatus> MonitoringClient::readAsync() const {
