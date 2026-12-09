@@ -239,6 +239,24 @@ protected:
                 .memoryUsedBytes = 73, .memoryAvailableBytes = 27, .utcTimestamp = utc}, std::nullopt, {event});
         }
     }
+    /** One tick saved at `utcMs`, with a system sample unless `cpuUsagePercent` is absent. */
+    struct SavedSystemTick {
+        std::int64_t utcMs{};
+        std::optional<double> cpuUsagePercent;
+        std::uint64_t memoryUsedBytes{};
+    };
+    static void saveSystemTicks(const std::filesystem::path& database, const std::vector<SavedSystemTick>& ticks) {
+        sentinel::storage::SQLiteStore store(database);
+        for (const SavedSystemTick& tick : ticks) {
+            const std::chrono::system_clock::time_point utc{std::chrono::milliseconds(tick.utcMs)};
+            std::optional<sentinel::telemetry::SystemSample> system;
+            if (tick.cpuUsagePercent) {
+                system = sentinel::telemetry::SystemSample{.cpuUsagePercent = *tick.cpuUsagePercent,
+                    .memoryUsedBytes = tick.memoryUsedBytes, .memoryAvailableBytes = 1000, .utcTimestamp = utc};
+            }
+            store.writeTick(utc, system, std::nullopt, {});
+        }
+    }
     /** Answer history methods from `history` beside the monitor's status. */
     [[nodiscard]] static MethodHandler historyMethods(const HistoryQueries& history) {
         return [&history](const std::string& method, const nlohmann::json& params) {
@@ -1665,7 +1683,7 @@ TEST_F(MonitoringTest, AnomaliesQueryPastItsTimeLimitIsUnavailableWithTimeoutWhi
         clockChanged.wait(lock, [&] { return isReleased; });
         return queryStart + 3s;
     };
-    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, std::move(historyInputs));
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s, std::move(historyInputs));
     MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
     monitor.poll();
     ASSERT_EQ(monitor.read().health.state, MonitoringState::Operating);
@@ -1714,7 +1732,7 @@ TEST_F(MonitoringTest, AnomaliesQueryOnALockedDatabaseTimesOutWithinItsLimitNotT
     Monitor monitor({}, directory / "diagnostics.log", inputs());
     detail::HistoryInputs historyInputs;
     historyInputs.timeLimit = 300ms;
-    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, std::move(historyInputs));
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s, std::move(historyInputs));
     MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
 
     const auto started = std::chrono::steady_clock::now();
@@ -1894,6 +1912,30 @@ TEST_F(MonitoringTest, AnomaliesQueryRefusesMalformedParamsWithInvalidParams) {
     // An owner without history still refuses the method as unknown.
     MonitoringOwner plain([&] { return monitor.read(); }, channel + L"-plain");
     EXPECT_EQ(MonitoringClient(channel + L"-plain").request("anomalies", range).error->kind, ErrorKind::UnknownMethod);
+}
+
+TEST_F(MonitoringTest, SystemSeriesQueryReturnsCpuAndMemoryMinimumAverageAndMaximumPerBucketWithMonitoringState) {
+    const auto database = directory / "sentinel.db";
+    // Two 3-second buckets from 10 s; ticks outside [10 s, 16 s) belong to neither.
+    saveSystemTicks(database, {{9'000, 99, 9999}, {10'000, 10, 100}, {11'000, 20, 300}, {12'000, 60, 200},
+        {13'000, 30, 400}, {14'500, 50, 800}, {16'000, 99, 9999}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    monitor.poll();
+
+    const Response response = MonitoringClient(channel).request("systemSeries",
+        {{"from", 10'000}, {"to", 16'000}, {"bucket", 3'000}});
+    ASSERT_FALSE(response.error) << response.raw;
+    EXPECT_EQ(*response.result, nlohmann::json::parse(R"({
+        "monitoringState": "Operating",
+        "buckets": [
+            {"startUtcMs": 10000, "endUtcMs": 13000, "tickCount": 3, "expectedTickCount": 3,
+             "cpuUsagePercent": {"min": 10.0, "avg": 30.0, "max": 60.0},
+             "memoryUsedBytes": {"min": 100, "avg": 200.0, "max": 300}},
+            {"startUtcMs": 13000, "endUtcMs": 16000, "tickCount": 2, "expectedTickCount": 3,
+             "cpuUsagePercent": {"min": 30.0, "avg": 40.0, "max": 50.0},
+             "memoryUsedBytes": {"min": 400, "avg": 600.0, "max": 800}}]})"));
 }
 
 }  // namespace

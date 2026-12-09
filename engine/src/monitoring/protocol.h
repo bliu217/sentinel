@@ -26,6 +26,8 @@ inline constexpr std::chrono::milliseconds HISTORY_TIME_LIMIT{2000};
 inline constexpr std::chrono::milliseconds ANSWER_WAIT = HISTORY_TIME_LIMIT + std::chrono::milliseconds{3000};
 /** The most anomalies in one history page. */
 inline constexpr std::int64_t HISTORY_PAGE_SIZE = 200;
+/** The most buckets in one series; a request for more is `InvalidParams`. */
+inline constexpr std::int64_t HISTORY_MAX_BUCKETS = 1000;
 
 [[nodiscard]] std::string encodeRequest(const std::string& method, const nlohmann::json& params);
 

@@ -730,6 +730,31 @@ std::vector<StoredAnomaly> SQLiteReader::readAnomalies(const AnomalyQuery& query
     return readStoredAnomalies(db_, query);
 }
 
+std::vector<SystemBucket> SQLiteReader::readSystemSeries(const SystemSeriesQuery& query) const {
+    // Aggregated in SQLite over the time index, so a long range never loads its ticks.
+    // MIN, AVG, and MAX skip ticks without a system sample, whose measurements are NULL.
+    Statement buckets(db_, "SELECT (utc_ms-?1)/?3 AS bucket,COUNT(*),COUNT(cpu_percent),"
+        "MIN(cpu_percent),AVG(cpu_percent),MAX(cpu_percent),"
+        "MIN(memory_used_bytes),AVG(memory_used_bytes),MAX(memory_used_bytes) "
+        "FROM ticks WHERE utc_ms>=?1 AND utc_ms<?2 GROUP BY bucket ORDER BY bucket");
+    buckets.bind(1, query.fromUtcMilliseconds);
+    buckets.bind(2, query.toUtcMilliseconds);
+    buckets.bind(3, query.bucketMilliseconds);
+    std::vector<SystemBucket> output;
+    while (buckets.stepRow()) {
+        sqlite3_stmt* row = buckets.get();
+        SystemBucket& bucket = output.emplace_back();
+        bucket.index = sqlite3_column_int64(row, 0);
+        bucket.tickCount = sqlite3_column_int64(row, 1);
+        if (sqlite3_column_int64(row, 2) == 0) continue;
+        bucket.cpuUsagePercent = Statistics<double>{sqlite3_column_double(row, 3), sqlite3_column_double(row, 4),
+            sqlite3_column_double(row, 5)};
+        bucket.memoryUsedBytes = Statistics<std::int64_t>{sqlite3_column_int64(row, 6),
+            sqlite3_column_double(row, 7), sqlite3_column_int64(row, 8)};
+    }
+    return output;
+}
+
 
 void RetentionManager::apply(Clock::time_point now) {
     store_.pruneBefore(now - retentionPeriod_);
