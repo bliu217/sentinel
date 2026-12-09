@@ -108,13 +108,23 @@ using LocalMemory = std::unique_ptr<void, LocalDeleter>;
     return transfer(pipe, &size, sizeof(size), true, stop) && transfer(pipe, message.data(), size, true, stop);
 }
 
-/** Read one length-prefixed message of at most `limit` bytes; empty when absent, oversized, or interrupted. */
-[[nodiscard]] std::string readMessage(HANDLE pipe, std::size_t limit, HANDLE stop = nullptr) {
+/** Read a length prefix; zero when absent or interrupted. */
+[[nodiscard]] std::uint32_t readSize(HANDLE pipe, HANDLE stop = nullptr) {
     std::uint32_t size{};
-    if (!transfer(pipe, &size, sizeof(size), false, stop) || size == 0 || size > limit) return {};
+    return transfer(pipe, &size, sizeof(size), false, stop) ? size : 0;
+}
+
+/** Read a message body of `size` bytes; empty when interrupted. */
+[[nodiscard]] std::string readBody(HANDLE pipe, std::uint32_t size, HANDLE stop = nullptr) {
     std::string message(size, '\0');
     if (!transfer(pipe, message.data(), size, false, stop)) return {};
     return message;
+}
+
+/** Read one length-prefixed message of at most `limit` bytes; empty when absent, oversized, or interrupted. */
+[[nodiscard]] std::string readMessage(HANDLE pipe, std::size_t limit) {
+    const std::uint32_t size = readSize(pipe);
+    return size == 0 || size > limit ? std::string{} : readBody(pipe, size);
 }
 
 [[nodiscard]] bool acceptClient(HANDLE pipe, HANDLE stop) {
@@ -180,8 +190,16 @@ struct MonitoringOwner::Impl {
                     DisconnectNamedPipe(pipe);
                     continue;
                 }
-                const std::string request = readMessage(pipe, detail::MAX_REQUEST_BYTES, stop.get());
-                if (!request.empty() && writeMessage(pipe, detail::answerRequest(request, read), stop.get())) {
+                const std::uint32_t size = readSize(pipe, stop.get());
+                std::string response;
+                if (size > detail::MAX_REQUEST_BYTES) {
+                    // Refused from its length prefix alone; the oversized body is never read.
+                    response = detail::refuseOversizedRequest();
+                } else if (size > 0) {
+                    const std::string request = readBody(pipe, size, stop.get());
+                    if (!request.empty()) response = detail::answerRequest(request, read);
+                }
+                if (!response.empty() && writeMessage(pipe, response, stop.get())) {
                     // Wait until the client has read everything; disconnecting discards unread data.
                     std::byte acknowledgement{};
                     static_cast<void>(transfer(pipe, &acknowledgement, 1, false, stop.get()));

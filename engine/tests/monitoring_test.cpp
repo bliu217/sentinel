@@ -291,6 +291,35 @@ TEST_F(MonitoringTest, StatusOverTheResponseLimitIsRefusedAsTooLarge) {
     EXPECT_THROW(static_cast<void>(MonitoringClient(channel).read()), RequestError);
 }
 
+TEST_F(MonitoringTest, OwnerRefusesAnOversizedRequestAsTooLargeWithoutReadingIt) {
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    MonitoringOwner owner([&] { return monitor.read(); }, channel);
+    monitor.poll();
+    // The shared client refuses oversized params before sending, so announce one by hand.
+    EXPECT_THROW(static_cast<void>(MonitoringClient(channel).request("status",
+        {{"padding", std::string(70'000, 'x')}})), std::invalid_argument);
+    const std::wstring name = L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel;
+    const HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    ASSERT_NE(pipe, INVALID_HANDLE_VALUE);
+    std::uint32_t size = 64 * 1024 + 1;
+    DWORD transferred{};
+    ASSERT_TRUE(WriteFile(pipe, &size, sizeof(size), &transferred, nullptr));
+    size = 0;
+    ASSERT_TRUE(ReadFile(pipe, &size, sizeof(size), &transferred, nullptr));
+    ASSERT_GT(size, 0u);
+    std::string response(size, '\0');
+    ASSERT_TRUE(ReadFile(pipe, response.data(), size, &transferred, nullptr));
+    const std::byte acknowledgement{};
+    static_cast<void>(WriteFile(pipe, &acknowledgement, 1, &transferred, nullptr));
+    CloseHandle(pipe);
+    const auto refusal = nlohmann::json::parse(response);
+    EXPECT_EQ(refusal.at("protocol"), 2);
+    EXPECT_EQ(refusal.at("error").at("kind"), "TooLarge");
+    EXPECT_FALSE(refusal.at("error").at("message").get<std::string>().empty());
+    // The refusal leaves the owner serving the next request.
+    EXPECT_EQ(MonitoringClient(channel).read().snapshot->sequence, 1u);
+}
+
 TEST_F(MonitoringTest, UnreachableOwnerIsAConnectionErrorNeverATypedError) {
     const MonitoringClient client(channel);
     EXPECT_THROW(static_cast<void>(client.request("status")), ConnectionError);

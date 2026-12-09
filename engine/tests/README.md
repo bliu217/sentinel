@@ -48,10 +48,12 @@ Disable tests at configure time with `-DSENTINEL_BUILD_TESTS=OFF`.
 
 `monitoring_test.cpp` exercises the shared client over real same-user Windows named
 pipes using protocol 2: `status` with every enumerated value as its name, typed
-`UnknownMethod`, `InvalidParams`, and `TooLarge` errors, an unreachable owner as a
+`UnknownMethod`, `InvalidParams`, and `TooLarge` errors (an oversized response, and
+an oversized request refused from its length prefix), an unreachable owner as a
 connection error, anomaly episodes in progress and their clearing when recovery
 begins a new generation, and, against a scripted pipe endpoint, the exact request a
-client sends and a client ignoring unknown response fields. Controlled external collection, persistence, and clock inputs cover source
+client sends, a client ignoring unknown response fields, and an unrecognized error
+kind decoding as a typed error. Controlled external collection, persistence, and clock inputs cover source
 health, saved-only publication, stale snapshots, retry timing and exhaustion,
 budget replenishment, bounded diagnostics, log rotation/failure, concurrent reads,
 pipe access policy, and cooperative shutdown. A separate `sentinel_test_owner`

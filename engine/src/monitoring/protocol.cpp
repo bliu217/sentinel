@@ -230,6 +230,10 @@ std::string answerRequest(std::string_view text, const std::function<MonitoringS
     return response;
 }
 
+std::string refuseOversizedRequest() {
+    return refuse(ErrorKind::TooLarge, "The request exceeds " + std::to_string(MAX_REQUEST_BYTES) + " bytes");
+}
+
 Response decodeResponse(std::string raw) {
     const Json json = Json::parse(raw);
     if (json.at("protocol") != PROTOCOL_VERSION) throw std::runtime_error("Unsupported response protocol");
