@@ -11,6 +11,7 @@
 #include <charconv>
 #include <map>
 #include <set>
+#include <utility>
 
 namespace sentinel::monitoring {
 namespace {
@@ -183,8 +184,8 @@ struct UtcRange {
 }
 
 /** `range` split into buckets of the required `bucket` milliseconds, at most the series limit. */
-[[nodiscard]] storage::SystemSeriesQuery requireBuckets(const UtcRange& range, const Json& params) {
-    const storage::SystemSeriesQuery query{range.from, range.to, requirePositiveMillis(params, "bucket")};
+[[nodiscard]] storage::BucketedRangeQuery requireBuckets(const UtcRange& range, const Json& params) {
+    const storage::BucketedRangeQuery query{range.from, range.to, requirePositiveMillis(params, "bucket")};
     if (const std::int64_t count = query.bucketCount(); count > detail::HISTORY_MAX_BUCKETS) {
         refuseParams("The range holds " + std::to_string(count) + " buckets; at most "
             + std::to_string(detail::HISTORY_MAX_BUCKETS) + " are allowed, so choose a larger bucket");
@@ -204,11 +205,19 @@ template<class T>
     return (end - start) / sampleInterval;
 }
 
-[[nodiscard]] Json encodeBucket(const storage::SystemBucket& bucket, std::chrono::milliseconds sampleInterval) {
+/** A bucket's times and the ticks one per `sampleInterval` would have given it. */
+template<class Bucket>
+[[nodiscard]] Json encodeBucketTimes(const Bucket& bucket, std::chrono::milliseconds sampleInterval) {
     return {{"startUtcMs", detail::millis(bucket.start)}, {"endUtcMs", detail::millis(bucket.end)},
-        {"tickCount", bucket.tickCount}, {"expectedTickCount", expectedTicks(bucket.start, bucket.end, sampleInterval)},
-        {"cpuUsagePercent", encodeSummary(bucket.cpuUsagePercent)},
-        {"memoryUsedBytes", encodeSummary(bucket.memoryUsedBytes)}};
+        {"expectedTickCount", expectedTicks(bucket.start, bucket.end, sampleInterval)}};
+}
+
+[[nodiscard]] Json encodeBucket(const storage::SystemBucket& bucket, std::chrono::milliseconds sampleInterval) {
+    Json encoded = encodeBucketTimes(bucket, sampleInterval);
+    encoded["tickCount"] = bucket.tickCount;
+    encoded["cpuUsagePercent"] = encodeSummary(bucket.cpuUsagePercent);
+    encoded["memoryUsedBytes"] = encodeSummary(bucket.memoryUsedBytes);
+    return encoded;
 }
 
 /** A process group's statistics; `lowestCoverage` is null without ticks and when coverage is unknown. */
@@ -225,9 +234,8 @@ void encodeGroupStatistics(Json& encoded, const storage::ProcessGroupStatistics&
 
 [[nodiscard]] Json encodeGroupBucket(const storage::ProcessGroupBucket& bucket,
     std::chrono::milliseconds sampleInterval) {
-    Json encoded{{"startUtcMs", detail::millis(bucket.start)}, {"endUtcMs", detail::millis(bucket.end)}};
+    Json encoded = encodeBucketTimes(bucket, sampleInterval);
     encodeGroupStatistics(encoded, bucket.statistics);
-    encoded["expectedTickCount"] = expectedTicks(bucket.start, bucket.end, sampleInterval);
     return encoded;
 }
 
@@ -247,30 +255,21 @@ void encodeGroupStatistics(Json& encoded, const storage::ProcessGroupStatistics&
     return value->get<std::int64_t>();
 }
 
-/** A process group a caller asked for: the name to answer with, and the saved names it may have. */
-struct RequestedGroup {
-    std::wstring canonical;
-    std::vector<std::wstring> savedNames;
-};
-
 /**
- * The required, non-empty `groups`, each once: names that mean the same group, such as
- * `cursor.exe` and `Cursor`, are one group.
+ * The canonical names of the required `groups`, from one to the series limit of names, each
+ * group once: names that mean the same group, such as `cursor.exe` and `Cursor`, are one group.
  */
-[[nodiscard]] std::vector<RequestedGroup> requireGroups(const Json& params) {
+[[nodiscard]] std::vector<std::wstring> requireGroups(const Json& params) {
     const auto value = params.find("groups");
-    if (value == params.end() || !value->is_array() || value->empty()) {
-        refuseParams("groups must be a non-empty array of process group names");
+    if (value == params.end() || !value->is_array() || value->empty()
+        || std::cmp_greater(value->size(), detail::HISTORY_MAX_SERIES_GROUPS)) {
+        refuseParams("groups must be an array of 1 to " + std::to_string(detail::HISTORY_MAX_SERIES_GROUPS)
+            + " process group names");
     }
-    std::vector<RequestedGroup> groups;
+    std::vector<std::wstring> groups;
     for (const std::string& name : optionalNames(params, "groups")) {
-        const std::wstring requested = text::fromUtf8(name);
-        RequestedGroup group{telemetry::canonicalProcessGroupName(requested), {requested}};
-        group.savedNames.push_back(group.canonical);
-        const bool isRepeat = std::ranges::any_of(groups, [&](const RequestedGroup& earlier) {
-            return earlier.canonical == group.canonical;
-        });
-        if (!isRepeat) groups.push_back(std::move(group));
+        std::wstring canonical = telemetry::canonicalProcessGroupName(text::fromUtf8(name));
+        if (std::ranges::find(groups, canonical) == groups.end()) groups.push_back(std::move(canonical));
     }
     return groups;
 }
@@ -313,7 +312,7 @@ struct HistoryQueries::Impl {
     }
 
     [[nodiscard]] Json systemSeries(const Json& params, SteadyClock::time_point deadline) const {
-        const storage::SystemSeriesQuery query = requireBuckets(requireRange(params, {"bucket"}), params);
+        const storage::BucketedRangeQuery query = requireBuckets(requireRange(params, {"bucket"}), params);
         Json buckets = Json::array();
         for (const storage::SystemBucket& bucket : open(deadline)->readSystemSeries(query)) {
             buckets.push_back(encodeBucket(bucket, sampleInterval));
@@ -323,19 +322,16 @@ struct HistoryQueries::Impl {
 
     [[nodiscard]] Json processGroupSeries(const Json& params, SteadyClock::time_point deadline) const {
         const UtcRange range = requireRange(params, {"bucket", "groups"});
-        const storage::SystemSeriesQuery query = requireBuckets(range, params);
-        const std::vector<RequestedGroup> requested = requireGroups(params);
+        const storage::BucketedRangeQuery query = requireBuckets(range, params);
+        const std::vector<std::wstring> requested = requireGroups(params);
         const auto reader = open(deadline);
         Json groups = Json::array();
-        for (const RequestedGroup& group : requested) {
-            const storage::ProcessGroupSeries series = reader->readProcessGroupSeries(query, group.savedNames);
+        for (const std::wstring& group : requested) {
             Json buckets = Json::array();
-            for (const storage::ProcessGroupBucket& bucket : series.buckets) {
+            for (const storage::ProcessGroupBucket& bucket : reader->readProcessGroupSeries(query, group)) {
                 buckets.push_back(encodeGroupBucket(bucket, sampleInterval));
             }
-            // Answered as saved, so every query names a group alike; a group never saved here as grouping names it.
-            groups.push_back({{"name", text::toUtf8(series.savedName.value_or(group.canonical))},
-                {"buckets", std::move(buckets)}});
+            groups.push_back({{"name", text::toUtf8(group)}, {"buckets", std::move(buckets)}});
         }
         return {{"monitoringState", readState()}, {"groups", std::move(groups)}};
     }

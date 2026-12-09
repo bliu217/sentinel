@@ -199,7 +199,8 @@ no ticks.
 A tick saves the process groups its sampling pass selected (the busiest by CPU and by
 memory, plus pinned groups), so a group's statistics cover the ticks that saved it.
 Group names in both queries below match as `anomalies` matches them, and results
-always use canonical names.
+always use canonical names. History saved under any name of a group, such as
+`vmmemwsl` for **WSL**, counts as that group.
 
 `processGroupSeries` summarises named process groups over a time range in the same
 buckets as `systemSeries`:
@@ -207,7 +208,7 @@ buckets as `systemSeries`:
 | Parameter | Meaning |
 | --- | --- |
 | `from`, `to`, `bucket` | Required, as for `systemSeries`. |
-| `groups` | Required. A non-empty array of process group names. Names that mean one group, such as `cursor.exe` and `Cursor`, answer it once. |
+| `groups` | Required. An array of 1 to 20 process group names. Names that mean one group, such as `cursor.exe` and `Cursor`, answer it once. |
 
 The result is `{monitoringState, groups}`, one `{name, buckets}` per requested group in
 request order. Each bucket has `startUtcMs`, `endUtcMs`, `expectedTickCount` as in
@@ -221,8 +222,9 @@ request order. Each bucket has `startUtcMs`, `endUtcMs`, `expectedTickCount` as 
   group, or `null` without one.
 - `lowestCoverage`: `{measuredProcessCount, processCount}` of the tick with the
   smallest measured share of members, such as 11 of 14. It is `null` when the bucket
-  has no tick of the group, and also when any of its ticks was saved before
-  measured-member counts were recorded, because that coverage is unknown.
+  has no tick of the group with at least one member, and also when any of its ticks
+  was saved before measured-member counts were recorded, because that coverage is
+  unknown.
 
 A group the range never saved is answered with empty buckets.
 
@@ -239,7 +241,7 @@ name. `expectedTickCount` covers the whole range. Each group has `name` and the
 statistics of a `processGroupSeries` bucket over the whole range. A group that was
 never measured ranks last by CPU. An average covers only the ticks that saved the
 group, so compare `tickCount` with `expectedTickCount`: a group saved on few ticks
-may rank high from a brief spike.
+may rank high from a brief burst.
 
 C++ consumers link `sentinel_client` and include `sentinel/monitoring/client.h`.
 `MonitoringClient::request(method, params)` returns a `Response` with a result or a

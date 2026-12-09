@@ -90,11 +90,11 @@ struct AnomalyQuery {
 };
 
 /**
- * Ticks saved in `[from, to)`, summarised per bucket. Buckets start at `from` and step by
- * `bucket`; the last one ends at `to`, so it may be shorter. Times are whole milliseconds,
- * `from <= to`, and `bucket` is positive.
+ * The range `[from, to)` split into buckets that ticks are summarised per. Buckets start at
+ * `from` and step by `bucket`; the last one ends at `to`, so it may be shorter. Times are whole
+ * milliseconds, `from <= to`, and `bucket` is positive.
  */
-struct SystemSeriesQuery {
+struct BucketedRangeQuery {
     std::chrono::system_clock::time_point from;
     std::chrono::system_clock::time_point to;
     std::chrono::milliseconds bucket{};
@@ -137,8 +137,9 @@ struct ProcessGroupStatistics {
     std::optional<MeasurementSummary<std::int64_t>> workingSetBytes;
     std::optional<MeasurementSummary<std::int64_t>> privateBytes;
     /**
-     * The tick with the smallest measured share of members; absent without ticks, or when any of
-     * them was saved before measured-member counts were recorded, so coverage is unknown.
+     * The tick with the smallest measured share of members; absent without a tick that saved
+     * members, or when any tick was saved before measured-member counts were recorded, so
+     * coverage is unknown.
      */
     std::optional<ProcessGroupCoverage> lowestCoverage;
 };
@@ -147,13 +148,6 @@ struct ProcessGroupBucket {
     std::chrono::system_clock::time_point start;
     std::chrono::system_clock::time_point end;
     ProcessGroupStatistics statistics;
-};
-
-/** One process group's series over the buckets of a `SystemSeriesQuery`. */
-struct ProcessGroupSeries {
-    /** The name the group was saved under in the range; absent when the range never saved it. */
-    std::optional<std::wstring> savedName;
-    std::vector<ProcessGroupBucket> buckets;
 };
 
 enum class ProcessGroupMetric { Cpu, Memory };
@@ -171,6 +165,7 @@ struct ProcessGroupRankingQuery {
 };
 
 struct RankedProcessGroup {
+    /** The group's canonical name, as grouping spells it. */
     std::wstring name;
     ProcessGroupStatistics statistics;
 };
@@ -252,14 +247,18 @@ public:
     /** One page of anomalies in occurrence order, each with its captured process groups. */
     [[nodiscard]] std::vector<StoredAnomaly> readAnomalies(const AnomalyQuery& query) const;
     /** Every bucket of the range in time order, those without ticks included; the caller bounds `bucketCount`. */
-    [[nodiscard]] std::vector<SystemBucket> readSystemSeries(const SystemSeriesQuery& query) const;
+    [[nodiscard]] std::vector<SystemBucket> readSystemSeries(const BucketedRangeQuery& query) const;
     /**
-     * One process group's buckets, laid out as `readSystemSeries` lays them out. `names` are the
-     * saved names the group may have, matched ignoring case as Windows file names are.
+     * One process group's buckets, laid out as `readSystemSeries` lays them out. `group` is any
+     * name of the group, its canonical name or a known executable alias, in any case; rows saved
+     * under any of those names are the group's.
      */
-    [[nodiscard]] ProcessGroupSeries readProcessGroupSeries(const SystemSeriesQuery& query,
-        const std::vector<std::wstring>& names) const;
-    /** The highest-ranked process groups of the range, ties broken by name. */
+    [[nodiscard]] std::vector<ProcessGroupBucket> readProcessGroupSeries(const BucketedRangeQuery& query,
+        const std::wstring& group) const;
+    /**
+     * The highest-ranked process groups of the range, ties broken by name. Rows saved under any
+     * name of one group rank as that group.
+     */
     [[nodiscard]] std::vector<RankedProcessGroup> readTopProcessGroups(const ProcessGroupRankingQuery& query) const;
     [[nodiscard]] const std::string& storeId() const noexcept { return storeId_; }
 

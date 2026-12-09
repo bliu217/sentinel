@@ -1,4 +1,5 @@
 #include "sentinel/storage/sqlite_store.h"
+#include "sentinel/telemetry/process_aggregator.h"
 #include "sentinel/text_encoding.h"
 
 #include <sqlite3.h>
@@ -43,6 +44,13 @@ public:
         if (sqlite3_bind_text(statement_, index, value.c_str(), -1, SQLITE_TRANSIENT) != SQLITE_OK) {
             throw SqliteError(db_, "bind text");
         }
+    }
+    /** Bind a named parameter, such as `:from`, which the statement must have. */
+    template<class Value>
+    void bind(const char* name, const Value& value) {
+        const int index = sqlite3_bind_parameter_index(statement_, name);
+        if (index == 0) throw SQLiteError(SQLITE_RANGE, std::string("Bind unknown parameter ") + name);
+        bind(index, value);
     }
     void stepDone() {
         if (sqlite3_step(statement_) != SQLITE_DONE) throw SqliteError(db_, "execute statement");
@@ -609,6 +617,29 @@ int compareOrdinalIgnoringCase(void*, int leftBytes, const void* left, int right
         static_cast<const wchar_t*>(right), rightLength, TRUE) - CSTR_EQUAL;
 }
 
+/**
+ * The SQL function naming the process group of a saved or requested name, by grouping's own
+ * rule: an executable alias names its group, and a group's own name names it as grouping spells it.
+ */
+constexpr const char* PROCESS_GROUP_OF = "process_group_of";
+
+void processGroupOf(sqlite3_context* context, int, sqlite3_value** arguments) {
+    const auto* name = static_cast<const wchar_t*>(sqlite3_value_text16(arguments[0]));
+    if (name == nullptr) {
+        if (sqlite3_value_type(arguments[0]) == SQLITE_NULL) sqlite3_result_null(context);
+        else sqlite3_result_error_nomem(context);
+        return;
+    }
+    try {
+        const std::wstring group = telemetry::canonicalProcessGroupName(
+            std::wstring(name, static_cast<std::size_t>(sqlite3_value_bytes16(arguments[0])) / sizeof(wchar_t)));
+        sqlite3_result_text16(context, group.c_str(), static_cast<int>(group.size() * sizeof(wchar_t)),
+            SQLITE_TRANSIENT);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(context);
+    }
+}
+
 /** Read one page of anomalies by occurrence time without writing. */
 [[nodiscard]] std::vector<StoredAnomaly> readStoredAnomalies(sqlite3* db, const AnomalyQuery& query) {
     std::vector<StoredAnomaly> output;
@@ -690,6 +721,10 @@ SQLiteReader::SQLiteReader(const std::filesystem::path& path, std::function<bool
                 nullptr) != SQLITE_OK) {
             throw SqliteError(db_, "Register ordinal case-insensitive collation");
         }
+        if (sqlite3_create_function_v2(db_, PROCESS_GROUP_OF, 1, SQLITE_UTF16LE | SQLITE_DETERMINISTIC, nullptr,
+                processGroupOf, nullptr, nullptr, nullptr) != SQLITE_OK) {
+            throw SqliteError(db_, "Register process group function");
+        }
         if (shouldStop) {
             // Installed before the first read, so opening and every lock wait are held to the stop condition.
             shouldStop_ = std::make_unique<std::function<bool()>>(std::move(shouldStop));
@@ -733,7 +768,7 @@ std::vector<StoredAnomaly> SQLiteReader::readAnomalies(const AnomalyQuery& query
 // The bucket rule lives here alone: bucket `n` starts `n * bucket` after `from`, so a tick at
 // `utc` falls in bucket `(utc - from) / bucket`, and the last bucket ends at `to`. Arithmetic is
 // in milliseconds, where any span between two representable times fits.
-std::int64_t SystemSeriesQuery::bucketCount() const {
+std::int64_t BucketedRangeQuery::bucketCount() const {
     const std::int64_t span = millis(to) - millis(from);
     return span / bucket.count() + (span % bucket.count() != 0 ? 1 : 0);
 }
@@ -742,7 +777,7 @@ namespace {
 
 /** Every bucket of `query` in time order, each still empty. */
 template<class Bucket>
-[[nodiscard]] std::vector<Bucket> layOutBuckets(const SystemSeriesQuery& query) {
+[[nodiscard]] std::vector<Bucket> layOutBuckets(const BucketedRangeQuery& query) {
     const std::int64_t from = millis(query.from);
     const std::int64_t to = millis(query.to);
     const std::int64_t length = query.bucket.count();
@@ -755,171 +790,131 @@ template<class Bucket>
     return output;
 }
 
-/** The bucket a tick at `t.utc_ms` falls in, by the rule `SystemSeriesQuery` states; `?1` is `from`, `?3` the length. */
-constexpr const char* BUCKET_OF_TICK = "(t.utc_ms-?1)/?3";
+/** The bucket a tick `t` falls in, by the rule `BucketedRangeQuery` states. */
+constexpr const char* BUCKET_OF_TICK = "(t.utc_ms-:from)/:bucket";
 
-/** `?first,?first+1,...`: `count` numbered parameters. */
-[[nodiscard]] std::string numberedParameters(int first, std::size_t count) {
-    std::string list;
-    for (std::size_t index = 0; index < count; ++index) {
-        list += (index == 0 ? "?" : ",?") + std::to_string(first + static_cast<int>(index));
-    }
-    return list;
-}
-
-/** Saved process group rows `g` of ticks `t` in `[?1, ?2)`, narrowed by `filter`. */
-[[nodiscard]] std::string groupRowsIn(const std::string& filter) {
-    return " FROM ticks t JOIN tick_process_groups g ON g.tick_id=t.id WHERE t.utc_ms>=?1 AND t.utc_ms<?2" + filter;
-}
-
-/** `g.group_name` is one of `count` names from parameter `?4`, ignoring case as Windows file names do. */
-[[nodiscard]] std::string groupNamedAmong(std::size_t count) {
-    return " AND g.group_name COLLATE " + std::string(ORDINAL_NOCASE) + " IN (" + numberedParameters(4, count) + ")";
-}
-
-/** The measured-member column, or NULL where a database predates it: coverage unknown. */
-[[nodiscard]] std::string measuredColumn(sqlite3* db) {
-    return hasColumn(db, "tick_process_groups", "measured_process_count") ? "g.measured_process_count" : "NULL";
+/** Bind `query`'s range and bucket length to `:from`, `:to`, and `:bucket`. */
+void bindBuckets(Statement& statement, const BucketedRangeQuery& query) {
+    statement.bind(":from", millis(query.from));
+    statement.bind(":to", millis(query.to));
+    statement.bind(":bucket", query.bucket.count());
 }
 
 /**
- * The aggregate columns `readGroupStatistics` reads. MIN, AVG, and MAX skip NULL, so a pass on
- * which no member was measured adds to the tick count and memory but never to CPU.
+ * The process group a saved row `g` belongs to. `PROCESS_GROUP_OF` applies grouping's own rule,
+ * so a row saved under any alias of a group is that group's, and the result compares ignoring
+ * case as Windows file names do.
  */
-[[nodiscard]] std::string groupStatisticsColumns(const std::string& measured) {
-    return "COUNT(*),COUNT(g.cpu_percent),MIN(g.cpu_percent),AVG(g.cpu_percent),MAX(g.cpu_percent),"
-        "MIN(g.working_set_bytes),AVG(g.working_set_bytes),MAX(g.working_set_bytes),"
-        "MIN(g.private_bytes),AVG(g.private_bytes),MAX(g.private_bytes),COUNT(*)-COUNT(" + measured + ")";
+[[nodiscard]] std::string groupOfRow() {
+    return std::string(PROCESS_GROUP_OF) + "(g.group_name) COLLATE " + ORDINAL_NOCASE;
 }
 
-/** Statistics of one group of rows, and whether any of them predates measured-member counts. */
-struct GroupRowStatistics {
-    ProcessGroupStatistics statistics;
-    bool hasUnknownCoverage{};
+/**
+ * The columns `groupStatisticsSql` answers, in order. MIN, AVG, and MAX skip NULL, so a pass on
+ * which no member was measured adds to the tick count and memory but never to CPU. The lowest
+ * coverage columns are NULL without a row of known coverage that had members.
+ */
+enum GroupStatisticsColumn : int {
+    KEY, TICKS, CPU_TICKS, CPU_MIN, CPU_AVG, CPU_MAX, WORKING_SET_MIN, WORKING_SET_AVG, WORKING_SET_MAX,
+    PRIVATE_MIN, PRIVATE_AVG, PRIVATE_MAX, UNKNOWN_COVERAGE_TICKS, LOWEST_MEASURED, LOWEST_PROCESS_COUNT,
 };
-
-[[nodiscard]] GroupRowStatistics readGroupStatistics(const Statement& statement, int first) {
-    sqlite3_stmt* const row = statement.get();
-    const auto integerSummary = [row](int column) {
-        return MeasurementSummary<std::int64_t>{sqlite3_column_int64(row, column),
-            sqlite3_column_double(row, column + 1), sqlite3_column_int64(row, column + 2)};
-    };
-    GroupRowStatistics read;
-    read.statistics.tickCount = sqlite3_column_int64(row, first);
-    if (sqlite3_column_int64(row, first + 1) != 0) {
-        read.statistics.cpuUsagePercent = MeasurementSummary<double>{sqlite3_column_double(row, first + 2),
-            sqlite3_column_double(row, first + 3), sqlite3_column_double(row, first + 4)};
-    }
-    if (read.statistics.tickCount != 0) {
-        read.statistics.workingSetBytes = integerSummary(first + 5);
-        read.statistics.privateBytes = integerSummary(first + 8);
-    }
-    read.hasUnknownCoverage = sqlite3_column_int64(row, first + 11) != 0;
-    return read;
-}
+constexpr const char* GROUP_STATISTICS_COLUMNS = "s.k,s.ticks,s.cpu_ticks,s.cpu_min,s.cpu_avg,s.cpu_max,"
+    "s.working_set_min,s.working_set_avg,s.working_set_max,s.private_min,s.private_avg,s.private_max,"
+    "s.unknown_coverage_ticks,c.measured,c.members";
 
 /**
- * Per `key`, the measured and total members of the row with the smallest measured share. With a
- * single MIN aggregate, SQLite takes the other columns from the row that holds the minimum.
+ * Per `key`, the statistics of the saved process group rows `g` of ticks `t` in `[:from, :to)`
+ * that `filter` keeps, as `GroupStatisticsColumn` lists them, followed by `tail`. The lowest
+ * coverage comes from the row with the smallest measured share of members: with a single MIN
+ * aggregate, SQLite takes the other columns from the row that holds the minimum. A row without
+ * members has no share, so it is never that row.
  */
-[[nodiscard]] std::string lowestCoverageSql(const std::string& key, const std::string& measured,
-    const std::string& filter) {
-    return "SELECT " + key + " AS k,MIN(CAST(" + measured + " AS REAL)/g.process_count)," + measured
-        + ",g.process_count" + groupRowsIn(filter + " AND " + measured + " IS NOT NULL") + " GROUP BY k";
+[[nodiscard]] std::string groupStatisticsSql(sqlite3* db, const std::string& key, const std::string& filter,
+    const std::string& tail) {
+    // NULL where a database predates measured-member counts: coverage unknown.
+    const std::string measured = hasColumn(db, "tick_process_groups", "measured_process_count")
+        ? "g.measured_process_count" : "NULL";
+    const std::string rows = " FROM ticks t JOIN tick_process_groups g ON g.tick_id=t.id "
+        "WHERE t.utc_ms>=:from AND t.utc_ms<:to" + filter;
+    return std::string("SELECT ") + GROUP_STATISTICS_COLUMNS + " FROM (SELECT " + key + " AS k,COUNT(*) AS ticks,"
+        "COUNT(g.cpu_percent) AS cpu_ticks,MIN(g.cpu_percent) AS cpu_min,AVG(g.cpu_percent) AS cpu_avg,"
+        "MAX(g.cpu_percent) AS cpu_max,MIN(g.working_set_bytes) AS working_set_min,"
+        "AVG(g.working_set_bytes) AS working_set_avg,MAX(g.working_set_bytes) AS working_set_max,"
+        "MIN(g.private_bytes) AS private_min,AVG(g.private_bytes) AS private_avg,"
+        "MAX(g.private_bytes) AS private_max,COUNT(*)-COUNT(" + measured + ") AS unknown_coverage_ticks"
+        + rows + " GROUP BY k) s LEFT JOIN (SELECT " + key + " AS k,MIN(CAST(" + measured
+        + " AS REAL)/g.process_count)," + measured + " AS measured,g.process_count AS members" + rows
+        + " AND " + measured + " IS NOT NULL AND g.process_count>0 GROUP BY k) c ON c.k=s.k COLLATE "
+        + ORDINAL_NOCASE + tail;
 }
 
-[[nodiscard]] ProcessGroupCoverage readCoverage(const Statement& statement) {
-    return {sqlite3_column_int64(statement.get(), 2), sqlite3_column_int64(statement.get(), 3)};
-}
-
-/** Bind `[from, to)` to `?1` and `?2`, `third` to `?3`, and `names` from `?4`. */
-void bindGroupQuery(Statement& statement, Clock::time_point from, Clock::time_point to, std::int64_t third,
-    const std::vector<std::wstring>& names) {
-    statement.bind(1, millis(from));
-    statement.bind(2, millis(to));
-    statement.bind(3, third);
-    int next = 4;
-    for (const std::wstring& name : names) statement.bind(next++, text::toUtf8(name));
+[[nodiscard]] ProcessGroupStatistics readGroupStatistics(const Statement& statement) {
+    sqlite3_stmt* const row = statement.get();
+    const auto integerSummary = [row](int minimum, int average, int maximum) {
+        return MeasurementSummary<std::int64_t>{sqlite3_column_int64(row, minimum),
+            sqlite3_column_double(row, average), sqlite3_column_int64(row, maximum)};
+    };
+    ProcessGroupStatistics statistics;
+    statistics.tickCount = sqlite3_column_int64(row, TICKS);
+    if (sqlite3_column_int64(row, CPU_TICKS) != 0) {
+        statistics.cpuUsagePercent = MeasurementSummary<double>{sqlite3_column_double(row, CPU_MIN),
+            sqlite3_column_double(row, CPU_AVG), sqlite3_column_double(row, CPU_MAX)};
+    }
+    if (statistics.tickCount != 0) {
+        statistics.workingSetBytes = integerSummary(WORKING_SET_MIN, WORKING_SET_AVG, WORKING_SET_MAX);
+        statistics.privateBytes = integerSummary(PRIVATE_MIN, PRIVATE_AVG, PRIVATE_MAX);
+    }
+    // A row of unknown coverage could have been the lowest, so then the lowest is unknown.
+    if (sqlite3_column_int64(row, UNKNOWN_COVERAGE_TICKS) == 0
+            && sqlite3_column_type(row, LOWEST_MEASURED) != SQLITE_NULL) {
+        statistics.lowestCoverage = ProcessGroupCoverage{sqlite3_column_int64(row, LOWEST_MEASURED),
+            sqlite3_column_int64(row, LOWEST_PROCESS_COUNT)};
+    }
+    return statistics;
 }
 
 }  // namespace
 
-ProcessGroupSeries SQLiteReader::readProcessGroupSeries(const SystemSeriesQuery& query,
-    const std::vector<std::wstring>& names) const {
-    ProcessGroupSeries series;
-    series.buckets = layOutBuckets<ProcessGroupBucket>(query);
+std::vector<ProcessGroupBucket> SQLiteReader::readProcessGroupSeries(const BucketedRangeQuery& query,
+    const std::wstring& group) const {
+    std::vector<ProcessGroupBucket> buckets = layOutBuckets<ProcessGroupBucket>(query);
     // A database older than saved process groups never saved this one.
-    if (names.empty() || !hasTable(db_, "tick_process_groups")) return series;
-    const std::string measured = measuredColumn(db_);
-    const std::string named = groupNamedAmong(names.size());
-    Statement rows(db_, ("SELECT " + std::string(BUCKET_OF_TICK) + " AS k," + groupStatisticsColumns(measured)
-        + ",MAX(g.group_name)" + groupRowsIn(named) + " GROUP BY k").c_str());
-    bindGroupQuery(rows, query.from, query.to, query.bucket.count(), names);
-    std::vector<bool> isCoverageKnown(series.buckets.size());
+    if (!hasTable(db_, "tick_process_groups")) return buckets;
+    Statement rows(db_, groupStatisticsSql(db_, BUCKET_OF_TICK,
+        " AND " + groupOfRow() + "=" + PROCESS_GROUP_OF + "(:group)", "").c_str());
+    bindBuckets(rows, query);
+    rows.bind(":group", text::toUtf8(group));
     while (rows.stepRow()) {
-        const auto index = static_cast<std::size_t>(sqlite3_column_int64(rows.get(), 0));
-        const GroupRowStatistics read = readGroupStatistics(rows, 1);
-        series.buckets.at(index).statistics = read.statistics;
-        isCoverageKnown.at(index) = !read.hasUnknownCoverage;
-        if (!series.savedName) series.savedName = rows.readWideText(13);
+        buckets.at(static_cast<std::size_t>(sqlite3_column_int64(rows.get(), KEY))).statistics =
+            readGroupStatistics(rows);
     }
-    Statement coverage(db_, lowestCoverageSql(BUCKET_OF_TICK, measured, named).c_str());
-    bindGroupQuery(coverage, query.from, query.to, query.bucket.count(), names);
-    while (coverage.stepRow()) {
-        const auto index = static_cast<std::size_t>(sqlite3_column_int64(coverage.get(), 0));
-        if (isCoverageKnown.at(index)) series.buckets.at(index).statistics.lowestCoverage = readCoverage(coverage);
-    }
-    return series;
+    return buckets;
 }
 
 std::vector<RankedProcessGroup> SQLiteReader::readTopProcessGroups(const ProcessGroupRankingQuery& query) const {
     std::vector<RankedProcessGroup> ranked;
     if (query.limit < 1 || !hasTable(db_, "tick_process_groups")) return ranked;
-    const std::string measured = measuredColumn(db_);
-    const std::string group = "g.group_name COLLATE " + std::string(ORDINAL_NOCASE);
     // A group that never had a measured member ranks after every group that did.
     const std::string order = query.metric == ProcessGroupMetric::Cpu
-        ? "AVG(g.cpu_percent) IS NULL,AVG(g.cpu_percent) DESC" : "AVG(g.working_set_bytes) DESC";
-    Statement rows(db_, ("SELECT " + group + " AS k," + groupStatisticsColumns(measured) + groupRowsIn("")
-        + " GROUP BY k ORDER BY " + order + ",k LIMIT ?3").c_str());
-    bindGroupQuery(rows, query.from, query.to, query.limit, {});
-    std::vector<bool> isCoverageKnown;
-    std::vector<std::wstring> names;
-    while (rows.stepRow()) {
-        const GroupRowStatistics read = readGroupStatistics(rows, 1);
-        names.push_back(rows.readWideText(0));
-        ranked.push_back({names.back(), read.statistics});
-        isCoverageKnown.push_back(!read.hasUnknownCoverage);
-    }
-    if (ranked.empty()) return ranked;
-    Statement coverage(db_, lowestCoverageSql(group, measured, groupNamedAmong(names.size())).c_str());
-    bindGroupQuery(coverage, query.from, query.to, query.limit, names);
-    while (coverage.stepRow()) {
-        const std::wstring name = coverage.readWideText(0);
-        for (std::size_t index = 0; index < ranked.size(); ++index) {
-            if (isCoverageKnown[index] && CompareStringOrdinal(name.c_str(), -1, ranked[index].name.c_str(), -1, TRUE)
-                    == CSTR_EQUAL) {
-                ranked[index].statistics.lowestCoverage = readCoverage(coverage);
-            }
-        }
-    }
+        ? " ORDER BY s.cpu_avg IS NULL,s.cpu_avg DESC" : " ORDER BY s.working_set_avg DESC";
+    Statement rows(db_, groupStatisticsSql(db_, groupOfRow(), "",
+        order + ",s.k COLLATE " + ORDINAL_NOCASE + " LIMIT :limit").c_str());
+    rows.bind(":from", millis(query.from));
+    rows.bind(":to", millis(query.to));
+    rows.bind(":limit", query.limit);
+    while (rows.stepRow()) ranked.push_back({rows.readWideText(KEY), readGroupStatistics(rows)});
     return ranked;
 }
 
-std::vector<SystemBucket> SQLiteReader::readSystemSeries(const SystemSeriesQuery& query) const {
-    const std::int64_t from = millis(query.from);
-    const std::int64_t to = millis(query.to);
-    const std::int64_t length = query.bucket.count();
+std::vector<SystemBucket> SQLiteReader::readSystemSeries(const BucketedRangeQuery& query) const {
     std::vector<SystemBucket> output = layOutBuckets<SystemBucket>(query);
     // Aggregated in SQLite over the time index, so a long range never loads its ticks.
     // MIN, AVG, and MAX skip ticks without a system sample, whose measurements are NULL.
-    Statement buckets(db_, "SELECT (utc_ms-?1)/?3 AS bucket,COUNT(*),COUNT(cpu_percent),"
+    Statement buckets(db_, (std::string("SELECT ") + BUCKET_OF_TICK + " AS bucket,COUNT(*),COUNT(cpu_percent),"
         "MIN(cpu_percent),AVG(cpu_percent),MAX(cpu_percent),"
         "MIN(memory_used_bytes),AVG(memory_used_bytes),MAX(memory_used_bytes) "
-        "FROM ticks WHERE utc_ms>=?1 AND utc_ms<?2 GROUP BY bucket ORDER BY bucket");
-    buckets.bind(1, from);
-    buckets.bind(2, to);
-    buckets.bind(3, length);
+        "FROM ticks t WHERE t.utc_ms>=:from AND t.utc_ms<:to GROUP BY bucket ORDER BY bucket").c_str());
+    bindBuckets(buckets, query);
     while (buckets.stepRow()) {
         sqlite3_stmt* row = buckets.get();
         SystemBucket& bucket = output.at(static_cast<std::size_t>(sqlite3_column_int64(row, 0)));
@@ -932,7 +927,6 @@ std::vector<SystemBucket> SQLiteReader::readSystemSeries(const SystemSeriesQuery
     }
     return output;
 }
-
 
 void RetentionManager::apply(Clock::time_point now) {
     store_.pruneBefore(now - retentionPeriod_);

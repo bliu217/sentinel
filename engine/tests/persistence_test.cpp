@@ -414,13 +414,12 @@ TEST(SQLiteReader, ReadsAnUnmigratedDatabaseWithoutChangingIt) {
         ASSERT_TRUE(ticks[0].anomalies[0].processContext);
         EXPECT_FALSE(ticks[0].anomalies[0].processContext->groups[0].measuredProcessCount.has_value());
         // Summarised, the group keeps its statistics and its coverage reads as unknown.
-        const auto series = reader.readProcessGroupSeries({at(12), at(13), std::chrono::seconds(1)}, {L"cursor"});
-        EXPECT_EQ(series.savedName, L"Cursor");
-        ASSERT_EQ(series.buckets.size(), 1u);
-        EXPECT_EQ(series.buckets[0].statistics.tickCount, 1);
-        ASSERT_TRUE(series.buckets[0].statistics.cpuUsagePercent);
-        EXPECT_EQ(series.buckets[0].statistics.cpuUsagePercent->average, 38.0);
-        EXPECT_FALSE(series.buckets[0].statistics.lowestCoverage);
+        const auto series = reader.readProcessGroupSeries({at(12), at(13), std::chrono::seconds(1)}, L"cursor");
+        ASSERT_EQ(series.size(), 1u);
+        EXPECT_EQ(series[0].statistics.tickCount, 1);
+        ASSERT_TRUE(series[0].statistics.cpuUsagePercent);
+        EXPECT_EQ(series[0].statistics.cpuUsagePercent->average, 38.0);
+        EXPECT_FALSE(series[0].statistics.lowestCoverage);
         const auto top = reader.readTopProcessGroups({at(12), at(13), sentinel::storage::ProcessGroupMetric::Cpu, 5});
         ASSERT_EQ(top.size(), 1u);
         EXPECT_EQ(top[0].name, L"Cursor");

@@ -103,10 +103,12 @@ two groups requested by executable alias and in another case and answered under
 canonical names, the lowest member coverage of each bucket (such as 11 of 14), passes
 without a measured member counted in `tickCount` but left out of CPU, coverage unknown
 (`null`) for rows saved before measured-member counts, including a bucket that mixes
-them with newer rows, empty buckets for a group never saved, one answer for names that
-mean the same group, ranking by average CPU (a never-measured group last) and by
-average working set within the range and limit, `InvalidParams` for malformed or
-unknown parameters, answers while `Failed`, and `Unavailable` when the database cannot
+them with newer rows, no coverage from ticks that saved a group without members, empty
+buckets for a group never saved, one answer for names that mean the same group, rows
+saved under any alias of a group matched by any of its names and ranked as one
+canonical group, ranking by average CPU (a never-measured group last) and by average
+working set within the range and limit, `InvalidParams` for malformed or unknown
+parameters and for more than 20 group names, answers while `Failed`, and `Unavailable` when the database cannot
 be read. `sentinel query processGroupSeries` and `sentinel query topProcessGroups`
 read a real CLI owner's saved ticks. `persistence_test.cpp` reads both from an
 unmigrated database as coverage unknown.

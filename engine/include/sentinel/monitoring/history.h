@@ -27,11 +27,12 @@ namespace detail { struct HistoryInputs; }
  *   count and the ticks one per `sampleInterval` would have given. A bucket without ticks has
  *   null statistics.
  * - `processGroupSeries {from, to, bucket, groups}`: the same buckets per named process group,
- *   with CPU over the passes on which a member was measured, working set and private bytes,
- *   and the bucket's lowest member coverage, null when unknown.
+ *   at most 20 names, with CPU over the passes on which a member was measured, working set and
+ *   private bytes, and the bucket's lowest member coverage, null when unknown.
  * - `topProcessGroups {from, to, metric, limit}`: process groups ranked by average CPU or
  *   working set over `[from, to)`, at most 100.
- * Group names match case-insensitively and by known executable alias; answers use canonical names.
+ * Group names match case-insensitively and by known executable alias, history saved under any
+ * name of a group is that group's, and answers use canonical names.
  */
 class HistoryQueries {
 public:
