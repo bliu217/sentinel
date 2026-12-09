@@ -42,12 +42,27 @@ void requireKnownParams(const Json& params, const std::set<std::string>& known) 
     }
 }
 
+/**
+ * A UTC time in integer milliseconds that a `system_clock` time point holds exactly. The clock's
+ * ticks are finer than a millisecond, so a time beyond its range is refused rather than wrapped.
+ */
 [[nodiscard]] std::chrono::system_clock::time_point requireUtc(const Json& params, const char* name) {
+    using std::chrono::milliseconds;
+    constexpr auto latest = std::chrono::duration_cast<milliseconds>(std::chrono::system_clock::duration::max());
+    constexpr auto earliest = std::chrono::duration_cast<milliseconds>(std::chrono::system_clock::duration::min());
     const auto value = params.find(name);
     if (value == params.end() || !value->is_number_integer()) {
         refuseParams(std::string(name) + " must be a UTC time in integer milliseconds");
     }
-    return std::chrono::system_clock::time_point{std::chrono::milliseconds(value->get<std::int64_t>())};
+    // An unsigned number past the signed range would otherwise read back as a negative time.
+    const bool unsignedBeyond = value->is_number_unsigned()
+        && value->get<std::uint64_t>() > static_cast<std::uint64_t>(latest.count());
+    const milliseconds utc{value->get<std::int64_t>()};
+    if (unsignedBeyond || utc < earliest || utc > latest) {
+        refuseParams(std::string(name) + " must be a UTC time from " + std::to_string(earliest.count()) + " to "
+            + std::to_string(latest.count()) + " milliseconds");
+    }
+    return std::chrono::system_clock::time_point{utc};
 }
 
 /** An optional array of strings; absent or null reads as empty. */

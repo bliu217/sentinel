@@ -1952,7 +1952,9 @@ TEST_F(MonitoringTest, AnomaliesQueryRefusesMalformedParamsWithInvalidParams) {
             nlohmann::json{{"to", 10'000}}, with("from", "yesterday"), with("to", 1.5),
             with("from", 20'000), with("types", "HighCpu"), with("types", {"HighCPU"}), with("types", {1}),
             with("groups", "cursor"), with("groups", {""}), with("groups", {7}), with("cursor", 5),
-            with("cursor", "page-two"), with("cursor", "1.2.3"), with("limit", 10)}) {
+            with("cursor", "page-two"), with("cursor", "1.2.3"), with("limit", 10),
+            with("to", 2'000'000'000'000'000), with("from", -2'000'000'000'000'000),
+            with("from", 18'446'744'073'709'551'611ULL)}) {
         const Response response = client.request("anomalies", params);
         ASSERT_TRUE(response.error) << params.dump();
         EXPECT_EQ(response.error->kind, ErrorKind::InvalidParams) << params.dump();
@@ -2037,6 +2039,11 @@ TEST_F(MonitoringTest, SystemSeriesQueryRefusesMoreThan1000BucketsAndMalformedPa
     ASSERT_TRUE(most.result) << most.raw.substr(0, 200);
     EXPECT_EQ(most.result->at("buckets").size(), 1000u);
     EXPECT_EQ(most.result->at("buckets").back().at("endUtcMs"), 999'500);
+    // A time far from now keeps its exact milliseconds.
+    const Response distant = client.request("systemSeries", series(0, 900'000'000'000'000, 1'000'000'000'000));
+    ASSERT_TRUE(distant.result) << distant.raw.substr(0, 200);
+    EXPECT_EQ(distant.result->at("buckets").size(), 900u);
+    EXPECT_EQ(distant.result->at("buckets").back().at("endUtcMs"), 900'000'000'000'000);
     // One millisecond more needs a 1,001st bucket.
     for (const nlohmann::json& params : {series(0, 1'000'001, 1'000), series(0, 86'400'000, 60'000),
             series(INT64_MIN, INT64_MAX, INT64_MAX)}) {
@@ -2050,7 +2057,10 @@ TEST_F(MonitoringTest, SystemSeriesQueryRefusesMoreThan1000BucketsAndMalformedPa
     unknown["groups"] = {"cursor"};
     for (const nlohmann::json& params : {nlohmann::json::object(), nlohmann::json{{"from", 0}, {"to", 10'000}},
             series(0, 10'000, 0), series(0, 10'000, -1'000), series(0, 10'000, 1.5), series(0, 10'000, "1m"),
-            series(10'000, 0, 1'000), nlohmann::json{{"from", "0"}, {"to", 10'000}, {"bucket", 1'000}}, unknown}) {
+            series(10'000, 0, 1'000), nlohmann::json{{"from", "0"}, {"to", 10'000}, {"bucket", 1'000}}, unknown,
+            // Beyond the times the owner can represent, rather than read as some other time.
+            series(0, 2'000'000'000'000'000, 1'000'000'000'000),
+            series(-2'000'000'000'000'000, 0, 1'000'000'000'000)}) {
         const Response response = client.request("systemSeries", params);
         ASSERT_TRUE(response.error) << params.dump();
         EXPECT_EQ(response.error->kind, ErrorKind::InvalidParams) << params.dump();
