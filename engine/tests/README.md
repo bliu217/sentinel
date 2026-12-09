@@ -139,10 +139,17 @@ yield one `Suspension` gap and no sampling delay, with no pass saved between the
 late pass on an awake machine, before a suspension and after the first pass following a
 resume, still raises a sampling delay and is not a gap; an anomaly episode in progress
 and the monitoring generation are unchanged across a suspension, and the episode later
-ends in the same generation; and a suspension while recovering is one `Suspension` gap.
-The owner subscribes to real Windows power notifications without a window or elevation,
-and an owner whose subscription is refused keeps monitoring and reports a `power`
-failure. Putting the machine to sleep is checked manually with `sentinel query gaps`.
+ends in the same generation; a suspension while recovering is one `Suspension` gap; a
+resume whose suspend was missed is still a `Suspension` gap with no sampling delay; a
+suspend whose resume never arrives pauses sampling for at most a minute of awake time
+(an injected awake clock that excludes sleep), then sampling continues with a
+`Suspension` gap, no sampling delay, and a `power` failure; and a pass during which the
+machine sleeps and wakes (notifications delivered from inside collection) is discarded,
+so it raises no sampling delay and the gap starts at the last tick before the sleep.
+An owner subscribed to real Windows power notifications keeps operating without a
+failure, and an owner whose subscription is refused keeps monitoring and reports a
+`power` failure. Ending a real subscription while a Windows callback is running is not
+driven by a test, because Windows delivers callbacks only on real power transitions. Putting the machine to sleep is checked manually with `sentinel query gaps`.
 
 `persistence_test.cpp` additionally covers stable tick replay after reopen,
 rollback, and failures after commit or during maintenance.

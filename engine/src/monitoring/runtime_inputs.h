@@ -49,14 +49,26 @@ public:
 enum class PowerEvent { Suspend, Resume };
 /** Receives power notifications, possibly on a thread of the system's choosing. */
 using PowerHandler = std::function<void(PowerEvent)>;
-/** Holds a power-notification subscription; releasing the last reference ends it. */
-using PowerSubscription = std::shared_ptr<void>;
+/** One Windows power-notification registration. */
+struct PowerRegistration;
+/**
+ * Ends a power-notification registration. Once it returns, the registration's handler is not
+ * running and is never called again.
+ */
+struct EndPowerRegistration {
+    void operator()(PowerRegistration* registration) const noexcept;
+};
+/** The single owner of a power-notification subscription; destroying it ends the subscription. */
+using PowerSubscription = std::unique_ptr<PowerRegistration, EndPowerRegistration>;
 
 /**
  * Subscribe to the machine's suspend and resume notifications without a window. Throws
  * std::system_error when Windows refuses the subscription.
  */
 [[nodiscard]] PowerSubscription subscribeToWindowsPower(PowerHandler handler);
+
+/** The machine's awake time: like a steady clock, but it does not advance during sleep or hibernation. */
+[[nodiscard]] std::chrono::steady_clock::time_point awakeTimeNow() noexcept;
 
 struct RuntimeInputs {
     std::function<std::unique_ptr<MonitoringEngine>()> createEngine;
@@ -65,6 +77,8 @@ struct RuntimeInputs {
     std::function<std::chrono::system_clock::time_point()> utcNow{
         [] { return std::chrono::system_clock::now(); }};
     std::function<PowerSubscription(PowerHandler)> subscribePower{subscribeToWindowsPower};
+    /** Bounds how long sampling waits for a resume, counting only time the machine was awake. */
+    std::function<std::chrono::steady_clock::time_point()> awakeNow{awakeTimeNow};
 };
 
 /** Clock and limits for history queries. Not a wire API. */
