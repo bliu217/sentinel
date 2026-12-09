@@ -1,5 +1,6 @@
 #pragma once
 
+#include "protocol.h"
 #include "sentinel/monitoring_config.h"
 #include "sentinel/storage/sqlite_store.h"
 #include "sentinel/telemetry/process_sample.h"
@@ -50,8 +51,8 @@ struct RuntimeInputs {
 struct HistoryInputs {
     std::function<std::chrono::steady_clock::time_point()> steadyNow{
         [] { return std::chrono::steady_clock::now(); }};
-    std::chrono::milliseconds timeLimit{2000};
-    std::int64_t pageSize{200};
+    std::chrono::milliseconds timeLimit{HISTORY_TIME_LIMIT};
+    std::int64_t pageSize{HISTORY_PAGE_SIZE};
 };
 
 }  // namespace sentinel::monitoring::detail

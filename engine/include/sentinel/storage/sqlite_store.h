@@ -85,7 +85,8 @@ struct AnomalyQuery {
     std::vector<std::wstring> groups;
     /** Start after this anomaly; absent starts at `from`. */
     std::optional<AnomalyCursor> after;
-    std::int64_t limit{200};
+    /** The most anomalies to read; the caller sets its page size. */
+    std::int64_t limit{};
 };
 
 class SQLiteStore {

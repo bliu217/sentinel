@@ -13,8 +13,7 @@ namespace sentinel::monitoring {
 namespace {
 
 constexpr DWORD IO_TIMEOUT_MS = 2000;
-/** How long a client waits for an answer to begin: longer than the owner's 2-second history query limit. */
-constexpr DWORD ANSWER_TIMEOUT_MS = 5000;
+constexpr auto ANSWER_TIMEOUT_MS = static_cast<DWORD>(detail::ANSWER_WAIT.count());
 constexpr DWORD SERVER_COUNT = 4;
 
 class Handle {
