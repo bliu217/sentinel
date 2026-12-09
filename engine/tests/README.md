@@ -76,7 +76,7 @@ The `anomalies` history query is exercised the same way, against an owner readin
 real temporary SQLite database: the half-open occurrence range with captured process
 groups and the monitoring state, filters by type and by process group (case-insensitive
 beyond ASCII, known executable aliases only, answers in canonical names), `InvalidParams` for malformed or
-unknown parameters, pages of 200 that return every anomaly exactly once even when
+unknown parameters and times beyond the clock's range, pages of 200 that return every anomaly exactly once even when
 pages split anomalies sharing one occurrence time, answers while `Recovering` and
 `Failed` under injected persistence failure, `Unavailable` (not an empty list) when
 the read-only connection cannot open, a 4 MiB page refused as `TooLarge`, and, with a
@@ -92,7 +92,8 @@ memory minimum, average, and maximum per bucket with the monitoring state, a par
 bucket's `tickCount` against `expectedTickCount` from the sampling interval, a shorter
 final bucket, an empty bucket and a tick without a system sample reported with `null`
 statistics rather than interpolated values, exactly 1,000 buckets answered and more
-refused as `InvalidParams` along with malformed parameters, answers while `Recovering`
+refused as `InvalidParams` along with malformed parameters and times beyond the clock's
+range, a distant but representable range answered exactly, answers while `Recovering`
 and `Failed`, and `Unavailable` when the database cannot be read.
 `sentinel query systemSeries --params ...` buckets a real CLI owner's saved ticks.
 

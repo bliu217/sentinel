@@ -151,7 +151,9 @@ history may end early. Queries are answered while the owner is `Recovering` or
 answer is `Unavailable` with reason `Unreadable`, never an empty list. A query that
 runs longer than 2 seconds is `Unavailable` with reason `Timeout`. A result over
 4 MiB is `TooLarge`; narrow the range or filters and ask again. A client waits up to
-5 seconds for an answer to begin.
+5 seconds for an answer to begin. `from` and `to` must lie within about 29,000
+years of 1970 (±922,337,203,685,477 ms, the owner's clock range); a time beyond
+that is `InvalidParams`, as is `to` earlier than `from`.
 
 `anomalies` lists the anomalies that occurred in a time range, in pages of 200:
 
@@ -178,13 +180,19 @@ on the last page; following it returns every anomaly in the range exactly once.
 | `bucket` | Required. Bucket length in whole milliseconds, greater than zero. |
 
 Buckets start at `from` and step by `bucket`; the last one ends at `to` and may be
-shorter. A request for more than 1,000 buckets is `InvalidParams`; choose a larger
-bucket. The result is `{monitoringState, buckets}`, and every bucket in the range is
-listed in time order with `startUtcMs`, `endUtcMs`, `tickCount`, `expectedTickCount`
-(the bucket's length divided by the sampling interval, rounded down),
-`cpuUsagePercent`, and `memoryUsedBytes`. The last two are `{min, avg, max}` over the
-bucket's ticks that had a system sample, or `null` when none did, including a bucket
-with no ticks. Values are never interpolated.
+shorter. When `from` equals `to` the range is empty and `buckets` is `[]`. A request
+for more than 1,000 buckets is `InvalidParams`; choose a larger bucket. The result is
+`{monitoringState, buckets}`, and every bucket in the range is listed in time order
+with `startUtcMs`, `endUtcMs`, `tickCount`, `expectedTickCount`, `cpuUsagePercent`,
+and `memoryUsedBytes`. The last two are `{min, avg, max}` over the bucket's ticks
+that had a system sample, or `null` when none did, including a bucket with no ticks.
+Values are never interpolated.
+
+`expectedTickCount` is `floor((endUtcMs - startUtcMs) / sampleInterval)`, using the
+owner's current sampling interval. It is a guide, not a bound: a bucket whose edges
+fall between ticks can hold one tick more than expected, and the count is not
+reduced for parts of the range in the future or older than retention, which hold
+no ticks.
 
 C++ consumers link `sentinel_client` and include `sentinel/monitoring/client.h`.
 `MonitoringClient::request(method, params)` returns a `Response` with a result or a
