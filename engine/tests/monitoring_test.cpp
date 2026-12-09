@@ -1667,6 +1667,31 @@ TEST_F(MonitoringTest, AnomaliesQueryPastItsTimeLimitIsUnavailableWithTimeoutWhi
     EXPECT_EQ(reader.readTicks(std::chrono::system_clock::time_point{}, std::chrono::system_clock::time_point{4s}).size(), 8u);
 }
 
+TEST_F(MonitoringTest, AnomaliesPageOverTheFourMebibyteResponseLimitIsRefusedAsTooLarge) {
+    // Twenty anomalies, each capturing a group with a 250,000-character name: about 5 MB as one page.
+    std::vector<SavedAnomaly> anomalies;
+    for (int index = 0; index < 20; ++index) {
+        anomalies.push_back({index, EventType::HighCpu, EventState::Started, 95,
+            {std::wstring(250'000, static_cast<wchar_t>(L'a' + index))}});
+    }
+    const auto database = directory / "sentinel.db";
+    saveAnomalies(database, anomalies);
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const MonitoringClient client(channel);
+
+    const Response whole = client.request("anomalies", {{"from", 0}, {"to", 20'000}});
+    ASSERT_TRUE(whole.error) << whole.raw.substr(0, 200);
+    EXPECT_EQ(whole.error->kind, ErrorKind::TooLarge);
+    EXPECT_LT(whole.raw.size(), 1024u);
+    // A narrower range fits and is answered.
+    const Response narrower = client.request("anomalies", {{"from", 0}, {"to", 10'000}});
+    ASSERT_TRUE(narrower.result) << narrower.error->message;
+    EXPECT_EQ(narrower.result->at("anomalies").size(), 10u);
+    EXPECT_LT(narrower.raw.size(), 4u * 1024 * 1024);
+}
+
 TEST_F(MonitoringTest, ClientWaitsBeyondTheHistoryTimeLimitForTheOwnersAnswer) {
     Monitor monitor({}, directory / "diagnostics.log", inputs());
     // A history answer may take up to its two-second limit plus encoding; the client must still receive it.
