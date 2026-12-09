@@ -21,11 +21,19 @@ struct Refusal {
     ProtocolError error;
 };
 
-[[noreturn]] void refuse(ErrorKind kind, std::string message, std::optional<std::string> reason = std::nullopt) {
-    throw Refusal{{kind, {}, std::move(message), std::move(reason)}};
+[[noreturn]] void throwRefusal(ProtocolError error) { throw Refusal{std::move(error)}; }
+
+[[noreturn]] void refuseParams(const std::string& message) {
+    throwRefusal({ErrorKind::InvalidParams, {}, message, std::nullopt});
 }
 
-[[noreturn]] void refuseParams(const std::string& message) { refuse(ErrorKind::InvalidParams, message); }
+[[nodiscard]] ProtocolError unreadable(const std::exception& error) {
+    return {ErrorKind::Unavailable, {}, std::string("History cannot be read: ") + error.what(), ErrorReason::Unreadable};
+}
+
+[[nodiscard]] ProtocolError timedOut() {
+    return {ErrorKind::Unavailable, {}, "The history query exceeded its time limit", ErrorReason::Timeout};
+}
 
 /** Accept only the named parameters, so a misspelt one is refused rather than ignored. */
 void requireKnownParams(const Json& params, const std::set<std::string>& known) {
@@ -135,7 +143,7 @@ struct HistoryQueries::Impl {
         try {
             reader = std::make_unique<storage::SQLiteReader>(database);
         } catch (const std::exception& error) {
-            refuse(ErrorKind::Unavailable, std::string("History cannot be read: ") + error.what(), "Unreadable");
+            throwRefusal(unreadable(error));
         }
         reader->interruptWhen([this, deadline] { return inputs.steadyNow() >= deadline; });
         return reader;
@@ -181,9 +189,6 @@ HistoryQueries::~HistoryQueries() = default;
 std::optional<MethodAnswer> HistoryQueries::answer(const std::string& method, const Json& params) const {
     if (method != "anomalies") return std::nullopt;
     const SteadyClock::time_point deadline = impl_->inputs.steadyNow() + impl_->inputs.timeLimit;
-    const auto timedOut = [] {
-        return ProtocolError{ErrorKind::Unavailable, {}, "The history query exceeded its time limit", "Timeout"};
-    };
     try {
         Json result = impl_->anomalies(params, deadline);
         // A query that finished only after its limit is still refused, so the limit holds end to end.
@@ -193,8 +198,7 @@ std::optional<MethodAnswer> HistoryQueries::answer(const std::string& method, co
         return refusal.error;
     } catch (const storage::SQLiteError& error) {
         if (error.code() == SQLITE_INTERRUPT) return timedOut();
-        return ProtocolError{ErrorKind::Unavailable, {}, std::string("History cannot be read: ") + error.what(),
-            "Unreadable"};
+        return unreadable(error);
     }
 }
 

@@ -28,13 +28,19 @@ public:
  */
 enum class ErrorKind { Unrecognized, UnknownMethod, InvalidParams, Unavailable, TooLarge };
 
+/**
+ * Why an owner was `Unavailable`: `Timeout` when a query ran past its time limit, `Unreadable`
+ * when history could not be opened or read. `Unrecognized` is a reason this client predates.
+ */
+enum class ErrorReason { Unrecognized, Timeout, Unreadable };
+
 struct ProtocolError {
     ErrorKind kind{ErrorKind::Unrecognized};
     /** The kind exactly as the owner named it, including one this client does not recognize. */
     std::string kindName;
     std::string message;
-    /** Set for `Unavailable`, such as `Timeout`. */
-    std::optional<std::string> reason;
+    /** Set for some `Unavailable` errors. */
+    std::optional<ErrorReason> reason;
 };
 
 /** A typed error reported by a reachable owner; never a transport failure. */

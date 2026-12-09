@@ -22,6 +22,8 @@ NLOHMANN_JSON_SERIALIZE_ENUM(Availability, {
 NLOHMANN_JSON_SERIALIZE_ENUM(ErrorKind, {
     {ErrorKind::Unrecognized, nullptr}, {ErrorKind::UnknownMethod, "UnknownMethod"}, {ErrorKind::InvalidParams, "InvalidParams"},
     {ErrorKind::Unavailable, "Unavailable"}, {ErrorKind::TooLarge, "TooLarge"}})
+NLOHMANN_JSON_SERIALIZE_ENUM(ErrorReason, {
+    {ErrorReason::Unrecognized, nullptr}, {ErrorReason::Timeout, "Timeout"}, {ErrorReason::Unreadable, "Unreadable"}})
 
 }  // namespace sentinel::monitoring
 

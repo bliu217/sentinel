@@ -406,7 +406,12 @@ TEST_F(MonitoringTest, ClientSendsOneVersionedRequestAndIgnoresUnknownResponseFi
         ASSERT_TRUE(refused.error);
         EXPECT_EQ(refused.error->kind, ErrorKind::Unavailable);
         EXPECT_EQ(refused.error->kindName, "Unavailable");
-        EXPECT_EQ(refused.error->reason, "Timeout");
+        EXPECT_EQ(refused.error->reason, ErrorReason::Timeout);
+        // A reason added by a newer owner is still typed, as Unrecognized.
+        nlohmann::json newer = refusal;
+        newer["error"]["reason"] = "Overloaded";
+        ScriptedOwner later(channel + L"-newer", newer.dump());
+        EXPECT_EQ(MonitoringClient(channel + L"-newer").request("anything").error->reason, ErrorReason::Unrecognized);
         EXPECT_EQ(refused.raw, refusal.dump());
         EXPECT_EQ(nlohmann::json::parse(scripted.request()).at("params"), (nlohmann::json{{"from", 0}}));
     }
@@ -1586,7 +1591,7 @@ TEST_F(MonitoringTest, AnomaliesQueryIsUnavailableNotEmptyWhenTheReadConnectionC
         ASSERT_TRUE(response.error) << situation << ": " << response.raw;
         EXPECT_FALSE(response.result) << situation;
         EXPECT_EQ(response.error->kind, ErrorKind::Unavailable) << situation;
-        EXPECT_NE(response.error->reason, "Timeout") << situation;
+        EXPECT_EQ(response.error->reason, ErrorReason::Unreadable) << situation;
         EXPECT_FALSE(response.error->message.empty()) << situation;
         // The owner keeps serving status beside an unreadable history.
         EXPECT_EQ(MonitoringClient(channel).read().health.state, MonitoringState::Operating) << situation;
@@ -1660,7 +1665,7 @@ TEST_F(MonitoringTest, AnomaliesQueryPastItsTimeLimitIsUnavailableWithTimeoutWhi
     ASSERT_TRUE(response.error) << response.raw;
     EXPECT_FALSE(response.result);
     EXPECT_EQ(response.error->kind, ErrorKind::Unavailable);
-    EXPECT_EQ(response.error->reason, "Timeout");
+    EXPECT_EQ(response.error->reason, ErrorReason::Timeout);
     EXPECT_EQ(nlohmann::json::parse(response.raw).at("error").at("reason"), "Timeout");
     // The owner saved all four of its passes, beside the four earlier anomaly ticks in that range.
     const sentinel::storage::SQLiteReader reader(database);

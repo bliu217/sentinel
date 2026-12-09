@@ -156,7 +156,7 @@ namespace {
 }
 
 [[nodiscard]] std::string refuse(ErrorKind kind, std::string message,
-    const std::optional<std::string>& reason = std::nullopt) {
+    const std::optional<ErrorReason>& reason = std::nullopt) {
     Json error{{"kind", kind}, {"message", std::move(message)}};
     if (reason) error["reason"] = *reason;
     return Json{{"protocol", PROTOCOL_VERSION}, {"error", std::move(error)}}.dump();
