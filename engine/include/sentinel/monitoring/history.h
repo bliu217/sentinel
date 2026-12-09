@@ -31,7 +31,7 @@ class HistoryQueries {
 public:
     /** `sampleInterval` is the owner's time between sampling passes, which sets each bucket's expected ticks. */
     HistoryQueries(std::filesystem::path database, std::function<MonitoringState()> readState,
-        std::chrono::milliseconds sampleInterval = MonitoringConfig{}.sampleInterval);
+        std::chrono::milliseconds sampleInterval);
     HistoryQueries(std::filesystem::path database, std::function<MonitoringState()> readState,
         std::chrono::milliseconds sampleInterval, detail::HistoryInputs inputs);
     ~HistoryQueries();

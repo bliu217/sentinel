@@ -1465,7 +1465,7 @@ TEST_F(MonitoringTest, AnomaliesQueryReturnsSavedAnomaliesInRangeWithProcessGrou
         {30, EventType::HighCpu, EventState::Stopped, 40, {L"Cursor"}},
         {40, EventType::SamplingDelay, EventState::Occurred, 2500, {}}});
     Monitor monitor({}, directory / "diagnostics.log", inputs());
-    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
     MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
     monitor.poll();
 
@@ -1492,7 +1492,7 @@ TEST_F(MonitoringTest, AnomaliesQueryFiltersByTypeAndByProcessGroupAliasAnswersI
         {4, EventType::SamplingDelay, EventState::Occurred, 2500, {}},
         {5, EventType::HighMemory, EventState::Stopped, 50, {L"Cursor"}}});
     Monitor monitor({}, directory / "diagnostics.log", inputs());
-    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
     MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
     const MonitoringClient client(channel);
     const auto occurred = [&](nlohmann::json params) {
@@ -1536,7 +1536,7 @@ TEST_F(MonitoringTest, AnomaliesQueryMatchesNonAsciiProcessGroupNamesCaseInsensi
         {2, EventType::HighCpu, EventState::Started, 95, {L"\u041f\u0440\u0438\u0432\u0435\u0442.exe"}},
         {3, EventType::HighCpu, EventState::Started, 95, {L"editeur.exe"}}});
     Monitor monitor({}, directory / "diagnostics.log", inputs());
-    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
     MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
     const auto occurred = [&](const std::wstring& group) {
         const Response response = MonitoringClient(channel).request("anomalies",
@@ -1566,7 +1566,7 @@ TEST_F(MonitoringTest, AnomaliesQueryPagesOf200ReturnEveryAnomalyInTheRangeExact
     const auto database = directory / "sentinel.db";
     saveAnomalies(database, anomalies);
     Monitor monitor({}, directory / "diagnostics.log", inputs());
-    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
     MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
     const MonitoringClient client(channel);
 
@@ -1599,7 +1599,7 @@ TEST_F(MonitoringTest, AnomaliesQueryAnswersSavedHistoryWhileRecoveringAndFailed
     saveAnomalies(database, {{1, EventType::HighCpu, EventState::Started, 95, {L"Cursor"}},
         {2, EventType::HighCpu, EventState::Stopped, 40, {L"Cursor"}}});
     Monitor monitor({}, directory / "diagnostics.log", inputs());
-    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
     MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
     const MonitoringClient client(channel);
     const auto query = [&] {
@@ -1633,7 +1633,7 @@ TEST_F(MonitoringTest, AnomaliesQueryIsUnavailableNotEmptyWhenTheReadConnectionC
     Monitor monitor({}, directory / "diagnostics.log", inputs());
     monitor.poll();
     const auto expectUnavailable = [&](const std::filesystem::path& database, const char* situation) {
-        const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+        const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
         MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
         const Response response = MonitoringClient(channel).request("anomalies", {{"from", 0}, {"to", 10'000}});
         ASSERT_TRUE(response.error) << situation << ": " << response.raw;
@@ -1907,7 +1907,7 @@ TEST_F(MonitoringTest, AnomaliesPageOverTheFourMebibyteResponseLimitIsRefusedAsT
     const auto database = directory / "sentinel.db";
     saveAnomalies(database, anomalies);
     Monitor monitor({}, directory / "diagnostics.log", inputs());
-    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
     MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
     const MonitoringClient client(channel);
 
@@ -1939,7 +1939,7 @@ TEST_F(MonitoringTest, AnomaliesQueryRefusesMalformedParamsWithInvalidParams) {
     const auto database = directory / "sentinel.db";
     saveAnomalies(database, {{1, EventType::HighCpu, EventState::Started, 95, {}}});
     Monitor monitor({}, directory / "diagnostics.log", inputs());
-    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
     MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
     const MonitoringClient client(channel);
     const nlohmann::json range{{"from", 0}, {"to", 10'000}};
@@ -1976,7 +1976,7 @@ TEST_F(MonitoringTest, SystemSeriesQueryReturnsCpuAndMemoryMinimumAverageAndMaxi
     saveSystemTicks(database, {{9'000, 99, 9999}, {10'000, 10, 100}, {11'000, 20, 300}, {12'000, 60, 200},
         {13'000, 30, 400}, {14'500, 50, 800}, {16'000, 99, 9999}});
     Monitor monitor({}, directory / "diagnostics.log", inputs());
-    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
     MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
     monitor.poll();
 
@@ -2027,7 +2027,7 @@ TEST_F(MonitoringTest, SystemSeriesQueryRefusesMoreThan1000BucketsAndMalformedPa
     const auto database = directory / "sentinel.db";
     saveSystemTicks(database, {{0, 10, 100}});
     Monitor monitor({}, directory / "diagnostics.log", inputs());
-    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
     MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
     const MonitoringClient client(channel);
     const auto series = [](std::int64_t from, std::int64_t to, nlohmann::json bucket) {
@@ -2075,7 +2075,7 @@ TEST_F(MonitoringTest, SystemSeriesQueryAnswersWhileRecoveringAndFailedAndIsUnav
     const auto database = directory / "sentinel.db";
     saveSystemTicks(database, {{0, 10, 100}, {1'000, 30, 300}});
     Monitor monitor({}, directory / "diagnostics.log", inputs());
-    const HistoryQueries history(database, [&] { return monitor.read().health.state; });
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
     MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
     const MonitoringClient client(channel);
     const nlohmann::json range{{"from", 0}, {"to", 2'000}, {"bucket", 2'000}};
@@ -2103,7 +2103,7 @@ TEST_F(MonitoringTest, SystemSeriesQueryAnswersWhileRecoveringAndFailedAndIsUnav
     EXPECT_EQ(failed.at("buckets").at(0).at("cpuUsagePercent").at("avg"), 20.0);
 
     // A database that cannot be read is Unavailable, never a series of empty buckets.
-    const HistoryQueries missing(directory / "missing.db", [&] { return monitor.read().health.state; });
+    const HistoryQueries missing(directory / "missing.db", [&] { return monitor.read().health.state; }, 1s);
     MonitoringOwner missingOwner([&] { return monitor.read(); }, channel + L"-missing", historyMethods(missing));
     const Response unreadable = MonitoringClient(channel + L"-missing").request("systemSeries", range);
     ASSERT_TRUE(unreadable.error) << unreadable.raw;
