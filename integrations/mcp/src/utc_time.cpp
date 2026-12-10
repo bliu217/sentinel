@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <format>
+#include <optional>
 #include <string_view>
 
 namespace sentinel::mcp::detail {
@@ -49,12 +50,19 @@ public:
         return value;
     }
     /** Consume the next character if it is one of `choices`; returns it, or nothing. */
-    [[nodiscard]] char next(std::string_view choices) {
-        if (isAtEnd() || choices.find(text_[at_]) == std::string_view::npos) return '\0';
+    [[nodiscard]] std::optional<char> next(std::string_view choices) {
+        if (isAtEnd() || choices.find(text_[at_]) == std::string_view::npos) return std::nullopt;
         return text_[at_++];
     }
-    void require(std::string_view choices) {
-        if (next(choices) == '\0') refuse();
+    /** Consume the next character, which must be one of `choices`, and return it. */
+    char require(std::string_view choices) {
+        const std::optional<char> found = next(choices);
+        if (!found) refuse();
+        return *found;
+    }
+    /** Refuse anything left after the timestamp. */
+    void requireEnd() const {
+        if (!isAtEnd()) refuse();
     }
     /** Fractional seconds after the `.`: whole milliseconds, rounded up past the third digit. */
     [[nodiscard]] std::chrono::milliseconds fraction() {
@@ -70,10 +78,11 @@ public:
         for (std::size_t place = at_ - start; place < 3; ++place) milliseconds *= 10;
         return std::chrono::milliseconds(milliseconds + (hasRemainder ? 1 : 0));
     }
+private:
     [[noreturn]] static void refuse() {
         throw InvalidTime("is not an RFC 3339 timestamp such as 2026-12-09T10:15:30Z");
     }
-private:
+
     std::string_view text_;
     std::size_t at_{0};
 };
@@ -94,23 +103,21 @@ std::chrono::sys_time<std::chrono::milliseconds> parseRfc3339(std::string_view t
     const int minute = reader.number(2);
     reader.require(":");
     const int second = reader.number(2);
-    const milliseconds fraction = reader.next(".") != '\0' ? reader.fraction() : milliseconds(0);
+    const milliseconds fraction = reader.next(".") ? reader.fraction() : milliseconds(0);
     if (reader.isAtEnd()) {
         throw InvalidTime("has no UTC offset, so its time zone is ambiguous; add Z for UTC or the local offset, "
             "such as +02:00");
     }
     minutes offset{0};
-    if (const char sign = reader.next("Zz+-"); sign == '+' || sign == '-') {
+    if (const char sign = reader.require("Zz+-"); sign == '+' || sign == '-') {
         const int offsetHours = reader.number(2);
         reader.require(":");
         const int offsetMinutes = reader.number(2);
         if (offsetHours > 23 || offsetMinutes > 59) throw InvalidTime("has an offset that is not a real one");
         offset = hours(offsetHours) + minutes(offsetMinutes);
         if (sign == '-') offset = -offset;
-    } else if (sign == '\0') {
-        Rfc3339Reader::refuse();
     }
-    if (!reader.isAtEnd()) Rfc3339Reader::refuse();
+    reader.requireEnd();
     const year_month_day date{year(yearNumber), month(static_cast<unsigned>(monthNumber)),
         day(static_cast<unsigned>(dayNumber))};
     // A leap second (:60) is refused: the owner's clock, like Windows', never names one.
