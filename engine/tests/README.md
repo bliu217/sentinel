@@ -4,7 +4,7 @@ Tests cover the pure telemetry math, storage, anomaly detection, process groupin
 
 Framework: **GoogleTest** (v1.15.2 via CMake FetchContent) plus **CTest**. The test binary is `sentinel_tests`; it starts the helper executables `sentinel_test_owner`, `sentinel_test_cli`, and `sentinel` from the same build directory.
 
-The MCP adapter's tests are in `integrations/mcp/tests/mcp_test.cpp`, built as `sentinel_mcp_tests`. They feed JSON-RPC lines to the `sentinel_mcp` server in-process against a real owner on a unique pipe channel with a temporary SQLite database (for `anomalies` and `gaps`, an owner answering history whose passes, save failures, and power notifications the test drives), use a scripted pipe endpoint for each owner error kind, and spawn `sentinel_test_mcp`, the production adapter entry point whose owner channel comes from `SENTINEL_TEST_CHANNEL` (`mcp_test_channel.cpp`), over real stdio. CTest runs both test binaries.
+The MCP adapter's tests are in `integrations/mcp/tests/mcp_test.cpp`, built as `sentinel_mcp_tests`. They feed JSON-RPC lines to the `sentinel_mcp` server in-process against a real owner on a unique pipe channel with a temporary SQLite database (for the history tools, an owner answering history from saved ticks, anomalies and gaps, whose passes, save failures, and power notifications the test drives), use a scripted pipe endpoint for each owner error kind, and spawn `sentinel_test_mcp`, the production adapter entry point whose owner channel comes from `SENTINEL_TEST_CHANNEL` (`mcp_test_channel.cpp`), over real stdio. CTest runs both test binaries.
 
 ## Layout
 

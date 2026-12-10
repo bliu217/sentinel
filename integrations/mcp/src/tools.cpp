@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <format>
+#include <limits>
 
 namespace sentinel::mcp::detail {
 namespace {
@@ -219,11 +220,189 @@ void copyPaging(const Json& arguments, Json& params) {
         .narrowingAdvice = PAGE_NARROWING_ADVICE};
 }
 
+/** The largest `bucketSeconds` whose milliseconds the owner's whole-millisecond clock can hold. */
+constexpr std::uint64_t MAX_BUCKET_SECONDS = std::numeric_limits<std::int64_t>::max() / 1000;
+
+/** The most process groups `topProcessGroups` ranks; the owner refuses a larger `limit`. */
+constexpr int OWNER_MAX_RANKED_GROUPS = 100;
+
+/** The process group metrics `topProcessGroups` ranks by. */
+constexpr std::array<const char*, 2> RANKING_METRICS{"Cpu", "Memory"};
+
+/** The required argument `name`. */
+[[nodiscard]] const Json& requireArgument(const Json& arguments, const std::string& name) {
+    const auto value = arguments.find(name);
+    if (value == arguments.end()) throw InvalidArguments("`" + name + "` is required");
+    return *value;
+}
+
+/**
+ * The required `bucketSeconds`, a whole number of seconds greater than zero, as the owner's
+ * `bucket` milliseconds.
+ */
+[[nodiscard]] std::int64_t requireBucketMillis(const Json& arguments) {
+    const Json& value = requireArgument(arguments, "bucketSeconds");
+    const bool isPositive = value.is_number_unsigned() ? value.get<std::uint64_t>() > 0
+        : value.is_number_integer() && value.get<std::int64_t>() > 0;
+    if (!isPositive) throw InvalidArguments("`bucketSeconds` must be a whole number of seconds greater than zero");
+    if (value.get<std::uint64_t>() > MAX_BUCKET_SECONDS) {
+        throw InvalidArguments(std::format("`bucketSeconds` must be at most {}", MAX_BUCKET_SECONDS));
+    }
+    return value.get<std::int64_t>() * 1000;
+}
+
+/** Copy the required array of strings `name` into the owner's `params`. */
+void copyRequiredStrings(const Json& arguments, const std::string& name, Json& params) {
+    static_cast<void>(requireArgument(arguments, name));
+    copyStrings(arguments, name, params);
+}
+
+/** The owner's `from`, `to` and `bucket` for a series over the arguments' RFC 3339 range. */
+[[nodiscard]] Json seriesParams(const Json& arguments) {
+    Json params = rangeParams(arguments);
+    params["bucket"] = requireBucketMillis(arguments);
+    return params;
+}
+
+[[nodiscard]] Json bucketSecondsProperty() {
+    return {{"type", "integer"}, {"minimum", 1},
+        {"description", "Bucket length in whole seconds, such as 60 for minutes or 3600 for hours. A range holds "
+            "at most 1,000 buckets."}};
+}
+
+[[nodiscard]] Json seriesGroupsProperty() {
+    return {{"type", "array"}, {"items", {{"type", "string"}}}, {"minItems", 1}, {"maxItems", 20},
+        {"description", "1 to 20 process group names or executable aliases, such as `Cursor`, `cursor.exe`, "
+            "`vmmemWSL` or `notepad.exe`."}};
+}
+
+/** How a process group is named in a request and answered. */
+constexpr const char* GROUP_NAMES =
+    "Group names match case-insensitively and accept known executable aliases, so `cursor.exe` finds Cursor "
+    "and `vmmemWSL` finds WSL; other groups are named by their executable, such as `notepad.exe`. Results "
+    "always use canonical group names.";
+
+/** What a process group's statistics cover. */
+constexpr const char* GROUP_STATISTICS =
+    "Each tick saves only the process groups its pass selected (the busiest by CPU and by memory, plus "
+    "pinned groups), so a group's statistics cover only the ticks that saved it: `tickCount` counts them. "
+    "`cpuUsagePercent` is `{min, avg, max}` over the ticks on which at least one member was measured and "
+    "covers only the measured members; `workingSetBytes` and `privateBytes` cover every tick that saved "
+    "the group. `lowestCoverage` is `{measuredProcessCount, processCount}` of the tick with the smallest "
+    "measured share of members, such as 11 of 14, or null when that is unknown.";
+
+/** How a series' buckets are laid out. */
+constexpr const char* SERIES_BUCKETS =
+    "Buckets start at `from` and step by `bucketSeconds`; the last ends at `to` and may be shorter. Every "
+    "bucket in the range is listed in time order with `startUtc` and `endUtc`.";
+
+/** What a series' empty buckets and tick counts mean. */
+constexpr const char* SERIES_EVIDENCE =
+    "A bucket with `tickCount` 0 is listed with null statistics: values are never interpolated, so null is "
+    "missing evidence, not zero. Compare `tickCount` with `expectedTickCount`, the ticks one per sampling "
+    "interval would give: fewer means Sentinel saved only part of the bucket (check `gaps`); a bucket can "
+    "hold one tick more.";
+
+[[nodiscard]] Tool systemSeriesTool() {
+    return {
+        .definition = {
+            {"name", "systemSeries"},
+            {"title", "Sentinel system CPU and memory series"},
+            {"description", std::string(
+                "System CPU and memory on this Windows machine over the half-open range [`from`, `to`), "
+                "summarised in buckets of `bucketSeconds` seconds. Times in and out are RFC 3339; results are "
+                "UTC. ") + SERIES_BUCKETS + " Each bucket has `tickCount`, `expectedTickCount`, and "
+                "`cpuUsagePercent` and `memoryUsedBytes` as `{min, avg, max}` over its ticks with a system "
+                "sample. " + SERIES_EVIDENCE + " A range holds at most 1,000 buckets."},
+            {"inputSchema", {{"type", "object"},
+                {"properties", {
+                    {"from", timeProperty("Start of the range, inclusive")},
+                    {"to", timeProperty("End of the range, exclusive")},
+                    {"bucketSeconds", bucketSecondsProperty()}}},
+                {"required", {"from", "to", "bucketSeconds"}},
+                {"additionalProperties", false}}},
+            {"annotations", readOnlyAnnotations()}},
+        .ownerParams = [](const Json& arguments) { return seriesParams(arguments); },
+        .narrowingAdvice = "Ask again with larger buckets (a larger `bucketSeconds`) or a smaller time range."};
+}
+
+[[nodiscard]] Tool processGroupSeriesTool() {
+    return {
+        .definition = {
+            {"name", "processGroupSeries"},
+            {"title", "Sentinel process group series"},
+            {"description", std::string(
+                "Named process groups on this Windows machine over the half-open range [`from`, `to`), "
+                "summarised in buckets of `bucketSeconds` seconds, one `{name, buckets}` per group in request "
+                "order. Times in and out are RFC 3339; results are UTC. ") + SERIES_BUCKETS + " " +
+                GROUP_STATISTICS + " " + SERIES_EVIDENCE + " " + GROUP_NAMES + " Names that mean one group "
+                "answer it once, and a group the range never saved is answered with buckets of `tickCount` 0. "
+                "A range holds at most 1,000 buckets."},
+            {"inputSchema", {{"type", "object"},
+                {"properties", {
+                    {"from", timeProperty("Start of the range, inclusive")},
+                    {"to", timeProperty("End of the range, exclusive")},
+                    {"bucketSeconds", bucketSecondsProperty()},
+                    {"groups", seriesGroupsProperty()}}},
+                {"required", {"from", "to", "bucketSeconds", "groups"}},
+                {"additionalProperties", false}}},
+            {"annotations", readOnlyAnnotations()}},
+        .ownerParams = [](const Json& arguments) {
+            Json params = seriesParams(arguments);
+            copyRequiredStrings(arguments, "groups", params);
+            return params;
+        },
+        .narrowingAdvice =
+            "Ask again with larger buckets (a larger `bucketSeconds`), a smaller time range, or fewer `groups`."};
+}
+
+[[nodiscard]] Tool topProcessGroupsTool() {
+    return {
+        .definition = {
+            {"name", "topProcessGroups"},
+            {"title", "Sentinel top process groups"},
+            {"description", std::string(
+                "Ranks the process groups Sentinel saved on this Windows machine in the half-open range "
+                "[`from`, `to`) by `metric`: `Cpu` by average CPU over the ticks on which a member was "
+                "measured, `Memory` by average working set. Times in are RFC 3339. Returns at most `limit` "
+                "groups, highest first, ties by name, and `expectedTickCount` for the whole range, the ticks "
+                "one per sampling interval would give. Each group has `name` and the statistics of one "
+                "`processGroupSeries` bucket covering the whole range. ") + GROUP_STATISTICS + " Statistics "
+                "are null without the ticks to support them and never interpolated; a group never measured "
+                "ranks last by CPU. Compare `tickCount` with `expectedTickCount`: a group saved on few ticks "
+                "can rank high from a brief burst. " + GROUP_NAMES},
+            {"inputSchema", {{"type", "object"},
+                {"properties", {
+                    {"from", timeProperty("Start of the range, inclusive")},
+                    {"to", timeProperty("End of the range, exclusive")},
+                    {"metric", {{"type", "string"}, {"enum", RANKING_METRICS},
+                        {"description", "`Cpu` ranks by average CPU, `Memory` by average working set."}}},
+                    {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", OWNER_MAX_RANKED_GROUPS},
+                        {"description", std::format("The most groups to return, from 1 to {}.",
+                            OWNER_MAX_RANKED_GROUPS)}}}}},
+                {"required", {"from", "to", "metric", "limit"}},
+                {"additionalProperties", false}}},
+            {"annotations", readOnlyAnnotations()}},
+        .ownerParams = [](const Json& arguments) {
+            Json params = rangeParams(arguments);
+            const Json& metric = requireArgument(arguments, "metric");
+            if (!metric.is_string()) throw InvalidArguments("`metric` must be " + codeList(RANKING_METRICS));
+            params["metric"] = metric;
+            const Json& limit = requireArgument(arguments, "limit");
+            if (!limit.is_number_integer()) throw InvalidArguments("`limit` must be a whole number");
+            params["limit"] = limit;
+            return params;
+        },
+        .narrowingAdvice = "Ask again with a smaller `limit`."};
+}
+
 }  // namespace
 
 const std::vector<Tool>& tools() {
     static const std::vector<Tool> all{refusingUnknownArguments(statusTool()),
-        refusingUnknownArguments(anomaliesTool()), refusingUnknownArguments(gapsTool())};
+        refusingUnknownArguments(anomaliesTool()), refusingUnknownArguments(gapsTool()),
+        refusingUnknownArguments(systemSeriesTool()), refusingUnknownArguments(processGroupSeriesTool()),
+        refusingUnknownArguments(topProcessGroupsTool())};
     return all;
 }
 
