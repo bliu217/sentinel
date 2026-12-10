@@ -20,8 +20,9 @@ namespace detail { struct HistoryInputs; }
  * reason `Timeout`.
  *
  * Methods:
- * - `anomalies {from, to, types?, groups?, cursor?}`: anomalies that occurred in the UTC
- *   millisecond range `[from, to)`, with their captured process groups, in pages of 200.
+ * - `anomalies {from, to, types?, groups?, cursor?, limit?}`: anomalies that occurred in the UTC
+ *   millisecond range `[from, to)`, with their captured process groups, in pages of `limit`,
+ *   from 1 to 200 and 200 when absent.
  * - `systemSeries {from, to, bucket}`: system CPU and memory minimum, average, and maximum per
  *   bucket of `bucket` milliseconds over `[from, to)`, at most 1,000 buckets, each with its tick
  *   count and the ticks one per `sampleInterval` would have given. A bucket without ticks has
@@ -31,8 +32,9 @@ namespace detail { struct HistoryInputs; }
  *   private bytes, and the bucket's lowest member coverage, null when unknown.
  * - `topProcessGroups {from, to, metric, limit}`: process groups ranked by average CPU or
  *   working set over `[from, to)`, at most 100.
- * - `gaps {from, to, cursor?}`: monitoring gaps that overlap `[from, to)`, each with its start,
- *   end, and cause, in pages of 200, with `recordedSince`, the time gaps have been recorded since.
+ * - `gaps {from, to, cursor?, limit?}`: monitoring gaps that overlap `[from, to)`, each with its
+ *   start, end, and cause, in pages of `limit` as for `anomalies`, with `recordedSince`, the time
+ *   gaps have been recorded since.
  * Group names match case-insensitively and by known executable alias, history saved under any
  * name of a group is that group's, and answers use canonical names.
  */
