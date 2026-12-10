@@ -88,7 +88,7 @@ std::chrono::sys_time<std::chrono::milliseconds> parseRfc3339(std::string_view t
     const int monthNumber = reader.number(2);
     reader.require("-");
     const int dayNumber = reader.number(2);
-    reader.require("Tt ");
+    reader.require("Tt");
     const int hour = reader.number(2);
     reader.require(":");
     const int minute = reader.number(2);

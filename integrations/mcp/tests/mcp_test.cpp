@@ -691,6 +691,16 @@ TEST_F(McpServerTest, AnomaliesAndGapsPagesHoldAtMostFiftyAndFollowingNextCursor
     EXPECT_EQ(readAllPages("gaps", limited).second, (std::vector<std::size_t>{7, 7, 7, 7, 7, 7, 7, 7, 4}));
 }
 
+TEST_F(McpServerTest, RangeTimesMayUseLowerCaseTAndZAndAFractionPastAMillisecondRoundsUp) {
+    saveAnomalies(directory / "sentinel.db", {{1, EventType::HighCpu, EventState::Started, 95, {}},
+        {2, EventType::HighCpu, EventState::Stopped, 40, {}}});
+    const HistoryOwner owner(channel, directory);
+    static_cast<void>(initialize());
+    // A tenth of a microsecond past second 1 rounds up to 10:00:01.001Z, after the anomaly at second 1.
+    const json range{{"from", "2026-12-09t10:00:01.0000001z"}, {"to", "2026-12-09t10:00:03z"}};
+    EXPECT_EQ(occurredTimes(toolJson(callTool(2, "anomalies", range))), (Times{"2026-12-09T10:00:02.000Z"}));
+}
+
 TEST_F(McpServerTest, MalformedAnomaliesAndGapsArgumentsAreRefusedBeforeAnyOwnerCall) {
     // No owner runs: an argument the adapter let through would be answered "Sentinel isn't running".
     static_cast<void>(initialize());
@@ -711,8 +721,12 @@ TEST_F(McpServerTest, MalformedAnomaliesAndGapsArgumentsAreRefusedBeforeAnyOwner
         {with({{"from", "2026-12-09"}}), "not an RFC 3339 timestamp"},
         {with({{"from", "2026-12-09T10:00:00 UTC"}}), "not an RFC 3339 timestamp"},
         {with({{"from", "2026-12-09T10:00:00+0100"}}), "not an RFC 3339 timestamp"},
+        // RFC 3339's grammar separates the date and time with `T` or `t` only.
+        {with({{"from", "2026-12-09 10:00:00Z"}}), "not an RFC 3339 timestamp"},
         {with({{"from", "2026-02-30T10:00:00Z"}}), "not a real date and time"},
         {with({{"from", "2026-12-09T24:00:00Z"}}), "not a real date and time"},
+        // The owner's clock, like Windows', never names a leap second.
+        {with({{"from", "2016-12-31T23:59:60Z"}}), "not a real date and time"},
         {with({{"from", 1'796'810'400'000}}), "RFC 3339"},
         {json{{"to", "2026-12-09T11:00:00Z"}}, "`from` is required"},
         {json{{"from", "2026-12-09T10:00:00Z"}}, "`to` is required"},
