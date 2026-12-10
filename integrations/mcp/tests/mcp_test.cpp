@@ -485,7 +485,7 @@ TEST_F(McpServerTest, ToolsListHasTheReadOnlySeriesAndRankingToolsWithTheirEvide
         {"processGroupSeries", {"from", "to", "bucketSeconds", "groups"}, {"bucketSeconds", "from", "groups", "to"},
             {everyTool, seriesTools, groupTools}},
         {"topProcessGroups", {"from", "to", "metric", "limit"}, {"from", "limit", "metric", "to"},
-            {everyTool, groupTools, {"`Cpu`", "`Memory`", "brief burst"}}},
+            {everyTool, groupTools, {"`Cpu`", "`Memory`", "brief burst", "no ticks in the range has null statistics"}}},
     };
     for (const auto& tool : expected) {
         const json definition = findTool(tools, tool.name);
@@ -904,7 +904,8 @@ TEST_F(McpServerTest, MalformedSeriesAndRankingArgumentsAreRefusedBeforeAnyOwner
         {"processGroupSeries", with(groups, {{"groups", {"Cursor", 3}}}), "groups"},
         {"topProcessGroups", without(with(ranking, {}), "metric"), "`metric` is required"},
         {"topProcessGroups", without(with(ranking, {}), "limit"), "`limit` is required"},
-        {"topProcessGroups", with(ranking, {{"metric", 1}}), "metric"},
+        // The adapter checks only that `metric` is a string; the owner judges the name.
+        {"topProcessGroups", with(ranking, {{"metric", 1}}), "`metric` must be a string"},
         {"topProcessGroups", with(ranking, {{"limit", 2.5}}), "limit"},
         {"topProcessGroups", with(ranking, {{"limit", nullptr}}), "limit"},
         {"systemSeries", with(system, {{"verbose", true}}), "verbose"},
