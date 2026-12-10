@@ -426,7 +426,8 @@ TEST_F(McpServerTest, ToolsListHasTheReadOnlyAnomaliesAndGapsToolsWithTheirEvide
     const json tools = request(2, "tools/list").at("result").at("tools");
     std::vector<std::string> names;
     for (const json& tool : tools) names.push_back(tool.at("name"));
-    EXPECT_EQ(names, (std::vector<std::string>{"status", "anomalies", "gaps"}));
+    EXPECT_EQ(names, (std::vector<std::string>{"status", "anomalies", "gaps", "systemSeries", "processGroupSeries",
+        "topProcessGroups"}));
     const struct {
         const char* name;
         std::vector<std::string> required;
@@ -460,6 +461,62 @@ TEST_F(McpServerTest, ToolsListHasTheReadOnlyAnomaliesAndGapsToolsWithTheirEvide
             EXPECT_NE(description.find(covered), std::string::npos) << tool.name << ": " << covered << " in " << description;
         }
     }
+}
+
+TEST_F(McpServerTest, ToolsListHasTheReadOnlySeriesAndRankingToolsWithTheirEvidenceRules) {
+    static_cast<void>(initialize());
+    const json tools = request(2, "tools/list").at("result").at("tools");
+    // What every series and ranking tool says about its statistics.
+    const std::vector<const char*> everyTool{"null", "never interpolated", "`tickCount`", "`expectedTickCount`",
+        "RFC 3339"};
+    // What both series tools say about their buckets.
+    const std::vector<const char*> seriesTools{"start at `from`", "may be shorter", "`tickCount` 0",
+        "null statistics", "`bucketSeconds`"};
+    // What both process group tools say about a group's statistics and names.
+    const std::vector<const char*> groupTools{"only the ticks that saved", "measured", "`lowestCoverage`",
+        "cursor.exe", "vmmemWSL", "canonical"};
+    const struct {
+        const char* name;
+        std::vector<std::string> required;
+        std::vector<std::string> properties;
+        std::vector<std::vector<const char*>> covered;
+    } expected[]{
+        {"systemSeries", {"from", "to", "bucketSeconds"}, {"bucketSeconds", "from", "to"}, {everyTool, seriesTools}},
+        {"processGroupSeries", {"from", "to", "bucketSeconds", "groups"}, {"bucketSeconds", "from", "groups", "to"},
+            {everyTool, seriesTools, groupTools}},
+        {"topProcessGroups", {"from", "to", "metric", "limit"}, {"from", "limit", "metric", "to"},
+            {everyTool, groupTools, {"`Cpu`", "`Memory`", "brief burst", "no ticks in the range has null statistics"}}},
+    };
+    for (const auto& tool : expected) {
+        const json definition = findTool(tools, tool.name);
+        ASSERT_TRUE(definition.is_object()) << tool.name;
+        EXPECT_FALSE(definition.at("title").get<std::string>().empty()) << tool.name;
+        EXPECT_EQ(definition.at("annotations").at("readOnlyHint"), true) << tool.name;
+        EXPECT_EQ(definition.at("annotations").at("openWorldHint"), false) << tool.name;
+        EXPECT_FALSE(definition.contains("outputSchema")) << tool.name;
+        const json& schema = definition.at("inputSchema");
+        EXPECT_EQ(schema.at("type"), "object") << tool.name;
+        EXPECT_EQ(schema.at("additionalProperties"), false) << tool.name;
+        EXPECT_EQ(schema.at("required").get<std::vector<std::string>>(), tool.required) << tool.name;
+        std::vector<std::string> properties;
+        for (const auto& [property, ignored] : schema.at("properties").items()) properties.push_back(property);
+        EXPECT_EQ(properties, tool.properties) << tool.name;
+        if (schema.at("properties").contains("bucketSeconds")) {
+            EXPECT_EQ(schema.at("properties").at("bucketSeconds").at("type"), "integer") << tool.name;
+            EXPECT_EQ(schema.at("properties").at("bucketSeconds").at("minimum"), 1) << tool.name;
+        }
+        const std::string description = definition.at("description");
+        for (const auto& phrases : tool.covered) {
+            for (const char* covered : phrases) {
+                EXPECT_NE(description.find(covered), std::string::npos) << tool.name << ": " << covered << " in " << description;
+            }
+        }
+    }
+    const json ranking = findTool(tools, "topProcessGroups").at("inputSchema").at("properties");
+    EXPECT_EQ(ranking.at("limit").at("type"), "integer");
+    EXPECT_EQ(ranking.at("limit").at("minimum"), 1);
+    EXPECT_EQ(ranking.at("limit").at("maximum"), 100);
+    EXPECT_EQ(ranking.at("metric").at("enum"), json({"Cpu", "Memory"}));
 }
 
 TEST_F(McpServerTest, StatusToolReturnsTheOwnersStatusWithRfc3339TimesAndNowUtcFromTheAdapterClock) {
@@ -689,6 +746,239 @@ TEST_F(McpServerTest, AnomaliesAndGapsPagesHoldAtMostFiftyAndFollowingNextCursor
     json limited = range;
     limited["limit"] = 7;
     EXPECT_EQ(readAllPages("gaps", limited).second, (std::vector<std::size_t>{7, 7, 7, 7, 7, 7, 7, 7, 4}));
+}
+
+/** One process group saved with a tick. */
+struct SavedGroup {
+    std::wstring name;
+    double cpuUsagePercent{};
+    std::uint64_t workingSetBytes{};
+    std::uint64_t privateBytes{};
+    std::size_t processCount{};
+    std::size_t measuredProcessCount{};
+};
+
+/** One tick saved `second` seconds into the history, with its system CPU and the process groups it selected. */
+struct SavedTick {
+    int second{};
+    double systemCpuUsagePercent{};
+    std::vector<SavedGroup> groups;
+};
+
+void saveTicks(const std::filesystem::path& database, const std::vector<SavedTick>& ticks) {
+    sentinel::storage::SQLiteStore store(database);
+    for (const SavedTick& tick : ticks) {
+        const auto time = historyUtc(std::chrono::seconds(tick.second));
+        sentinel::telemetry::ProcessGroupSnapshot snapshot;
+        snapshot.time.utc = time;
+        for (const SavedGroup& group : tick.groups) {
+            snapshot.groups.push_back({.name = group.name, .cpuUsagePercent = group.cpuUsagePercent,
+                .workingSetBytes = group.workingSetBytes, .privateBytes = group.privateBytes,
+                .processCount = group.processCount, .measuredProcessCount = group.measuredProcessCount});
+        }
+        store.writeTick(time, sentinel::telemetry::SystemSample{.cpuUsagePercent = tick.systemCpuUsagePercent,
+            .memoryUsedBytes = 73, .memoryAvailableBytes = 27, .utcTimestamp = time}, snapshot, {});
+    }
+}
+
+/** Ticks at seconds 0 to 2 of the history; Cursor is saved on the first two and WSL on the first. */
+const std::vector<SavedTick> GROUP_TICKS{
+    {0, 10, {{L"Cursor", 10, 100, 50, 14, 14}, {L"WSL", 5, 1000, 900, 1, 1}}},
+    {1, 30, {{L"Cursor", 30, 300, 70, 14, 11}}},
+    {2, 20, {}}};
+
+/** `result` without its `monitoringState`, which the test owner's unpolled monitor decides. */
+[[nodiscard]] json withoutMonitoringState(json result) {
+    EXPECT_TRUE(result.at("monitoringState").is_string()) << result.dump();
+    result.erase("monitoringState");
+    return result;
+}
+
+TEST_F(McpServerTest, SystemSeriesReturnsBucketsOfBucketSecondsWithRfc3339EdgesAndNullStatisticsWhereNoTickWasSaved) {
+    saveTicks(directory / "sentinel.db", GROUP_TICKS);
+    const HistoryOwner owner(channel, directory);
+    static_cast<void>(initialize());
+    // 10:00:00Z to 10:00:12Z in 5-second buckets, the end written with a -08:00 offset: the last bucket is shorter.
+    const json series = toolJson(callTool(2, "systemSeries",
+        {{"from", "2026-12-09T10:00:00Z"}, {"to", "2026-12-09T02:00:12-08:00"}, {"bucketSeconds", 5}}));
+    EXPECT_EQ(withoutMonitoringState(series), json::parse(R"({"buckets": [
+        {"startUtc": "2026-12-09T10:00:00.000Z", "endUtc": "2026-12-09T10:00:05.000Z", "tickCount": 3,
+         "expectedTickCount": 5, "cpuUsagePercent": {"min": 10.0, "avg": 20.0, "max": 30.0},
+         "memoryUsedBytes": {"min": 73, "avg": 73.0, "max": 73}},
+        {"startUtc": "2026-12-09T10:00:05.000Z", "endUtc": "2026-12-09T10:00:10.000Z", "tickCount": 0,
+         "expectedTickCount": 5, "cpuUsagePercent": null, "memoryUsedBytes": null},
+        {"startUtc": "2026-12-09T10:00:10.000Z", "endUtc": "2026-12-09T10:00:12.000Z", "tickCount": 0,
+         "expectedTickCount": 2, "cpuUsagePercent": null, "memoryUsedBytes": null}]})"));
+}
+
+TEST_F(McpServerTest, ProcessGroupSeriesAnswersAliasesUnderCanonicalNamesWithNullStatisticsWhereTheGroupWasNotSaved) {
+    saveTicks(directory / "sentinel.db", GROUP_TICKS);
+    const HistoryOwner owner(channel, directory);
+    static_cast<void>(initialize());
+    const json series = toolJson(callTool(2, "processGroupSeries", {{"from", "2026-12-09T10:00:00Z"},
+        {"to", "2026-12-09T10:00:10Z"}, {"bucketSeconds", 5}, {"groups", {"cursor.exe", "vmmemWSL"}}}));
+    const json emptyBucket = json::parse(R"({"startUtc": "2026-12-09T10:00:05.000Z",
+        "endUtc": "2026-12-09T10:00:10.000Z", "tickCount": 0, "expectedTickCount": 5, "cpuUsagePercent": null,
+        "workingSetBytes": null, "privateBytes": null, "lowestCoverage": null})");
+    json expected = json::parse(R"({"groups": [
+        {"name": "Cursor", "buckets": [
+            {"startUtc": "2026-12-09T10:00:00.000Z", "endUtc": "2026-12-09T10:00:05.000Z", "tickCount": 2,
+             "expectedTickCount": 5, "cpuUsagePercent": {"min": 10.0, "avg": 20.0, "max": 30.0},
+             "workingSetBytes": {"min": 100, "avg": 200.0, "max": 300},
+             "privateBytes": {"min": 50, "avg": 60.0, "max": 70},
+             "lowestCoverage": {"measuredProcessCount": 11, "processCount": 14}}]},
+        {"name": "WSL", "buckets": [
+            {"startUtc": "2026-12-09T10:00:00.000Z", "endUtc": "2026-12-09T10:00:05.000Z", "tickCount": 1,
+             "expectedTickCount": 5, "cpuUsagePercent": {"min": 5.0, "avg": 5.0, "max": 5.0},
+             "workingSetBytes": {"min": 1000, "avg": 1000.0, "max": 1000},
+             "privateBytes": {"min": 900, "avg": 900.0, "max": 900},
+             "lowestCoverage": {"measuredProcessCount": 1, "processCount": 1}}]}]})");
+    for (json& group : expected.at("groups")) group.at("buckets").push_back(emptyBucket);
+    EXPECT_EQ(withoutMonitoringState(series), expected);
+}
+
+TEST_F(McpServerTest, TopProcessGroupsRanksGroupsByTheMetricUnderCanonicalNamesWithTheRangesExpectedTickCount) {
+    saveTicks(directory / "sentinel.db", GROUP_TICKS);
+    const HistoryOwner owner(channel, directory);
+    static_cast<void>(initialize());
+    const json range{{"from", "2026-12-09T10:00:00Z"}, {"to", "2026-12-09T10:00:10Z"}};
+    const auto ranked = [&](int id, const char* metric, int limit) {
+        json arguments = range;
+        arguments.update({{"metric", metric}, {"limit", limit}});
+        return toolJson(callTool(id, "topProcessGroups", arguments));
+    };
+    const json byCpu = ranked(2, "Cpu", 5);
+    EXPECT_EQ(withoutMonitoringState(byCpu), json::parse(R"({"expectedTickCount": 10, "groups": [
+        {"name": "Cursor", "tickCount": 2, "cpuUsagePercent": {"min": 10.0, "avg": 20.0, "max": 30.0},
+         "workingSetBytes": {"min": 100, "avg": 200.0, "max": 300},
+         "privateBytes": {"min": 50, "avg": 60.0, "max": 70},
+         "lowestCoverage": {"measuredProcessCount": 11, "processCount": 14}},
+        {"name": "WSL", "tickCount": 1, "cpuUsagePercent": {"min": 5.0, "avg": 5.0, "max": 5.0},
+         "workingSetBytes": {"min": 1000, "avg": 1000.0, "max": 1000},
+         "privateBytes": {"min": 900, "avg": 900.0, "max": 900},
+         "lowestCoverage": {"measuredProcessCount": 1, "processCount": 1}}]})"));
+    const json byMemory = ranked(3, "Memory", 1);
+    ASSERT_EQ(byMemory.at("groups").size(), 1u) << byMemory.dump();
+    EXPECT_EQ(byMemory.at("groups").at(0).at("name"), "WSL");
+}
+
+TEST_F(McpServerTest, MalformedSeriesAndRankingArgumentsAreRefusedBeforeAnyOwnerCall) {
+    // No owner runs: an argument the adapter let through would be answered "Sentinel isn't running".
+    static_cast<void>(initialize());
+    const json range{{"from", "2026-12-09T10:00:00Z"}, {"to", "2026-12-09T11:00:00+01:00"}};
+    const auto with = [&](const json& base, const json& changes) {
+        json arguments = range;
+        arguments.update(base);
+        if (!changes.is_null()) arguments.update(changes);
+        return arguments;
+    };
+    const auto without = [&](json arguments, const char* name) {
+        arguments.erase(name);
+        return arguments;
+    };
+    const json system{{"bucketSeconds", 60}};
+    const json groups{{"bucketSeconds", 60}, {"groups", {"Cursor"}}};
+    const json ranking{{"metric", "Cpu"}, {"limit", 10}};
+    const struct {
+        const char* tool;
+        json arguments;
+        const char* named;
+    } malformed[]{
+        {"systemSeries", with(system, {{"from", "2026-12-09T10:00:00"}}), "UTC offset"},
+        {"processGroupSeries", with(groups, {{"to", "2026-12-09T11:00:00"}}), "UTC offset"},
+        {"topProcessGroups", with(ranking, {{"from", "2026-12-09T10:00:00"}}), "UTC offset"},
+        {"systemSeries", with(system, {{"from", "yesterday"}}), "not an RFC 3339 timestamp"},
+        {"systemSeries", with(system, {{"bucketSeconds", 2.5}}), "bucketSeconds"},
+        {"processGroupSeries", with(groups, {{"bucketSeconds", 2.5}}), "bucketSeconds"},
+        {"systemSeries", with(system, {{"bucketSeconds", "60"}}), "bucketSeconds"},
+        {"systemSeries", with(system, {{"bucketSeconds", 0}}), "bucketSeconds"},
+        {"systemSeries", with(system, {{"bucketSeconds", -60}}), "bucketSeconds"},
+        // Too many seconds for the owner's milliseconds; it is never wrapped into a small bucket.
+        {"systemSeries", with(system, {{"bucketSeconds", 9'223'372'036'854'776}}), "bucketSeconds"},
+        {"systemSeries", with(system, {{"bucketSeconds", 18'446'744'073'709'551'615u}}), "bucketSeconds"},
+        {"systemSeries", with(system, {{"bucketSeconds", nullptr}}), "bucketSeconds"},
+        {"systemSeries", range, "`bucketSeconds` is required"},
+        {"processGroupSeries", without(with(groups, {}), "bucketSeconds"), "`bucketSeconds` is required"},
+        {"processGroupSeries", without(with(groups, {}), "groups"), "`groups` is required"},
+        {"processGroupSeries", with(groups, {{"groups", "Cursor"}}), "groups"},
+        {"processGroupSeries", with(groups, {{"groups", {"Cursor", 3}}}), "groups"},
+        {"topProcessGroups", without(with(ranking, {}), "metric"), "`metric` is required"},
+        {"topProcessGroups", without(with(ranking, {}), "limit"), "`limit` is required"},
+        // The adapter checks only that `metric` is a string; the owner judges the name.
+        {"topProcessGroups", with(ranking, {{"metric", 1}}), "`metric` must be a string"},
+        {"topProcessGroups", with(ranking, {{"limit", 2.5}}), "limit"},
+        {"topProcessGroups", with(ranking, {{"limit", nullptr}}), "limit"},
+        {"systemSeries", with(system, {{"verbose", true}}), "verbose"},
+        {"systemSeries", with(system, {{"groups", {"Cursor"}}}), "groups"},
+        {"processGroupSeries", with(groups, {{"limit", 10}}), "limit"},
+        {"topProcessGroups", with(ranking, {{"bucketSeconds", 60}}), "bucketSeconds"},
+    };
+    int id = 2;
+    for (const auto& [tool, arguments, named] : malformed) {
+        const json reply = callTool(id++, tool, arguments);
+        ASSERT_TRUE(reply.contains("error")) << tool << " " << arguments.dump() << " gave " << reply.dump();
+        EXPECT_EQ(reply.at("error").at("code"), -32602) << tool << " " << arguments.dump();
+        const std::string message = reply.at("error").at("message");
+        EXPECT_NE(message.find(named), std::string::npos) << tool << " " << arguments.dump() << " gave " << message;
+    }
+    // Well-formed arguments reach the owner, which is not running.
+    for (const auto& [tool, arguments] : {std::pair{"systemSeries", with(system, {})},
+             std::pair{"processGroupSeries", with(groups, {})}, std::pair{"topProcessGroups", with(ranking, {})}}) {
+        EXPECT_NE(toolError(callTool(id++, tool, arguments)).find("Sentinel isn't running"), std::string::npos) << tool;
+    }
+}
+
+TEST_F(McpServerTest, OwnerRefusalsOfSeriesAndRankingArgumentsReachTheAgentAsItsInvalidParamsMessage) {
+    const HistoryOwner owner(channel, directory);
+    static_cast<void>(initialize());
+    const json hour{{"from", "2026-12-09T10:00:00Z"}, {"to", "2026-12-09T11:00:00Z"}};
+    const auto with = [&](const json& changes) {
+        json arguments = hour;
+        arguments.update(changes);
+        return arguments;
+    };
+    // An hour of 1-second buckets is 3,600 buckets.
+    EXPECT_EQ(toolError(callTool(2, "systemSeries", with({{"bucketSeconds", 1}}))),
+        "The range holds 3600 buckets; at most 1000 are allowed, so choose a larger bucket");
+    EXPECT_EQ(toolError(callTool(3, "processGroupSeries", with({{"bucketSeconds", 1}, {"groups", {"Cursor"}}}))),
+        "The range holds 3600 buckets; at most 1000 are allowed, so choose a larger bucket");
+    EXPECT_EQ(toolError(callTool(4, "systemSeries", {{"from", "2026-12-09T11:00:00Z"},
+        {"to", "2026-12-09T10:00:00Z"}, {"bucketSeconds", 60}})), "to must not be earlier than from");
+    std::vector<std::string> twentyOne;
+    for (int index = 0; index < 21; ++index) twentyOne.push_back(std::format("group{}.exe", index));
+    EXPECT_EQ(toolError(callTool(5, "processGroupSeries", with({{"bucketSeconds", 60}, {"groups", twentyOne}}))),
+        "groups must be an array of 1 to 20 process group names");
+    EXPECT_EQ(toolError(callTool(6, "processGroupSeries", with({{"bucketSeconds", 60}, {"groups", json::array()}}))),
+        "groups must be an array of 1 to 20 process group names");
+    EXPECT_EQ(toolError(callTool(7, "topProcessGroups", with({{"metric", "Disk"}, {"limit", 10}}))),
+        "metric must be Cpu or Memory");
+    EXPECT_EQ(toolError(callTool(8, "topProcessGroups", with({{"metric", "Cpu"}, {"limit", 101}}))),
+        "limit must be a whole number from 1 to 100");
+}
+
+TEST_F(McpServerTest, SeriesOverFortyThousandCharactersIsReplacedByAdviceNamingLargerBucketsASmallerRangeOrFewerGroups) {
+    saveTicks(directory / "sentinel.db", GROUP_TICKS);
+    const HistoryOwner owner(channel, directory);
+    static_cast<void>(initialize());
+    // 1,000 empty one-second buckets, and 10 groups of 100, are each well over 40,000 characters.
+    const json range{{"from", "2026-12-09T10:00:00Z"}, {"to", "2026-12-09T10:16:40Z"}, {"bucketSeconds", 1}};
+    const std::string system = toolError(callTool(2, "systemSeries", range));
+    json manyGroups = range;
+    manyGroups["to"] = "2026-12-09T10:01:40Z";
+    manyGroups["groups"] = json::array();
+    for (int index = 0; index < 10; ++index) manyGroups["groups"].push_back(std::format("group{}.exe", index));
+    const std::string groups = toolError(callTool(3, "processGroupSeries", manyGroups));
+    for (const std::string& message : {system, groups}) {
+        EXPECT_NE(message.find("over the 40000-character limit"), std::string::npos) << message;
+        EXPECT_NE(message.find("larger buckets"), std::string::npos) << message;
+        EXPECT_NE(message.find("smaller time range"), std::string::npos) << message;
+        EXPECT_LT(message.size(), 1000u);
+    }
+    EXPECT_NE(groups.find("fewer `groups`"), std::string::npos) << groups;
+    // Following the advice works.
+    json larger = range;
+    larger["bucketSeconds"] = 60;
+    EXPECT_EQ(toolJson(callTool(4, "systemSeries", larger)).at("buckets").size(), 17u);
 }
 
 TEST_F(McpServerTest, RangeTimesMayUseLowerCaseTAndZAndAFractionPastAMillisecondRoundsUp) {
