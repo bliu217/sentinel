@@ -5,6 +5,7 @@
 #include <chrono>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace sentinel::mcp::detail {
 
@@ -13,6 +14,20 @@ class TimeOutOfRange : public std::out_of_range {
 public:
     using std::out_of_range::out_of_range;
 };
+
+/** Text that is not an RFC 3339 timestamp with an offset; the message says what is wrong. */
+class InvalidTime : public std::invalid_argument {
+public:
+    using std::invalid_argument::invalid_argument;
+};
+
+/**
+ * The time an RFC 3339 timestamp names, such as `2026-12-09T10:15:30Z` or
+ * `2026-12-09T02:15:30.5-08:00`, rounded up to a whole millisecond so a half-open range of whole
+ * milliseconds keeps its meaning. The offset is required: a time without one is ambiguous. Throws
+ * `InvalidTime` for text that does not parse, names no offset, or names no real date and time.
+ */
+[[nodiscard]] std::chrono::sys_time<std::chrono::milliseconds> parseRfc3339(std::string_view text);
 
 /** An RFC 3339 UTC time with millisecond precision, such as `2026-12-09T10:15:30.250Z`. */
 [[nodiscard]] std::string formatUtc(std::chrono::system_clock::time_point time);

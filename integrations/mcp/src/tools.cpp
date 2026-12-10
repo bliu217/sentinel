@@ -2,6 +2,11 @@
 
 #include "utc_time.h"
 
+#include <algorithm>
+#include <cstdint>
+#include <initializer_list>
+#include <string_view>
+
 namespace sentinel::mcp::detail {
 namespace {
 
@@ -33,10 +38,158 @@ using Json = nlohmann::json;
         }};
 }
 
+/** The page size `anomalies` and `gaps` ask the owner for when the agent names none. */
+constexpr int DEFAULT_PAGE_LIMIT = 50;
+
+/** Refuse any argument of `tool` that is not in `known`. */
+void refuseUnknown(const Json& arguments, const std::string& tool, std::initializer_list<std::string_view> known) {
+    for (const auto& [name, value] : arguments.items()) {
+        if (std::find(known.begin(), known.end(), name) == known.end()) {
+            throw InvalidArguments(tool + " has no argument `" + name + "`");
+        }
+    }
+}
+
+/** The required RFC 3339 time `name`, as the owner's UTC milliseconds. */
+[[nodiscard]] std::int64_t requireTime(const Json& arguments, const std::string& name) {
+    const auto value = arguments.find(name);
+    if (value == arguments.end() || value->is_null()) throw InvalidArguments("`" + name + "` is required");
+    if (!value->is_string()) throw InvalidArguments("`" + name + "` must be an RFC 3339 timestamp string");
+    const std::string& text = value->get_ref<const std::string&>();
+    try {
+        return parseRfc3339(text).time_since_epoch().count();
+    } catch (const InvalidTime& error) {
+        throw InvalidArguments("`" + name + "` " + Json(text).dump() + " " + error.what());
+    }
+}
+
+/** Copy the optional array of strings `name`, when given, into the owner's `params`. */
+void copyStrings(const Json& arguments, const std::string& name, Json& params) {
+    const auto value = arguments.find(name);
+    if (value == arguments.end() || value->is_null()) return;
+    const bool isStrings = value->is_array() &&
+        std::all_of(value->begin(), value->end(), [](const Json& item) { return item.is_string(); });
+    if (!isStrings) throw InvalidArguments("`" + name + "` must be an array of strings");
+    params[name] = *value;
+}
+
+/**
+ * Copy the paging arguments into the owner's `params`: `cursor` unchanged, and `limit`, which is
+ * DEFAULT_PAGE_LIMIT when absent. The owner checks the limit's range and the cursor's meaning.
+ */
+void copyPaging(const Json& arguments, Json& params) {
+    if (const auto cursor = arguments.find("cursor"); cursor != arguments.end() && !cursor->is_null()) {
+        if (!cursor->is_string()) throw InvalidArguments("`cursor` must be a `nextCursor` string");
+        params["cursor"] = *cursor;
+    }
+    params["limit"] = DEFAULT_PAGE_LIMIT;
+    if (const auto limit = arguments.find("limit"); limit != arguments.end() && !limit->is_null()) {
+        if (!limit->is_number_integer()) throw InvalidArguments("`limit` must be a whole number");
+        params["limit"] = *limit;
+    }
+}
+
+/** The owner's `from` and `to` for the RFC 3339 range in `arguments`. */
+[[nodiscard]] Json rangeParams(const Json& arguments) {
+    return {{"from", requireTime(arguments, "from")}, {"to", requireTime(arguments, "to")}};
+}
+
+[[nodiscard]] Json timeProperty(const std::string& role) {
+    return {{"type", "string"}, {"format", "date-time"},
+        {"description", role + ": an RFC 3339 timestamp with an offset, such as 2026-12-09T10:00:00Z or "
+            "2026-12-09T02:00:00-08:00."}};
+}
+
+[[nodiscard]] Json cursorProperty() {
+    return {{"type", "string"}, {"description", "The `nextCursor` of the previous page; omit it for the first page."}};
+}
+
+[[nodiscard]] Json limitProperty(const std::string& items) {
+    return {{"type", "integer"}, {"minimum", 1}, {"maximum", 200}, {"default", DEFAULT_PAGE_LIMIT},
+        {"description", "The most " + items + " in this page, from 1 to 200; 50 when omitted."}};
+}
+
+[[nodiscard]] Tool anomaliesTool() {
+    return {
+        .definition = {
+            {"name", "anomalies"},
+            {"title", "Sentinel anomalies"},
+            {"description",
+                "Anomalies Sentinel recorded on this Windows machine whose occurrence time lies in the "
+                "half-open range [`from`, `to`). Times in and out are RFC 3339; results are UTC. Each anomaly "
+                "has `type` (`HighCpu`, `HighMemory` or `SamplingDelay`), `state` (`Started` or `Stopped` for "
+                "the start and end of a high CPU or memory episode, `Occurred` for a one-off sampling delay), "
+                "`value`, `occurredUtc`, `observedUtc`, and the process groups captured at the time in "
+                "`processContext`. `processContext` is null when process collection failed on that pass, which "
+                "says nothing about which processes ran. `types` keeps only those types. `groups` keeps "
+                "anomalies that captured any of the named process groups: names match case-insensitively and "
+                "accept known executable aliases, so `cursor.exe` finds Cursor and `vmmemWSL` finds WSL; other "
+                "groups are named by their executable, such as `notepad.exe`. Results always use canonical "
+                "group names. Anomalies come in occurrence order, at most `limit` per page; while `nextCursor` "
+                "is not null, call again with it as `cursor` and the same other arguments for the next page."},
+            {"inputSchema", {{"type", "object"},
+                {"properties", {
+                    {"from", timeProperty("Start of the range, inclusive")},
+                    {"to", timeProperty("End of the range, exclusive")},
+                    {"types", {{"type", "array"},
+                        {"items", {{"type", "string"}, {"enum", {"HighCpu", "HighMemory", "SamplingDelay"}}}},
+                        {"description", "Only anomalies of these types; every type when omitted."}}},
+                    {"groups", {{"type", "array"}, {"items", {{"type", "string"}}},
+                        {"description", "Only anomalies that captured any of these process groups, by name or "
+                            "executable alias; every anomaly when omitted."}}},
+                    {"cursor", cursorProperty()},
+                    {"limit", limitProperty("anomalies")}}},
+                {"required", {"from", "to"}},
+                {"additionalProperties", false}}},
+            {"annotations", readOnlyAnnotations()}},
+        .ownerParams = [](const Json& arguments) {
+            refuseUnknown(arguments, "anomalies", {"from", "to", "types", "groups", "cursor", "limit"});
+            Json params = rangeParams(arguments);
+            copyStrings(arguments, "types", params);
+            copyStrings(arguments, "groups", params);
+            copyPaging(arguments, params);
+            return params;
+        }};
+}
+
+[[nodiscard]] Tool gapsTool() {
+    return {
+        .definition = {
+            {"name", "gaps"},
+            {"title", "Sentinel monitoring gaps"},
+            {"description",
+                "Monitoring gaps: intervals in which Sentinel saved no ticks on this Windows machine, with their "
+                "cause, so missing ticks are explained rather than read as an idle machine. A gap is listed when "
+                "any part of it lies in the half-open range [`from`, `to`), including one that started earlier. "
+                "Times in and out are RFC 3339; results are UTC. Each gap has `startUtc`, `endUtc` and `cause`: "
+                "`Recovery` (Sentinel was recovering from a failure to save), `Suspension` (the machine was "
+                "asleep or hibernating; this is never lag), `OwnerStopped` (Sentinel was stopped cleanly) or "
+                "`OwnerInterrupted` (Sentinel ended without stopping, as at logoff, shutdown, a crash or power "
+                "loss). `recordedSince` is when gap recording began: missing ticks before it are unexplained, "
+                "not evidence of an idle machine; it is null when gaps have never been recorded. Gaps come in "
+                "start order, at most `limit` per page; while `nextCursor` is not null, call again with it as "
+                "`cursor` and the same other arguments for the next page."},
+            {"inputSchema", {{"type", "object"},
+                {"properties", {
+                    {"from", timeProperty("Start of the range, inclusive")},
+                    {"to", timeProperty("End of the range, exclusive")},
+                    {"cursor", cursorProperty()},
+                    {"limit", limitProperty("gaps")}}},
+                {"required", {"from", "to"}},
+                {"additionalProperties", false}}},
+            {"annotations", readOnlyAnnotations()}},
+        .ownerParams = [](const Json& arguments) {
+            refuseUnknown(arguments, "gaps", {"from", "to", "cursor", "limit"});
+            Json params = rangeParams(arguments);
+            copyPaging(arguments, params);
+            return params;
+        }};
+}
+
 }  // namespace
 
 const std::vector<Tool>& tools() {
-    static const std::vector<Tool> all{statusTool()};
+    static const std::vector<Tool> all{statusTool(), anomaliesTool(), gapsTool()};
     return all;
 }
 

@@ -279,11 +279,11 @@ TEST_F(McpServerTest, InitializeAnswersTheCurrentVersionOrTheOneTheClientAsksFor
     EXPECT_EQ(initialize("2024-11-05").at("result").at("protocolVersion"), "2025-11-25");
 }
 
-TEST_F(McpServerTest, ToolsListHasExactlyTheReadOnlyStatusToolTakingNoArguments) {
+TEST_F(McpServerTest, ToolsListHasTheReadOnlyStatusToolTakingNoArguments) {
     static_cast<void>(initialize());
     send({{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}});
     const json tools = request(2, "tools/list").at("result").at("tools");
-    ASSERT_EQ(tools.size(), 1u) << tools.dump();
+    ASSERT_FALSE(tools.empty()) << tools.dump();
     const json& status = tools.at(0);
     EXPECT_EQ(status.at("name"), "status");
     EXPECT_FALSE(status.at("title").get<std::string>().empty());
@@ -295,6 +295,51 @@ TEST_F(McpServerTest, ToolsListHasExactlyTheReadOnlyStatusToolTakingNoArguments)
         EXPECT_NE(description.find(covered), std::string::npos) << covered << " in " << description;
     }
     EXPECT_FALSE(status.contains("outputSchema"));
+}
+
+TEST_F(McpServerTest, ToolsListHasTheReadOnlyAnomaliesAndGapsToolsWithTheirEvidenceRules) {
+    static_cast<void>(initialize());
+    const json tools = request(2, "tools/list").at("result").at("tools");
+    std::vector<std::string> names;
+    for (const json& tool : tools) names.push_back(tool.at("name"));
+    EXPECT_EQ(names, (std::vector<std::string>{"status", "anomalies", "gaps"}));
+    const auto find = [&](const std::string& name) {
+        for (const json& tool : tools) if (tool.at("name") == name) return tool;
+        return json();
+    };
+    const struct {
+        const char* name;
+        std::vector<std::string> required;
+        std::vector<std::string> properties;
+        std::vector<const char*> covered;
+    } expected[]{
+        {"anomalies", {"from", "to"}, {"cursor", "from", "groups", "limit", "to", "types"},
+            {"half-open", "Started", "Stopped", "Occurred", "case-insensitively", "cursor.exe", "canonical",
+             "`processContext` is null", "nextCursor", "RFC 3339"}},
+        {"gaps", {"from", "to"}, {"cursor", "from", "limit", "to"},
+            {"any part", "Recovery", "Suspension", "OwnerStopped", "OwnerInterrupted", "never lag",
+             "recordedSince", "unexplained", "nextCursor", "RFC 3339"}},
+    };
+    for (const auto& tool : expected) {
+        const json definition = find(tool.name);
+        ASSERT_TRUE(definition.is_object()) << tool.name;
+        EXPECT_FALSE(definition.at("title").get<std::string>().empty()) << tool.name;
+        EXPECT_EQ(definition.at("annotations").at("readOnlyHint"), true) << tool.name;
+        EXPECT_EQ(definition.at("annotations").at("openWorldHint"), false) << tool.name;
+        EXPECT_FALSE(definition.contains("outputSchema")) << tool.name;
+        const json& schema = definition.at("inputSchema");
+        EXPECT_EQ(schema.at("type"), "object") << tool.name;
+        EXPECT_EQ(schema.at("additionalProperties"), false) << tool.name;
+        EXPECT_EQ(schema.at("required").get<std::vector<std::string>>(), tool.required) << tool.name;
+        std::vector<std::string> properties;
+        for (const auto& [property, ignored] : schema.at("properties").items()) properties.push_back(property);
+        EXPECT_EQ(properties, tool.properties) << tool.name;
+        EXPECT_EQ(schema.at("properties").at("limit").at("type"), "integer") << tool.name;
+        const std::string description = definition.at("description");
+        for (const char* covered : tool.covered) {
+            EXPECT_NE(description.find(covered), std::string::npos) << tool.name << ": " << covered << " in " << description;
+        }
+    }
 }
 
 TEST_F(McpServerTest, StatusToolReturnsTheOwnersStatusWithRfc3339TimesAndNowUtcFromTheAdapterClock) {
@@ -322,7 +367,7 @@ TEST_F(McpServerTest, StatusToolReturnsTheOwnersStatusWithRfc3339TimesAndNowUtcF
 
 TEST_F(McpServerTest, WithNoOwnerTheServerStillInitializesAndStatusSaysSentinelIsNotRunningUntilItStarts) {
     EXPECT_EQ(initialize().at("result").at("protocolVersion"), "2025-11-25");
-    EXPECT_EQ(request(2, "tools/list").at("result").at("tools").size(), 1u);
+    EXPECT_FALSE(request(2, "tools/list").at("result").at("tools").empty());
     const std::string down = toolError(callTool(3, "status"));
     EXPECT_NE(down.find("Sentinel isn't running; the user should run `sentinel start`"), std::string::npos) << down;
 
