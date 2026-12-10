@@ -183,7 +183,7 @@ that is `InvalidParams`, as is `to` earlier than `from`.
 | `types` | Optional. Anomaly types to include: `HighCpu`, `HighMemory`, `SamplingDelay`. |
 | `groups` | Optional. Process groups to include: an anomaly matches when it captured any of them. Names match case-insensitively, in any script, and accept known executable aliases, so `cursor.exe` finds **Cursor** and `vmmemWSL` finds **WSL**. Other groups are named by their executable, such as `notepad.exe`. |
 | `cursor` | Optional. The `nextCursor` of the previous page. |
-| `limit` | Optional. The most anomalies in this page, a whole number from 1 to 200; 200 when absent. It may change from page to page. |
+| `limit` | Optional. The most anomalies in this page, a whole number from 1 to 200; 200 when absent or null. It may change from page to page. |
 
 Unknown or malformed parameters are `InvalidParams`. The result is
 `{monitoringState, anomalies, nextCursor}`. Anomalies are ordered by occurrence
@@ -269,7 +269,7 @@ may rank high from a brief burst.
 | --- | --- |
 | `from`, `to` | Required. UTC milliseconds since the Unix epoch. A gap is listed when any part of it lies in the half-open range `[from, to)`, including one that started earlier. |
 | `cursor` | Optional. The `nextCursor` of the previous page. |
-| `limit` | Optional. The most gaps in this page, a whole number from 1 to 200; 200 when absent. It may change from page to page. |
+| `limit` | Optional. The most gaps in this page, a whole number from 1 to 200; 200 when absent or null. It may change from page to page. |
 
 Unknown or malformed parameters are `InvalidParams`. The result is
 `{monitoringState, recordedSince, gaps, nextCursor}`. Gaps are ordered by start time,
