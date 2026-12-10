@@ -326,8 +326,9 @@ to an RFC 3339 UTC `…Utc` field (and `gaps`' `recordedSince` written in RFC 33
 name), as compact JSON; `status` adds `nowUtc` from the adapter's clock. `anomalies` and `gaps`
 take `from` and `to` as RFC 3339 timestamps that must carry an offset, such as
 `2026-12-09T10:00:00Z` or `2026-12-09T02:00:00-08:00`, rounded up to a whole millisecond. A time
-without an offset, a time that does not parse, a missing or unknown argument, or an argument of
-the wrong type is refused as invalid arguments before any owner call; every other check, such as
+without an offset, a time that does not parse, a leap second (`23:59:60`, which Sentinel's clock
+never names), a missing or unknown argument, or an argument of the wrong type, including `null`, is
+refused as invalid arguments before any owner call; every other check, such as
 `to` before `from`, is the owner's, and its message reaches the agent unchanged. Their `limit` is
 50 when omitted, and `cursor` is passed through unchanged. A result over 40,000 characters is
 replaced by advice on narrowing the request (for `anomalies` and `gaps`, a smaller `limit` or
