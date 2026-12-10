@@ -734,6 +734,10 @@ TEST_F(McpServerTest, MalformedAnomaliesAndGapsArgumentsAreRefusedBeforeAnyOwner
         {with({{"limit", "50"}}), "limit"},
         {with({{"limit", 2.5}}), "limit"},
         {with({{"cursor", 7}}), "cursor"},
+        // The schema types no argument as nullable: an optional one is left out, never null.
+        {with({{"from", nullptr}}), "from"},
+        {with({{"limit", nullptr}}), "limit"},
+        {with({{"cursor", nullptr}}), "cursor"},
     };
     int id = 2;
     for (const char* tool : {"anomalies", "gaps"}) {
@@ -747,6 +751,8 @@ TEST_F(McpServerTest, MalformedAnomaliesAndGapsArgumentsAreRefusedBeforeAnyOwner
     }
     EXPECT_EQ(callTool(id++, "anomalies", with({{"types", "HighCpu"}})).at("error").at("code"), -32602);
     EXPECT_EQ(callTool(id++, "anomalies", with({{"groups", {"Cursor", 3}}})).at("error").at("code"), -32602);
+    EXPECT_EQ(callTool(id++, "anomalies", with({{"types", nullptr}})).at("error").at("code"), -32602);
+    EXPECT_EQ(callTool(id++, "anomalies", with({{"groups", nullptr}})).at("error").at("code"), -32602);
     EXPECT_EQ(callTool(id++, "gaps", with({{"types", {"HighCpu"}}})).at("error").at("code"), -32602);
     // Well-formed arguments reach the owner, which is not running.
     EXPECT_NE(toolError(callTool(id++, "gaps", range)).find("Sentinel isn't running"), std::string::npos);

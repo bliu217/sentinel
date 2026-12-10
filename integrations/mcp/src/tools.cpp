@@ -57,7 +57,7 @@ void refuseUnknown(const Json& arguments, const std::string& tool, std::initiali
 /** The required RFC 3339 time `name`, as the owner's UTC milliseconds. */
 [[nodiscard]] std::int64_t requireTime(const Json& arguments, const std::string& name) {
     const auto value = arguments.find(name);
-    if (value == arguments.end() || value->is_null()) throw InvalidArguments("`" + name + "` is required");
+    if (value == arguments.end()) throw InvalidArguments("`" + name + "` is required");
     if (!value->is_string()) throw InvalidArguments("`" + name + "` must be an RFC 3339 timestamp string");
     const std::string& text = value->get_ref<const std::string&>();
     try {
@@ -70,7 +70,7 @@ void refuseUnknown(const Json& arguments, const std::string& tool, std::initiali
 /** Copy the optional array of strings `name`, when given, into the owner's `params`. */
 void copyStrings(const Json& arguments, const std::string& name, Json& params) {
     const auto value = arguments.find(name);
-    if (value == arguments.end() || value->is_null()) return;
+    if (value == arguments.end()) return;
     const bool isStrings = value->is_array() &&
         std::all_of(value->begin(), value->end(), [](const Json& item) { return item.is_string(); });
     if (!isStrings) throw InvalidArguments("`" + name + "` must be an array of strings");
@@ -82,12 +82,12 @@ void copyStrings(const Json& arguments, const std::string& name, Json& params) {
  * DEFAULT_PAGE_LIMIT when absent. The owner checks the limit's range and the cursor's meaning.
  */
 void copyPaging(const Json& arguments, Json& params) {
-    if (const auto cursor = arguments.find("cursor"); cursor != arguments.end() && !cursor->is_null()) {
+    if (const auto cursor = arguments.find("cursor"); cursor != arguments.end()) {
         if (!cursor->is_string()) throw InvalidArguments("`cursor` must be a `nextCursor` string");
         params["cursor"] = *cursor;
     }
     params["limit"] = DEFAULT_PAGE_LIMIT;
-    if (const auto limit = arguments.find("limit"); limit != arguments.end() && !limit->is_null()) {
+    if (const auto limit = arguments.find("limit"); limit != arguments.end()) {
         if (!limit->is_number_integer()) throw InvalidArguments("`limit` must be a whole number");
         params["limit"] = *limit;
     }
