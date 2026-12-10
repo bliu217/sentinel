@@ -16,6 +16,9 @@ namespace sentinel::monitoring {
 /** The protocol number of each request and response; bumped only by a breaking change. */
 inline constexpr int PROTOCOL_VERSION = 2;
 
+/** The channel of the user's own owner, which `sentinel start` runs and production clients reach. */
+inline constexpr const wchar_t* DEFAULT_CHANNEL = L"default";
+
 /** Transport errors are distinct from a reachable owner's Failed health or typed error. */
 class ConnectionError : public std::runtime_error {
 public:
@@ -63,7 +66,7 @@ struct Response {
 /** Same-user named-pipe client; neither starts nor stops the owner. One request per connection. */
 class MonitoringClient {
 public:
-    explicit MonitoringClient(std::wstring channel = L"default");
+    explicit MonitoringClient(std::wstring channel = DEFAULT_CHANNEL);
     /**
      * Send any method. Throws `ConnectionError` only when the owner cannot be reached or
      * answers unreadably, and `std::invalid_argument` before connecting when the encoded
@@ -94,7 +97,7 @@ using MethodHandler = std::function<std::optional<MethodAnswer>(
 class MonitoringOwner {
 public:
     explicit MonitoringOwner(std::function<MonitoringStatus()> read,
-        std::wstring channel = L"default", MethodHandler methods = {});
+        std::wstring channel = DEFAULT_CHANNEL, MethodHandler methods = {});
     ~MonitoringOwner();
     MonitoringOwner(const MonitoringOwner&) = delete;
     MonitoringOwner& operator=(const MonitoringOwner&) = delete;

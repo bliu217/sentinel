@@ -68,14 +68,17 @@ When the owner was also recovering when the machine slept, that one gap is `Susp
 - `engine/src/`: telemetry collectors, detection, attribution, storage, and Windows data paths.
 - `engine/tests/`: engine unit and integration tests.
 - `apps/cli/`: the `sentinel` command-line executable.
+- `integrations/mcp/`: the `sentinel-mcp` MCP adapter (the `sentinel_mcp` server library and a thin
+  `main`) and its tests.
 - `docs/`: architecture decisions (`docs/adr/`), specs, and agent guidance.
 
-The root CMake project coordinates the engine and CLI. The engine builds as
+The root CMake project coordinates the engine, the CLI, and the MCP adapter. The engine builds as
 `sentinel_engine`; `sentinel_telemetry` remains a CMake alias. The shared client
 builds as `sentinel_client` without SQLite or collector dependencies. Both use
-`sentinel_text` (`sentinel/text_encoding.h`) for UTF-8/UTF-16 conversion.
-Executables are written to the root of the build directory. The planned desktop GUI and MCP
-adapter will live in `apps/desktop/` and `integrations/mcp/` when implemented.
+`sentinel_text` (`sentinel/text_encoding.h`) for UTF-8/UTF-16 conversion. The MCP adapter
+links only `sentinel_client` (ADR 0005).
+Executables are written to the root of the build directory. The planned desktop GUI will live
+in `apps/desktop/` when implemented.
 
 ## Build
 
@@ -86,7 +89,7 @@ cmake --preset windows-msvc-ninja
 cmake --build --preset windows-msvc-ninja
 ```
 
-Binary: `build/sentinel.exe`.
+Binaries: `build/sentinel.exe` and the MCP adapter `build/sentinel-mcp.exe`.
 
 The build fetches pinned SQLite 3.46.1 and nlohmann/json 3.11.3 sources. Network access is needed for the first configure unless CMake's dependency cache is populated.
 
@@ -287,8 +290,8 @@ typed `ProtocolError`. An error kind this client predates is still typed, as
 if the owner refuses it. `requestAsync()` and `readAsync()` return futures for use
 away from a UI thread. `ConnectionError` means transport failed and is never a
 typed error; a reachable owner reports monitoring failures through
-`MonitoringStatus::health`. Neither operation starts or stops the owner. GUI and
-MCP integration remain future work.
+`MonitoringStatus::health`. Neither operation starts or stops the owner. The MCP
+adapter below is one such client; GUI integration remains future work.
 
 The engine's reusable `Monitor` owns orchestration, attribution, persistence, and
 retention. Replay uses a stable identity saved transactionally with each tick;
@@ -301,3 +304,37 @@ Current process coverage counts remain available on every pass; routine exclusio
 diagnostics are summarized at most once per minute. Recovery permits one
 baseline-only warmup pass per recreated engine, then requires a newly saved pass
 or advances through the remaining retry budget.
+
+## MCP adapter
+
+`sentinel-mcp.exe` lets an MCP client such as Claude Code investigate this machine through
+Sentinel's evidence. It is an MCP server over stdio that the client launches. It speaks the
+MCP 2025-11-25 handshake (and 2025-06-18 when a client asks for it) and answers the stateless
+`server/discover` probe with "method not found", so clients fall back to the handshake. It links
+only `sentinel_client`, so it keeps the client's same-user pipe security and can never open
+`sentinel.db` (ADR 0005). It never starts, stops, or restarts the owner: `sentinel start` must be
+running for its tools to answer, and when it is not, each tool says so. Starting the owner later
+needs no re-registration or client restart.
+
+Its one tool so far is `status`: the owner's status with every `…UtcMs` field converted to an
+RFC 3339 UTC `…Utc` field, plus `nowUtc` from the adapter's clock, as compact JSON. A result
+over 40,000 characters is replaced by advice on narrowing the request, and each owner error is
+explained with what to do next. The adapter exits as soon as its client closes stdin.
+
+Register it once for every Claude Code session, using the absolute path of your build:
+
+```bat
+claude mcp add --scope user sentinel -- C:\path\to\sentinel\build\sentinel-mcp.exe
+```
+
+For Claude Desktop, add it to `%APPDATA%\Claude\claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "sentinel": { "command": "C:\\path\\to\\sentinel\\build\\sentinel-mcp.exe" }
+  }
+}
+```
+
+In either client, keep `sentinel start` running in its own console.
