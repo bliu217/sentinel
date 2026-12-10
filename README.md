@@ -320,10 +320,20 @@ only `sentinel_client`, so it keeps the client's same-user pipe security and can
 running for its tools to answer, and when it is not, each tool says so. Starting the owner later
 needs no re-registration or client restart.
 
-Its one tool so far is `status`: the owner's status with every `…UtcMs` field converted to an
-RFC 3339 UTC `…Utc` field, plus `nowUtc` from the adapter's clock, as compact JSON. A result
-over 40,000 characters is replaced by advice on narrowing the request, and each owner error is
-explained with what to do next. The adapter exits as soon as its client closes stdin.
+Its tools so far are `status`, `anomalies`, and `gaps`, each a thin translation of the owner
+method of the same name, read-only. Results are the owner's, with every `…UtcMs` field converted
+to an RFC 3339 UTC `…Utc` field (and `gaps`' `recordedSince` written in RFC 3339 under its own
+name), as compact JSON; `status` adds `nowUtc` from the adapter's clock. `anomalies` and `gaps`
+take `from` and `to` as RFC 3339 timestamps that must carry an offset, such as
+`2026-12-09T10:00:00Z` or `2026-12-09T02:00:00-08:00`, rounded up to a whole millisecond. A time
+without an offset, a time that does not parse, a leap second (`23:59:60`, which Sentinel's clock
+never names), a missing or unknown argument, or an argument of the wrong type, including `null`, is
+refused as invalid arguments before any owner call; every other check, such as
+`to` before `from`, is the owner's, and its message reaches the agent unchanged. Their `limit` is
+50 when omitted, and `cursor` is passed through unchanged. A result over 40,000 characters is
+replaced by advice on narrowing the request (for `anomalies` and `gaps`, a smaller `limit` or
+range), and each owner error is explained with what to do next. The adapter exits as soon as its
+client closes stdin.
 
 Register it once for every Claude Code session, using the absolute path of your build:
 

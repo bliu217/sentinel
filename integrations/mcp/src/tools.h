@@ -22,8 +22,13 @@ struct Tool {
     nlohmann::json definition;
     /** The owner's params for these arguments; throws `InvalidArguments` when they are malformed. */
     std::function<nlohmann::json(const nlohmann::json& arguments)> ownerParams;
-    /** Adds the adapter's own fields to the owner's result, after its times are converted. */
+    /**
+     * Adds the adapter's own fields to the owner's result, or converts the owner times the generic
+     * `…UtcMs` conversion cannot recognize, after that conversion.
+     */
     std::function<void(nlohmann::json& result, std::chrono::system_clock::time_point now)> addAdapterFields;
+    /** How to ask this tool for a smaller result; empty for the general advice. */
+    std::string narrowingAdvice;
 
     /** The tool's name, which is also the owner method it calls. */
     [[nodiscard]] std::string name() const { return definition.at("name"); }

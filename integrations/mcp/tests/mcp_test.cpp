@@ -1,4 +1,5 @@
 #include "sentinel/mcp/server.h"
+#include "sentinel/monitoring/history.h"
 #include "monitoring/runtime_inputs.h"
 
 #include <gtest/gtest.h>
@@ -10,6 +11,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <functional>
 #include <mutex>
@@ -209,6 +211,121 @@ private:
     return pass;
 }
 
+/** 2026-12-09T10:00:00Z: second 0 of the history the history tests save. */
+constexpr std::int64_t HISTORY_START_UTC_MS = 1'796'810'400'000;
+
+/** The time `second` seconds into the saved history. */
+[[nodiscard]] std::chrono::system_clock::time_point historyUtc(std::chrono::milliseconds second) {
+    return utc(HISTORY_START_UTC_MS + second.count());
+}
+
+using sentinel::detection::EventState;
+using sentinel::detection::EventType;
+
+/** One anomaly saved in its own tick, occurring and observed `second` seconds into the history. */
+struct SavedAnomaly {
+    int second{};
+    EventType type{};
+    EventState state{};
+    double value{};
+    /** The process groups captured with it; none means process collection failed. */
+    std::vector<std::wstring> groups;
+};
+
+void saveAnomalies(const std::filesystem::path& database, const std::vector<SavedAnomaly>& anomalies) {
+    sentinel::storage::SQLiteStore store(database);
+    for (const SavedAnomaly& item : anomalies) {
+        const std::chrono::steady_clock::time_point steady{std::chrono::seconds(item.second)};
+        const auto time = historyUtc(std::chrono::seconds(item.second));
+        sentinel::attribution::AnomalyEvent event;
+        event.detection = {.type = item.type, .state = item.state, .timestamp = steady, .value = item.value,
+            .occurredAtUtc = time};
+        event.observedAt = {steady, time};
+        if (!item.groups.empty()) {
+            event.processContext = sentinel::attribution::ProcessContext{.sampledAt = {steady, time}};
+            for (const std::wstring& name : item.groups) {
+                event.processContext->groups.push_back({.name = name, .cpuUsagePercent = 10.0,
+                    .workingSetBytes = 1000, .privateBytes = 500, .processCount = 2, .measuredProcessCount = 1});
+            }
+        }
+        store.writeTick(time, sentinel::telemetry::SystemSample{.cpuUsagePercent = item.value,
+            .memoryUsedBytes = 73, .memoryAvailableBytes = 27, .utcTimestamp = time}, std::nullopt, {event});
+    }
+}
+
+/**
+ * A real monitoring owner on `channel` that answers status and history queries from the SQLite
+ * database in `directory`. Its sampling passes run only when the test calls `passAt`, with its
+ * clocks at that second of the history; the test can also refuse its saves and deliver power
+ * notifications, as Windows would on suspend and resume.
+ */
+class HistoryOwner {
+public:
+    HistoryOwner(const std::wstring& channel, const std::filesystem::path& directory)
+        : database_(directory / "sentinel.db"),
+          monitor_({}, directory / "diagnostics.log", detail::RuntimeInputs{
+              .createEngine = [this] { return std::make_unique<Engine>(*this); },
+              .steadyNow = [this] { return std::chrono::steady_clock::time_point{now_}; },
+              .utcNow = [this] { return historyUtc(now_); },
+              .subscribePower = [this](detail::PowerHandler handler) {
+                  notifyPower_ = std::move(handler);
+                  return detail::PowerSubscription{};
+              },
+              .awakeNow = [this] { return std::chrono::steady_clock::time_point{now_}; }}),
+          history_(database_, [this] { return monitor_.read().health.state; }, 1s),
+          owner_([this] { return monitor_.read(); }, channel,
+              [this](const std::string& method, const json& params) { return history_.answer(method, params); }) {}
+
+    /** Run one sampling pass `second` seconds into the history, saving it unless saves are refused. */
+    void passAt(std::chrono::seconds second) {
+        now_ = second;
+        monitor_.poll();
+    }
+    /** Windows announces a suspend `second` seconds into the history; no pass runs until it resumes. */
+    void suspendAt(std::chrono::seconds second) {
+        now_ = second;
+        notifyPower_(detail::PowerEvent::Suspend);
+    }
+    void resumeAt(std::chrono::seconds second) {
+        now_ = second;
+        notifyPower_(detail::PowerEvent::Resume);
+    }
+    /** While true, every save fails, so the owner begins recovery. */
+    bool refusesSaves{false};
+
+private:
+    /** Persist through the production engine; collection measures 42% CPU at the current second. */
+    struct Engine final : detail::MonitoringEngine {
+        HistoryOwner& owner;
+        std::unique_ptr<detail::MonitoringEngine> production;
+        explicit Engine(HistoryOwner& value)
+            : owner(value), production(detail::createWindowsEngine({}, value.database_)) {}
+        detail::SamplingPass collect() override {
+            detail::SamplingPass pass;
+            pass.system.sample = sentinel::telemetry::SystemSample{
+                .timestamp = std::chrono::steady_clock::time_point{owner.now_}, .cpuUsagePercent = 42,
+                .memoryUsedBytes = 73, .memoryAvailableBytes = 27, .utcTimestamp = historyUtc(owner.now_)};
+            pass.system.report.attemptedAt = historyUtc(owner.now_);
+            pass.processes.report.attemptedAt = historyUtc(owner.now_);
+            return pass;
+        }
+        sentinel::storage::WriteResult save(const detail::PendingTick& tick) override {
+            if (owner.refusesSaves) return {sentinel::storage::CommitOutcome::Uncommitted, "disk unavailable"};
+            return production->save(tick);
+        }
+        void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
+        void recordOwnerStart(std::chrono::system_clock::time_point time) override { production->recordOwnerStart(time); }
+        void recordCleanStop(std::chrono::system_clock::time_point time) override { production->recordCleanStop(time); }
+    };
+
+    std::filesystem::path database_;
+    std::chrono::seconds now_{};
+    detail::PowerHandler notifyPower_;
+    sentinel::monitoring::Monitor monitor_;
+    sentinel::monitoring::HistoryQueries history_;
+    sentinel::monitoring::MonitoringOwner owner_;
+};
+
 class McpServerTest : public testing::Test {
 protected:
     inline static std::atomic<unsigned> nextId{0};
@@ -259,6 +376,14 @@ protected:
     }
 };
 
+/** The `tools/list` entry named `name`, or null when there is none. */
+[[nodiscard]] json findTool(const json& tools, const std::string& name) {
+    for (const json& tool : tools) {
+        if (tool.at("name") == name) return tool;
+    }
+    return nullptr;
+}
+
 TEST_F(McpServerTest, InitializeAnswersTheCurrentVersionOrTheOneTheClientAsksForWithTheServerInstructions) {
     const json reply = initialize();
     EXPECT_EQ(reply.at("jsonrpc"), "2.0");
@@ -279,13 +404,12 @@ TEST_F(McpServerTest, InitializeAnswersTheCurrentVersionOrTheOneTheClientAsksFor
     EXPECT_EQ(initialize("2024-11-05").at("result").at("protocolVersion"), "2025-11-25");
 }
 
-TEST_F(McpServerTest, ToolsListHasExactlyTheReadOnlyStatusToolTakingNoArguments) {
+TEST_F(McpServerTest, ToolsListHasTheReadOnlyStatusToolTakingNoArguments) {
     static_cast<void>(initialize());
     send({{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}});
     const json tools = request(2, "tools/list").at("result").at("tools");
-    ASSERT_EQ(tools.size(), 1u) << tools.dump();
-    const json& status = tools.at(0);
-    EXPECT_EQ(status.at("name"), "status");
+    const json status = findTool(tools, "status");
+    ASSERT_TRUE(status.is_object()) << tools.dump();
     EXPECT_FALSE(status.at("title").get<std::string>().empty());
     EXPECT_EQ(status.at("inputSchema"), json::parse(R"({"type":"object","additionalProperties":false})"));
     EXPECT_EQ(status.at("annotations").at("readOnlyHint"), true);
@@ -295,6 +419,47 @@ TEST_F(McpServerTest, ToolsListHasExactlyTheReadOnlyStatusToolTakingNoArguments)
         EXPECT_NE(description.find(covered), std::string::npos) << covered << " in " << description;
     }
     EXPECT_FALSE(status.contains("outputSchema"));
+}
+
+TEST_F(McpServerTest, ToolsListHasTheReadOnlyAnomaliesAndGapsToolsWithTheirEvidenceRules) {
+    static_cast<void>(initialize());
+    const json tools = request(2, "tools/list").at("result").at("tools");
+    std::vector<std::string> names;
+    for (const json& tool : tools) names.push_back(tool.at("name"));
+    EXPECT_EQ(names, (std::vector<std::string>{"status", "anomalies", "gaps"}));
+    const struct {
+        const char* name;
+        std::vector<std::string> required;
+        std::vector<std::string> properties;
+        std::vector<const char*> covered;
+    } expected[]{
+        {"anomalies", {"from", "to"}, {"cursor", "from", "groups", "limit", "to", "types"},
+            {"half-open", "Started", "Stopped", "Occurred", "case-insensitively", "cursor.exe", "canonical",
+             "`processContext` is null", "nextCursor", "RFC 3339"}},
+        {"gaps", {"from", "to"}, {"cursor", "from", "limit", "to"},
+            {"any part", "Recovery", "Suspension", "OwnerStopped", "OwnerInterrupted", "never lag",
+             "recordedSince", "unexplained", "nextCursor", "RFC 3339"}},
+    };
+    for (const auto& tool : expected) {
+        const json definition = findTool(tools, tool.name);
+        ASSERT_TRUE(definition.is_object()) << tool.name;
+        EXPECT_FALSE(definition.at("title").get<std::string>().empty()) << tool.name;
+        EXPECT_EQ(definition.at("annotations").at("readOnlyHint"), true) << tool.name;
+        EXPECT_EQ(definition.at("annotations").at("openWorldHint"), false) << tool.name;
+        EXPECT_FALSE(definition.contains("outputSchema")) << tool.name;
+        const json& schema = definition.at("inputSchema");
+        EXPECT_EQ(schema.at("type"), "object") << tool.name;
+        EXPECT_EQ(schema.at("additionalProperties"), false) << tool.name;
+        EXPECT_EQ(schema.at("required").get<std::vector<std::string>>(), tool.required) << tool.name;
+        std::vector<std::string> properties;
+        for (const auto& [property, ignored] : schema.at("properties").items()) properties.push_back(property);
+        EXPECT_EQ(properties, tool.properties) << tool.name;
+        EXPECT_EQ(schema.at("properties").at("limit").at("type"), "integer") << tool.name;
+        const std::string description = definition.at("description");
+        for (const char* covered : tool.covered) {
+            EXPECT_NE(description.find(covered), std::string::npos) << tool.name << ": " << covered << " in " << description;
+        }
+    }
 }
 
 TEST_F(McpServerTest, StatusToolReturnsTheOwnersStatusWithRfc3339TimesAndNowUtcFromTheAdapterClock) {
@@ -322,7 +487,7 @@ TEST_F(McpServerTest, StatusToolReturnsTheOwnersStatusWithRfc3339TimesAndNowUtcF
 
 TEST_F(McpServerTest, WithNoOwnerTheServerStillInitializesAndStatusSaysSentinelIsNotRunningUntilItStarts) {
     EXPECT_EQ(initialize().at("result").at("protocolVersion"), "2025-11-25");
-    EXPECT_EQ(request(2, "tools/list").at("result").at("tools").size(), 1u);
+    EXPECT_TRUE(findTool(request(2, "tools/list").at("result").at("tools"), "status").is_object());
     const std::string down = toolError(callTool(3, "status"));
     EXPECT_NE(down.find("Sentinel isn't running; the user should run `sentinel start`"), std::string::npos) << down;
 
@@ -388,6 +553,249 @@ TEST_F(McpServerTest, StatusOverFortyThousandCharactersIsReplacedByAdviceOnNarro
     EXPECT_LT(message.size(), 1000u);
 }
 
+/** RFC 3339 times, as the adapter writes them. */
+using Times = std::vector<std::string>;
+
+/** The `occurredUtc` of each anomaly in an `anomalies` tool result. */
+[[nodiscard]] Times occurredTimes(const json& result) {
+    Times times;
+    for (const json& anomaly : result.at("anomalies")) times.push_back(anomaly.at("occurredUtc"));
+    return times;
+}
+
+TEST_F(McpServerTest, AnomaliesToolReturnsSavedAnomaliesWithRfc3339TimesFilteredByTypeAndProcessGroupAlias) {
+    saveAnomalies(directory / "sentinel.db", {{1, EventType::HighCpu, EventState::Started, 95, {L"Cursor", L"WSL"}},
+        {2, EventType::HighMemory, EventState::Started, 91, {L"WSL"}},
+        {3, EventType::HighCpu, EventState::Stopped, 40, {L"notepad.exe"}},
+        {4, EventType::SamplingDelay, EventState::Occurred, 2500, {}},
+        {5, EventType::HighMemory, EventState::Stopped, 50, {L"Cursor"}}});
+    const HistoryOwner owner(channel, directory);
+    static_cast<void>(initialize());
+    // 10:00:01Z to 10:00:05Z, the second written with a -08:00 offset: the half-open range holds seconds 1 to 4.
+    const json range{{"from", "2026-12-09T10:00:01Z"}, {"to", "2026-12-09T02:00:05-08:00"}};
+    const json all = toolJson(callTool(2, "anomalies", range));
+    EXPECT_EQ(all.at("anomalies").at(0), json::parse(R"({"type": "HighCpu", "state": "Started", "value": 95.0,
+        "occurredUtc": "2026-12-09T10:00:01.000Z", "observedUtc": "2026-12-09T10:00:01.000Z",
+        "processContext": {"sampledUtc": "2026-12-09T10:00:01.000Z", "groups": [
+            {"name": "Cursor", "cpuUsagePercent": 10.0, "workingSetBytes": 1000, "privateBytes": 500,
+             "processCount": 2, "measuredProcessCount": 1},
+            {"name": "WSL", "cpuUsagePercent": 10.0, "workingSetBytes": 1000, "privateBytes": 500,
+             "processCount": 2, "measuredProcessCount": 1}]}})"));
+    // Process collection failed with the sampling delay.
+    EXPECT_EQ(all.at("anomalies").at(3).at("processContext"), nullptr);
+    EXPECT_EQ(occurredTimes(all), (Times{"2026-12-09T10:00:01.000Z", "2026-12-09T10:00:02.000Z",
+        "2026-12-09T10:00:03.000Z", "2026-12-09T10:00:04.000Z"}));
+    EXPECT_EQ(all.at("nextCursor"), nullptr);
+    EXPECT_TRUE(all.at("monitoringState").is_string());
+
+    const auto filtered = [&](int id, const json& filters) {
+        json arguments = range;
+        arguments.update(filters);
+        return toolJson(callTool(id, "anomalies", arguments));
+    };
+    EXPECT_EQ(occurredTimes(filtered(3, {{"types", {"HighMemory"}}})), (Times{"2026-12-09T10:00:02.000Z"}));
+    EXPECT_EQ(occurredTimes(filtered(4, {{"types", {"HighCpu", "SamplingDelay"}}})),
+        (Times{"2026-12-09T10:00:01.000Z", "2026-12-09T10:00:03.000Z", "2026-12-09T10:00:04.000Z"}));
+    EXPECT_EQ(occurredTimes(filtered(5, {{"groups", {"vmmemWSL"}}})),
+        (Times{"2026-12-09T10:00:01.000Z", "2026-12-09T10:00:02.000Z"}));
+    // A group named by its executable, in any case, is answered under its canonical name.
+    const json cursor = filtered(6, {{"groups", {"CURSOR.EXE"}}, {"types", {"HighCpu"}}});
+    EXPECT_EQ(occurredTimes(cursor), (Times{"2026-12-09T10:00:01.000Z"}));
+    EXPECT_EQ(cursor.at("anomalies").at(0).at("processContext").at("groups").at(0).at("name"), "Cursor");
+}
+
+TEST_F(McpServerTest, GapsToolReturnsRecoveryAndSuspensionGapsWithTheirCausesAndRecordedSinceInRfc3339) {
+    constexpr std::chrono::seconds FORTY_MINUTES{40 * 60};
+    HistoryOwner owner(channel, directory);
+    owner.passAt(0s);
+    owner.passAt(1s);
+    owner.refusesSaves = true; // The pass at 2s is not saved yet: the owner begins recovery.
+    owner.passAt(2s);
+    owner.passAt(3s); // The first recovery attempt still cannot save.
+    owner.refusesSaves = false;
+    owner.passAt(5s); // The second attempt saves the pass from 2s, then a new pass.
+    owner.passAt(6s);
+    owner.suspendAt(6s);
+    owner.resumeAt(6s + FORTY_MINUTES);
+    owner.passAt(7s + FORTY_MINUTES);
+    static_cast<void>(initialize());
+
+    const json gaps = toolJson(callTool(2, "gaps", {{"from", "2026-12-09T10:00:00Z"}, {"to", "2026-12-09T11:00:00Z"}}));
+    EXPECT_EQ(gaps, json({{"monitoringState", "Operating"}, {"recordedSince", "2026-12-09T10:00:00.000Z"},
+        {"gaps", {
+            {{"startUtc", "2026-12-09T10:00:02.000Z"}, {"endUtc", "2026-12-09T10:00:05.000Z"},
+                {"cause", "Recovery"}},
+            {{"startUtc", "2026-12-09T10:00:06.000Z"}, {"endUtc", "2026-12-09T10:40:07.000Z"},
+                {"cause", "Suspension"}}}},
+        {"nextCursor", nullptr}}));
+    // A gap that started before the range is listed when any part of it lies in the range.
+    const json during = toolJson(callTool(3, "gaps", {{"from", "2026-12-09T10:20:00Z"}, {"to", "2026-12-09T10:21:00Z"}}));
+    ASSERT_EQ(during.at("gaps").size(), 1u) << during.dump();
+    EXPECT_EQ(during.at("gaps").at(0).at("cause"), "Suspension");
+}
+
+/** Gap tracking begun at second 0 of the history, then each gap saved, one per second, with the tick that ended it. */
+void saveGaps(const std::filesystem::path& database, int count) {
+    sentinel::storage::SQLiteStore store(database);
+    store.recordOwnerStart(historyUtc(0s));
+    for (int index = 0; index < count; ++index) {
+        const sentinel::storage::MonitoringGap gap{historyUtc(std::chrono::seconds(index) + 100ms),
+            historyUtc(std::chrono::seconds(index + 1)), sentinel::storage::GapCause::Recovery};
+        store.writeTick(gap.end, std::nullopt, std::nullopt, {}, gap);
+    }
+}
+
+TEST_F(McpServerTest, AnomaliesAndGapsPagesHoldAtMostFiftyAndFollowingNextCursorReturnsEveryItemOnce) {
+    // 120 anomalies, three sharing each second, so pages split ties.
+    std::vector<SavedAnomaly> anomalies;
+    for (int index = 0; index < 120; ++index) {
+        anomalies.push_back({index / 3, EventType::HighCpu, EventState::Started, static_cast<double>(index), {}});
+    }
+    saveAnomalies(directory / "sentinel.db", anomalies);
+    saveGaps(directory / "sentinel.db", 60);
+    const HistoryOwner owner(channel, directory);
+    static_cast<void>(initialize());
+    int id = 2;
+    /** Every item of `tool`'s pages, following `nextCursor`, and the size of each page. */
+    const auto readAllPages = [&](const std::string& tool, json arguments) {
+        std::pair<std::vector<json>, std::vector<std::size_t>> paged;
+        do {
+            const json page = toolJson(callTool(id++, tool, arguments));
+            paged.second.push_back(page.at(tool).size());
+            for (const json& item : page.at(tool)) paged.first.push_back(item);
+            if (page.at("nextCursor").is_null()) break;
+            arguments["cursor"] = page.at("nextCursor");
+        } while (paged.second.size() < 10);
+        return paged;
+    };
+    const json range{{"from", "2026-12-09T10:00:00Z"}, {"to", "2026-12-09T11:00:00Z"}};
+
+    const auto [found, anomalyPages] = readAllPages("anomalies", range);
+    EXPECT_EQ(anomalyPages, (std::vector<std::size_t>{50, 50, 20}));
+    ASSERT_EQ(found.size(), 120u);
+    for (std::size_t index = 0; index < found.size(); ++index) {
+        EXPECT_DOUBLE_EQ(found[index].at("value").get<double>(), static_cast<double>(index));
+    }
+    const auto [gaps, gapPages] = readAllPages("gaps", range);
+    EXPECT_EQ(gapPages, (std::vector<std::size_t>{50, 10}));
+    ASSERT_EQ(gaps.size(), 60u);
+    for (std::size_t index = 0; index < gaps.size(); ++index) {
+        // Gap `index` ends at second index + 1 of the history, 10:00:00Z.
+        const std::size_t end = index + 1;
+        EXPECT_EQ(gaps[index].at("endUtc"), std::format("2026-12-09T10:{:02}:{:02}.000Z", end / 60, end % 60));
+    }
+
+    // A limit the agent names reaches the owner.
+    json limited = range;
+    limited["limit"] = 7;
+    EXPECT_EQ(readAllPages("gaps", limited).second, (std::vector<std::size_t>{7, 7, 7, 7, 7, 7, 7, 7, 4}));
+}
+
+TEST_F(McpServerTest, RangeTimesMayUseLowerCaseTAndZAndAFractionPastAMillisecondRoundsUp) {
+    saveAnomalies(directory / "sentinel.db", {{1, EventType::HighCpu, EventState::Started, 95, {}},
+        {2, EventType::HighCpu, EventState::Stopped, 40, {}}});
+    const HistoryOwner owner(channel, directory);
+    static_cast<void>(initialize());
+    // A tenth of a microsecond past second 1 rounds up to 10:00:01.001Z, after the anomaly at second 1.
+    const json range{{"from", "2026-12-09t10:00:01.0000001z"}, {"to", "2026-12-09t10:00:03z"}};
+    EXPECT_EQ(occurredTimes(toolJson(callTool(2, "anomalies", range))), (Times{"2026-12-09T10:00:02.000Z"}));
+}
+
+TEST_F(McpServerTest, MalformedAnomaliesAndGapsArgumentsAreRefusedBeforeAnyOwnerCall) {
+    // No owner runs: an argument the adapter let through would be answered "Sentinel isn't running".
+    static_cast<void>(initialize());
+    const json range{{"from", "2026-12-09T10:00:00Z"}, {"to", "2026-12-09T11:00:00+01:00"}};
+    const auto with = [&](const json& changes) {
+        json arguments = range;
+        arguments.update(changes);
+        return arguments;
+    };
+    const struct {
+        json arguments;
+        const char* named;
+    } malformed[]{
+        // Local times without an offset are ambiguous.
+        {with({{"from", "2026-12-09T10:00:00"}}), "UTC offset"},
+        {with({{"to", "2026-12-09T11:00:00.250"}}), "UTC offset"},
+        {with({{"from", "yesterday"}}), "not an RFC 3339 timestamp"},
+        {with({{"from", "2026-12-09"}}), "not an RFC 3339 timestamp"},
+        {with({{"from", "2026-12-09T10:00:00 UTC"}}), "not an RFC 3339 timestamp"},
+        {with({{"from", "2026-12-09T10:00:00+0100"}}), "not an RFC 3339 timestamp"},
+        // RFC 3339's grammar separates the date and time with `T` or `t` only.
+        {with({{"from", "2026-12-09 10:00:00Z"}}), "not an RFC 3339 timestamp"},
+        {with({{"from", "2026-02-30T10:00:00Z"}}), "not a real date and time"},
+        {with({{"from", "2026-12-09T24:00:00Z"}}), "not a real date and time"},
+        // The owner's clock, like Windows', never names a leap second.
+        {with({{"from", "2016-12-31T23:59:60Z"}}), "not a real date and time"},
+        {with({{"from", 1'796'810'400'000}}), "RFC 3339"},
+        {json{{"to", "2026-12-09T11:00:00Z"}}, "`from` is required"},
+        {json{{"from", "2026-12-09T10:00:00Z"}}, "`to` is required"},
+        {with({{"verbose", true}}), "verbose"},
+        {with({{"limit", "50"}}), "limit"},
+        {with({{"limit", 2.5}}), "limit"},
+        {with({{"cursor", 7}}), "cursor"},
+        // The schema types no argument as nullable: an optional one is left out, never null.
+        {with({{"from", nullptr}}), "from"},
+        {with({{"limit", nullptr}}), "limit"},
+        {with({{"cursor", nullptr}}), "cursor"},
+    };
+    int id = 2;
+    for (const char* tool : {"anomalies", "gaps"}) {
+        for (const auto& [arguments, named] : malformed) {
+            const json reply = callTool(id++, tool, arguments);
+            ASSERT_TRUE(reply.contains("error")) << tool << " " << arguments.dump() << " gave " << reply.dump();
+            EXPECT_EQ(reply.at("error").at("code"), -32602) << arguments.dump();
+            const std::string message = reply.at("error").at("message");
+            EXPECT_NE(message.find(named), std::string::npos) << arguments.dump() << " gave " << message;
+        }
+    }
+    EXPECT_EQ(callTool(id++, "anomalies", with({{"types", "HighCpu"}})).at("error").at("code"), -32602);
+    EXPECT_EQ(callTool(id++, "anomalies", with({{"groups", {"Cursor", 3}}})).at("error").at("code"), -32602);
+    EXPECT_EQ(callTool(id++, "anomalies", with({{"types", nullptr}})).at("error").at("code"), -32602);
+    EXPECT_EQ(callTool(id++, "anomalies", with({{"groups", nullptr}})).at("error").at("code"), -32602);
+    EXPECT_EQ(callTool(id++, "gaps", with({{"types", {"HighCpu"}}})).at("error").at("code"), -32602);
+    // Well-formed arguments reach the owner, which is not running.
+    EXPECT_NE(toolError(callTool(id++, "gaps", range)).find("Sentinel isn't running"), std::string::npos);
+}
+
+TEST_F(McpServerTest, OwnerRefusalsOfAnomaliesAndGapsArgumentsReachTheAgentAsItsInvalidParamsMessage) {
+    const HistoryOwner owner(channel, directory);
+    static_cast<void>(initialize());
+    const json backwards{{"from", "2026-12-09T11:00:00Z"}, {"to", "2026-12-09T10:00:00Z"}};
+    EXPECT_EQ(toolError(callTool(2, "anomalies", backwards)), "to must not be earlier than from");
+    EXPECT_EQ(toolError(callTool(3, "gaps", backwards)), "to must not be earlier than from");
+    json range{{"from", "2026-12-09T10:00:00Z"}, {"to", "2026-12-09T11:00:00Z"}};
+    range["types"] = {"HighDisk"};
+    EXPECT_EQ(toolError(callTool(4, "anomalies", range)), "Unknown anomaly type: HighDisk");
+    range.erase("types");
+    range["limit"] = 201;
+    EXPECT_EQ(toolError(callTool(5, "gaps", range)), "limit must be a whole number from 1 to 200");
+    range["limit"] = 5;
+    range["cursor"] = "not a cursor";
+    EXPECT_EQ(toolError(callTool(6, "gaps", range)), "cursor must be a nextCursor from an earlier gaps page");
+}
+
+TEST_F(McpServerTest, AnomaliesPageOverFortyThousandCharactersIsReplacedByAdviceNamingASmallerLimitOrRange) {
+    // 50 anomalies, each capturing a group with a 1,000-character name, make a page of over 50,000 characters.
+    std::vector<SavedAnomaly> anomalies;
+    for (int index = 0; index < 50; ++index) {
+        anomalies.push_back({index, EventType::HighCpu, EventState::Started, 95,
+            {std::wstring(1'000, static_cast<wchar_t>(L'a' + index % 26)) + L".exe"}});
+    }
+    saveAnomalies(directory / "sentinel.db", anomalies);
+    const HistoryOwner owner(channel, directory);
+    static_cast<void>(initialize());
+    json range{{"from", "2026-12-09T10:00:00Z"}, {"to", "2026-12-09T11:00:00Z"}};
+    const std::string message = toolError(callTool(2, "anomalies", range));
+    EXPECT_NE(message.find("over the 40000-character limit"), std::string::npos) << message;
+    EXPECT_NE(message.find("smaller `limit`"), std::string::npos) << message;
+    EXPECT_NE(message.find("range"), std::string::npos) << message;
+    EXPECT_LT(message.size(), 1000u);
+    // Following the advice works.
+    range["limit"] = 10;
+    EXPECT_EQ(toolJson(callTool(3, "anomalies", range)).at("anomalies").size(), 10u);
+}
+
 TEST_F(McpServerTest, OwnerTimeOutsideRfc3339YearsIsAnIsErrorResultNamingTheFieldNotAWrappedTime) {
     static_cast<void>(initialize());
     {
@@ -404,6 +812,31 @@ TEST_F(McpServerTest, OwnerTimeOutsideRfc3339YearsIsAnIsErrorResultNamingTheFiel
         const std::string message = toolError(callTool(id++, "status"));
         EXPECT_NE(message.find("lastUtcMs"), std::string::npos) << milliseconds << " gave " << message;
         EXPECT_NE(message.find(milliseconds), std::string::npos) << milliseconds << " gave " << message;
+    }
+}
+
+TEST_F(McpServerTest, OnlyGapsWritesRecordedSinceInRfc3339AsItIsTheOneOwnerTimeWithoutTheUtcMsSuffix) {
+    static_cast<void>(initialize());
+    const json range{{"from", "2026-12-09T10:00:00Z"}, {"to", "2026-12-09T11:00:00Z"}};
+    const std::string answer = R"({"protocol":2,"result":{"recordedSince":1796810400000,"gaps":[],"nextCursor":null}})";
+    {
+        const ScriptedOwner owner(channel, answer);
+        EXPECT_EQ(toolJson(callTool(2, "gaps", range)).at("recordedSince"), "2026-12-09T10:00:00.000Z");
+    }
+    {
+        // Another tool's field of that name is not known to be a time, so it passes through unchanged.
+        const ScriptedOwner owner(channel, answer);
+        EXPECT_EQ(toolJson(callTool(3, "status")).at("recordedSince"), 1'796'810'400'000);
+    }
+    {
+        const ScriptedOwner owner(channel, R"({"protocol":2,"result":{"recordedSince":null,"gaps":[]}})");
+        EXPECT_EQ(toolJson(callTool(4, "gaps", range)).at("recordedSince"), nullptr);
+    }
+    {
+        const ScriptedOwner owner(channel, R"({"protocol":2,"result":{"recordedSince":253402300800000,"gaps":[]}})");
+        const std::string message = toolError(callTool(5, "gaps", range));
+        EXPECT_NE(message.find("recordedSince"), std::string::npos) << message;
+        EXPECT_NE(message.find("253402300800000"), std::string::npos) << message;
     }
 }
 
