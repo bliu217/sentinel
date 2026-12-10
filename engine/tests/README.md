@@ -74,24 +74,24 @@ database byte-for-byte unchanged. Hourly retention is verified through the produ
 SQLite engine with controlled clocks, without restarting the owner.
 The existing process collector smoke check remains enabled.
 
-The `anomalies` history query is exercised the same way, against an owner reading a
-real temporary SQLite database: the half-open occurrence range with captured process
-groups and the monitoring state, filters by type and by process group (case-insensitive
-beyond ASCII, known executable aliases only, answers in canonical names), `InvalidParams` for malformed or
-unknown parameters and times beyond the clock's range, pages of 200 that return every anomaly exactly once even when
-pages split anomalies sharing one occurrence time, pages of a requested `limit` (1, 50,
-none, and a limit changed between pages) that still return every anomaly exactly once,
-answers while `Recovering` and
-`Failed` under injected persistence failure, `Unavailable` (not an empty list) when
-the read-only connection cannot open, a 4 MiB page refused as `TooLarge`, and, with a
-controlled query clock, a query past its time limit answered `Unavailable` with reason
-`Timeout` while sampling passes keep saving through the production engine, and a
-database held under another connection's exclusive write lock answered `Timeout`
-within the query's limit rather than after SQLite's own lock wait. A client
-waits for an answer longer than that limit. `sentinel query anomalies --params ...`
-reads a real CLI owner's database filtered by type and group alias, and pages it by `limit`.
-A `limit` of 0, 201, a fraction, a string, or another non-integer is `InvalidParams` for
-both `anomalies` and `gaps`.
+The `anomalies` history query is exercised the same way, against an owner reading a real
+temporary SQLite database: the half-open occurrence range with captured process groups
+and the monitoring state, filters by type and by process group (case-insensitive beyond
+ASCII, known executable aliases only, answers in canonical names), `InvalidParams` for
+malformed or unknown parameters and times beyond the clock's range, pages of 200 that
+return every anomaly exactly once even when pages split anomalies sharing one occurrence
+time, pages of a requested `limit` (1, 50, none, and a limit changed between pages) that
+still return every anomaly exactly once, answers while `Recovering` and `Failed` under
+injected persistence failure, `Unavailable` (not an empty list) when the read-only
+connection cannot open, a 4 MiB page refused as `TooLarge`, and, with a controlled query
+clock, a query past its time limit answered `Unavailable` with reason `Timeout` while
+sampling passes keep saving through the production engine, and a database held under
+another connection's exclusive write lock answered `Timeout` within the query's limit
+rather than after SQLite's own lock wait. A client waits for an answer longer than that
+limit. `sentinel query anomalies --params ...` reads a real CLI owner's database
+filtered by type and group alias, and pages it with a `limit` of 5. A `limit` of 0, 201,
+a fraction, a string, or another non-integer is `InvalidParams` for both `anomalies` and
+`gaps`, while 1, 200, and `null` are accepted.
 
 The `systemSeries` history query is exercised against the same kind of owner: CPU and
 memory minimum, average, and maximum per bucket with the monitoring state, a partial
@@ -126,19 +126,20 @@ real temporary SQLite database: after an injected persistence failure and recove
 without one; a database created before gap tracking reporting `recordedSince` as the
 upgrade time with no backfilled gaps; gaps overlapping the half-open range, including
 one that started earlier; pages of 200, and of a requested `limit` that may change
-between pages, returning every gap exactly once; `InvalidParams`
-for malformed or unknown parameters; answers while `Failed`; `Unavailable` when the
-database cannot be read or holds a gap cause this version does not know; and a clean
-stop that cannot open the database while recovering, which is reported as a failure and
-leaves the next owner to record `OwnerInterrupted`; and, after an owner that saved no
-tick, a next gap that starts where the earlier one ended instead of overlapping it. Through the production CLI entry point, an owner stopped with
-Ctrl+C and then restarted yields an `OwnerStopped` gap, and a killed owner then restarted
-yields an `OwnerInterrupted` gap, read with `sentinel query gaps`, also one page each with
-`limit` 1. `persistence_test.cpp`
-checks that stored gap causes, including `Suspension`, keep their meaning, that gaps older than retention or
-removed by the size cap disappear with their ticks while `recordedSince` advances, that
-after retention removes every tick the next downtime gap starts at `recordedSince`, and
-that an unmigrated database has no gaps and no `recordedSince` until an owner starts.
+between pages, returning every gap exactly once, even when pages split gaps sharing one
+start time; `InvalidParams` for malformed or unknown parameters; answers while `Failed`;
+`Unavailable` when the database cannot be read or holds a gap cause this version does
+not know; and a clean stop that cannot open the database while recovering, which is
+reported as a failure and leaves the next owner to record `OwnerInterrupted`; and, after
+an owner that saved no tick, a next gap that starts where the earlier one ended instead
+of overlapping it. Through the production CLI entry point, an owner stopped with Ctrl+C
+and then restarted yields an `OwnerStopped` gap, and a killed owner then restarted
+yields an `OwnerInterrupted` gap, read with `sentinel query gaps`, also one page each
+with `limit` 1. `persistence_test.cpp` checks that stored gap causes, including
+`Suspension`, keep their meaning, that gaps older than retention or removed by the size
+cap disappear with their ticks while `recordedSince` advances, that after retention
+removes every tick the next downtime gap starts at `recordedSince`, and that an
+unmigrated database has no gaps and no `recordedSince` until an owner starts.
 
 Suspension is exercised through the client against an owner saving to a real temporary
 SQLite database, with suspend and resume delivered through an injected power-notification
