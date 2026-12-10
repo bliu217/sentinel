@@ -219,11 +219,6 @@ constexpr std::int64_t HISTORY_START_UTC_MS = 1'796'810'400'000;
     return utc(HISTORY_START_UTC_MS + second.count());
 }
 
-/** The RFC 3339 UTC time `second` seconds into the saved history, as the adapter writes it. */
-[[nodiscard]] std::string historyText(std::chrono::seconds second) {
-    return std::format("{:%FT%T}Z", std::chrono::floor<std::chrono::milliseconds>(historyUtc(second)));
-}
-
 using sentinel::detection::EventState;
 using sentinel::detection::EventType;
 
@@ -381,6 +376,14 @@ protected:
     }
 };
 
+/** The `tools/list` entry named `name`, or null when there is none. */
+[[nodiscard]] json findTool(const json& tools, const std::string& name) {
+    for (const json& tool : tools) {
+        if (tool.at("name") == name) return tool;
+    }
+    return nullptr;
+}
+
 TEST_F(McpServerTest, InitializeAnswersTheCurrentVersionOrTheOneTheClientAsksForWithTheServerInstructions) {
     const json reply = initialize();
     EXPECT_EQ(reply.at("jsonrpc"), "2.0");
@@ -405,9 +408,8 @@ TEST_F(McpServerTest, ToolsListHasTheReadOnlyStatusToolTakingNoArguments) {
     static_cast<void>(initialize());
     send({{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}});
     const json tools = request(2, "tools/list").at("result").at("tools");
-    ASSERT_FALSE(tools.empty()) << tools.dump();
-    const json& status = tools.at(0);
-    EXPECT_EQ(status.at("name"), "status");
+    const json status = findTool(tools, "status");
+    ASSERT_TRUE(status.is_object()) << tools.dump();
     EXPECT_FALSE(status.at("title").get<std::string>().empty());
     EXPECT_EQ(status.at("inputSchema"), json::parse(R"({"type":"object","additionalProperties":false})"));
     EXPECT_EQ(status.at("annotations").at("readOnlyHint"), true);
@@ -425,10 +427,6 @@ TEST_F(McpServerTest, ToolsListHasTheReadOnlyAnomaliesAndGapsToolsWithTheirEvide
     std::vector<std::string> names;
     for (const json& tool : tools) names.push_back(tool.at("name"));
     EXPECT_EQ(names, (std::vector<std::string>{"status", "anomalies", "gaps"}));
-    const auto find = [&](const std::string& name) {
-        for (const json& tool : tools) if (tool.at("name") == name) return tool;
-        return json();
-    };
     const struct {
         const char* name;
         std::vector<std::string> required;
@@ -443,7 +441,7 @@ TEST_F(McpServerTest, ToolsListHasTheReadOnlyAnomaliesAndGapsToolsWithTheirEvide
              "recordedSince", "unexplained", "nextCursor", "RFC 3339"}},
     };
     for (const auto& tool : expected) {
-        const json definition = find(tool.name);
+        const json definition = findTool(tools, tool.name);
         ASSERT_TRUE(definition.is_object()) << tool.name;
         EXPECT_FALSE(definition.at("title").get<std::string>().empty()) << tool.name;
         EXPECT_EQ(definition.at("annotations").at("readOnlyHint"), true) << tool.name;
@@ -489,7 +487,7 @@ TEST_F(McpServerTest, StatusToolReturnsTheOwnersStatusWithRfc3339TimesAndNowUtcF
 
 TEST_F(McpServerTest, WithNoOwnerTheServerStillInitializesAndStatusSaysSentinelIsNotRunningUntilItStarts) {
     EXPECT_EQ(initialize().at("result").at("protocolVersion"), "2025-11-25");
-    EXPECT_FALSE(request(2, "tools/list").at("result").at("tools").empty());
+    EXPECT_TRUE(findTool(request(2, "tools/list").at("result").at("tools"), "status").is_object());
     const std::string down = toolError(callTool(3, "status"));
     EXPECT_NE(down.find("Sentinel isn't running; the user should run `sentinel start`"), std::string::npos) << down;
 
@@ -555,9 +553,12 @@ TEST_F(McpServerTest, StatusOverFortyThousandCharactersIsReplacedByAdviceOnNarro
     EXPECT_LT(message.size(), 1000u);
 }
 
+/** RFC 3339 times, as the adapter writes them. */
+using Times = std::vector<std::string>;
+
 /** The `occurredUtc` of each anomaly in an `anomalies` tool result. */
-[[nodiscard]] std::vector<std::string> occurredTimes(const json& result) {
-    std::vector<std::string> times;
+[[nodiscard]] Times occurredTimes(const json& result) {
+    Times times;
     for (const json& anomaly : result.at("anomalies")) times.push_back(anomaly.at("occurredUtc"));
     return times;
 }
@@ -582,7 +583,8 @@ TEST_F(McpServerTest, AnomaliesToolReturnsSavedAnomaliesWithRfc3339TimesFiltered
              "processCount": 2, "measuredProcessCount": 1}]}})"));
     // Process collection failed with the sampling delay.
     EXPECT_EQ(all.at("anomalies").at(3).at("processContext"), nullptr);
-    EXPECT_EQ(occurredTimes(all), (std::vector{historyText(1s), historyText(2s), historyText(3s), historyText(4s)}));
+    EXPECT_EQ(occurredTimes(all), (Times{"2026-12-09T10:00:01.000Z", "2026-12-09T10:00:02.000Z",
+        "2026-12-09T10:00:03.000Z", "2026-12-09T10:00:04.000Z"}));
     EXPECT_EQ(all.at("nextCursor"), nullptr);
     EXPECT_TRUE(all.at("monitoringState").is_string());
 
@@ -591,13 +593,14 @@ TEST_F(McpServerTest, AnomaliesToolReturnsSavedAnomaliesWithRfc3339TimesFiltered
         arguments.update(filters);
         return toolJson(callTool(id, "anomalies", arguments));
     };
-    EXPECT_EQ(occurredTimes(filtered(3, {{"types", {"HighMemory"}}})), (std::vector{historyText(2s)}));
+    EXPECT_EQ(occurredTimes(filtered(3, {{"types", {"HighMemory"}}})), (Times{"2026-12-09T10:00:02.000Z"}));
     EXPECT_EQ(occurredTimes(filtered(4, {{"types", {"HighCpu", "SamplingDelay"}}})),
-        (std::vector{historyText(1s), historyText(3s), historyText(4s)}));
-    EXPECT_EQ(occurredTimes(filtered(5, {{"groups", {"vmmemWSL"}}})), (std::vector{historyText(1s), historyText(2s)}));
+        (Times{"2026-12-09T10:00:01.000Z", "2026-12-09T10:00:03.000Z", "2026-12-09T10:00:04.000Z"}));
+    EXPECT_EQ(occurredTimes(filtered(5, {{"groups", {"vmmemWSL"}}})),
+        (Times{"2026-12-09T10:00:01.000Z", "2026-12-09T10:00:02.000Z"}));
     // A group named by its executable, in any case, is answered under its canonical name.
     const json cursor = filtered(6, {{"groups", {"CURSOR.EXE"}}, {"types", {"HighCpu"}}});
-    EXPECT_EQ(occurredTimes(cursor), (std::vector{historyText(1s)}));
+    EXPECT_EQ(occurredTimes(cursor), (Times{"2026-12-09T10:00:01.000Z"}));
     EXPECT_EQ(cursor.at("anomalies").at(0).at("processContext").at("groups").at(0).at("name"), "Cursor");
 }
 
@@ -620,8 +623,10 @@ TEST_F(McpServerTest, GapsToolReturnsRecoveryAndSuspensionGapsWithTheirCausesAnd
     const json gaps = toolJson(callTool(2, "gaps", {{"from", "2026-12-09T10:00:00Z"}, {"to", "2026-12-09T11:00:00Z"}}));
     EXPECT_EQ(gaps, json({{"monitoringState", "Operating"}, {"recordedSince", "2026-12-09T10:00:00.000Z"},
         {"gaps", {
-            {{"startUtc", historyText(2s)}, {"endUtc", historyText(5s)}, {"cause", "Recovery"}},
-            {{"startUtc", historyText(6s)}, {"endUtc", historyText(7s + FORTY_MINUTES)}, {"cause", "Suspension"}}}},
+            {{"startUtc", "2026-12-09T10:00:02.000Z"}, {"endUtc", "2026-12-09T10:00:05.000Z"},
+                {"cause", "Recovery"}},
+            {{"startUtc", "2026-12-09T10:00:06.000Z"}, {"endUtc", "2026-12-09T10:40:07.000Z"},
+                {"cause", "Suspension"}}}},
         {"nextCursor", nullptr}}));
     // A gap that started before the range is listed when any part of it lies in the range.
     const json during = toolJson(callTool(3, "gaps", {{"from", "2026-12-09T10:20:00Z"}, {"to", "2026-12-09T10:21:00Z"}}));
@@ -675,7 +680,9 @@ TEST_F(McpServerTest, AnomaliesAndGapsPagesHoldAtMostFiftyAndFollowingNextCursor
     EXPECT_EQ(gapPages, (std::vector<std::size_t>{50, 10}));
     ASSERT_EQ(gaps.size(), 60u);
     for (std::size_t index = 0; index < gaps.size(); ++index) {
-        EXPECT_EQ(gaps[index].at("endUtc"), historyText(std::chrono::seconds(index + 1)));
+        // Gap `index` ends at second index + 1 of the history, 10:00:00Z.
+        const std::size_t end = index + 1;
+        EXPECT_EQ(gaps[index].at("endUtc"), std::format("2026-12-09T10:{:02}:{:02}.000Z", end / 60, end % 60));
     }
 
     // A limit the agent names reaches the owner.
