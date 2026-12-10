@@ -116,15 +116,26 @@ struct Server::Impl {
             if (name == "notifications/cancelled") cancel(values);
             return;
         }
+        // Ids are unique among requests in flight; a reused one would make a reply or a cancel ambiguous.
+        std::string idKey = id->dump();
+        if (isInFlight(idKey)) {
+            return fail(*id, INVALID_REQUEST, "Request id " + idKey + " is already used by a call in flight");
+        }
         if (name == "initialize") return reply(*id, initializeResult(values));
         if (name == "ping") return reply(*id, Json::object());
         if (name == "tools/list") return reply(*id, toolList());
-        if (name == "tools/call") return callTool(*id, values);
+        if (name == "tools/call") return callTool(*id, std::move(idKey), values);
         fail(*id, METHOD_NOT_FOUND, "Method not found: " + name);
     }
 
+    /** Whether a call with this id, as JSON text, has not yet finished. */
+    [[nodiscard]] bool isInFlight(const std::string& idKey) {
+        const std::lock_guard lock(calling);
+        return inFlight.contains(idKey);
+    }
+
     /** Check the call's syntax now; run it as its own owner request and reply when it answers. */
-    void callTool(const Json& id, const Json& params) {
+    void callTool(const Json& id, std::string idKey, const Json& params) {
         const auto name = params.find("name");
         if (name == params.end() || !name->is_string()) {
             return fail(id, INVALID_PARAMS, "tools/call needs a tool name");
@@ -150,13 +161,14 @@ struct Server::Impl {
         std::erase_if(calls, [](const std::future<void>& call) {
             return call.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
         });
-        inFlight.insert(id.dump());
-        calls.push_back(std::async(std::launch::async, [this, id, &call = *tool, request = std::move(ownerParams)] {
+        inFlight.insert(idKey);
+        calls.push_back(std::async(std::launch::async,
+                [this, id, idKey = std::move(idKey), &call = *tool, request = std::move(ownerParams)] {
             Json result = detail::runTool(client, call, request, clock);
             {
                 const std::lock_guard finished(calling);
-                inFlight.erase(id.dump());
-                if (cancelled.erase(id.dump()) > 0) return;
+                inFlight.erase(idKey);
+                if (cancelled.erase(idKey) > 0) return;
             }
             reply(id, std::move(result));
         }));
@@ -166,8 +178,9 @@ struct Server::Impl {
     void cancel(const Json& params) {
         const auto requestId = params.find("requestId");
         if (requestId == params.end()) return;
+        std::string idKey = requestId->dump();
         const std::lock_guard lock(calling);
-        if (inFlight.contains(requestId->dump())) cancelled.insert(requestId->dump());
+        if (inFlight.contains(idKey)) cancelled.insert(std::move(idKey));
     }
 };
 

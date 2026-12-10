@@ -441,6 +441,29 @@ TEST_F(McpServerTest, CancelledCallGetsNoReplyWhileLaterCallsAreAnswered) {
     EXPECT_FALSE(written.hasReply(7, 500ms));
 }
 
+TEST_F(McpServerTest, RequestReusingTheIdOfACallInFlightIsRefusedAndTheCancelOfThatCallStillHolds) {
+    StatusGate gate;
+    const TestOwner owner(channel, directory, typicalPass(), [&] { gate.hold(); });
+    static_cast<void>(initialize());
+    send({{"jsonrpc", "2.0"}, {"id", 7}, {"method", "tools/call"}, {"params", {{"name", "status"}}}});
+    ASSERT_TRUE(gate.awaitHeld(1));
+    send({{"jsonrpc", "2.0"}, {"id", 7}, {"method", "tools/call"}, {"params", {{"name", "status"}}}});
+    EXPECT_EQ(written.awaitReply(7).at("error").at("code"), -32600);
+    send({{"jsonrpc", "2.0"}, {"method", "notifications/cancelled"}, {"params", {{"requestId", 7}}}});
+    gate.release();
+
+    EXPECT_EQ(toolJson(callTool(8, "status")).at("health").at("state"), "Operating");
+    // Give a reply that should have been dropped time to be written.
+    std::this_thread::sleep_for(500ms);
+    EXPECT_EQ(request(9, "ping").at("result"), json::object());
+    // The refusal is the only line for id 7: neither call's result is written.
+    int linesForSeven = 0;
+    for (const std::string& line : written.lines()) {
+        if (json::parse(line).value("id", json()) == 7) ++linesForSeven;
+    }
+    EXPECT_EQ(linesForSeven, 1);
+}
+
 /** The directory of this test binary, where the build writes every executable. */
 [[nodiscard]] std::filesystem::path executableDirectory() {
     std::wstring path(32768, L'\0');
