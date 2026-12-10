@@ -3,9 +3,9 @@
 #include "utc_time.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
-#include <initializer_list>
-#include <string_view>
+#include <format>
 
 namespace sentinel::mcp::detail {
 namespace {
@@ -29,10 +29,7 @@ using Json = nlohmann::json;
                 "only its `measuredProcessCount` of `processCount` members. Call this first."},
             {"inputSchema", {{"type", "object"}, {"additionalProperties", false}}},
             {"annotations", readOnlyAnnotations()}},
-        .ownerParams = [](const Json& arguments) {
-            if (!arguments.empty()) throw InvalidArguments("status takes no arguments");
-            return Json::object();
-        },
+        .ownerParams = [](const Json&) { return Json::object(); },
         .addAdapterFields = [](Json& result, std::chrono::system_clock::time_point now) {
             result["nowUtc"] = formatUtc(now);
         }};
@@ -41,17 +38,41 @@ using Json = nlohmann::json;
 /** The page size `anomalies` and `gaps` ask the owner for when the agent names none. */
 constexpr int DEFAULT_PAGE_LIMIT = 50;
 
+/** The most anomalies or gaps the owner returns in one page; it refuses a larger `limit`. */
+constexpr int OWNER_MAX_PAGE_LIMIT = 200;
+
+/** The anomaly types the owner records, and the only ones `types` may name. */
+constexpr std::array<const char*, 3> ANOMALY_TYPES{"HighCpu", "HighMemory", "SamplingDelay"};
+
+/** `names` as prose for a description, such as "`A`, `B` or `C`". */
+template <std::size_t Count>
+[[nodiscard]] std::string codeList(const std::array<const char*, Count>& names) {
+    std::string list;
+    for (std::size_t index = 0; index < Count; ++index) {
+        if (index > 0) list += index + 1 == Count ? " or " : ", ";
+        list += std::format("`{}`", names[index]);
+    }
+    return list;
+}
+
 /** How to ask `anomalies` or `gaps` for a smaller page. */
 constexpr const char* PAGE_NARROWING_ADVICE =
     "Ask again with a smaller `limit` or a shorter time range, and follow `nextCursor` for the rest.";
 
-/** Refuse any argument of `tool` that is not in `known`. */
-void refuseUnknown(const Json& arguments, const std::string& tool, std::initializer_list<std::string_view> known) {
-    for (const auto& [name, value] : arguments.items()) {
-        if (std::find(known.begin(), known.end(), name) == known.end()) {
-            throw InvalidArguments(tool + " has no argument `" + name + "`");
+/**
+ * `tool`, refusing before its own checks any argument its input schema does not name, as that
+ * schema's `additionalProperties: false` says.
+ */
+[[nodiscard]] Tool refusingUnknownArguments(Tool tool) {
+    tool.ownerParams = [name = tool.name(),
+                           properties = tool.definition.at("inputSchema").value("properties", Json::object()),
+                           ownerParams = std::move(tool.ownerParams)](const Json& arguments) {
+        for (const auto& [argument, value] : arguments.items()) {
+            if (!properties.contains(argument)) throw InvalidArguments(name + " has no argument `" + argument + "`");
         }
-    }
+        return ownerParams(arguments);
+    };
+    return tool;
 }
 
 /** The required RFC 3339 time `name`, as the owner's UTC milliseconds. */
@@ -109,8 +130,9 @@ void copyPaging(const Json& arguments, Json& params) {
 }
 
 [[nodiscard]] Json limitProperty(const std::string& items) {
-    return {{"type", "integer"}, {"minimum", 1}, {"maximum", 200}, {"default", DEFAULT_PAGE_LIMIT},
-        {"description", "The most " + items + " in this page, from 1 to 200; 50 when omitted."}};
+    return {{"type", "integer"}, {"minimum", 1}, {"maximum", OWNER_MAX_PAGE_LIMIT}, {"default", DEFAULT_PAGE_LIMIT},
+        {"description", std::format("The most {} in this page, from 1 to {}; {} when omitted.", items,
+            OWNER_MAX_PAGE_LIMIT, DEFAULT_PAGE_LIMIT)}};
 }
 
 [[nodiscard]] Tool anomaliesTool() {
@@ -121,7 +143,7 @@ void copyPaging(const Json& arguments, Json& params) {
             {"description",
                 "Anomalies Sentinel recorded on this Windows machine whose occurrence time lies in the "
                 "half-open range [`from`, `to`). Times in and out are RFC 3339; results are UTC. Each anomaly "
-                "has `type` (`HighCpu`, `HighMemory` or `SamplingDelay`), `state` (`Started` or `Stopped` for "
+                "has `type` (" + codeList(ANOMALY_TYPES) + "), `state` (`Started` or `Stopped` for "
                 "the start and end of a high CPU or memory episode, `Occurred` for a one-off sampling delay), "
                 "`value`, `occurredUtc`, `observedUtc`, and the process groups captured at the time in "
                 "`processContext`. `processContext` is null when process collection failed on that pass, which "
@@ -136,7 +158,7 @@ void copyPaging(const Json& arguments, Json& params) {
                     {"from", timeProperty("Start of the range, inclusive")},
                     {"to", timeProperty("End of the range, exclusive")},
                     {"types", {{"type", "array"},
-                        {"items", {{"type", "string"}, {"enum", {"HighCpu", "HighMemory", "SamplingDelay"}}}},
+                        {"items", {{"type", "string"}, {"enum", ANOMALY_TYPES}}},
                         {"description", "Only anomalies of these types; every type when omitted."}}},
                     {"groups", {{"type", "array"}, {"items", {{"type", "string"}}},
                         {"description", "Only anomalies that captured any of these process groups, by name or "
@@ -147,7 +169,6 @@ void copyPaging(const Json& arguments, Json& params) {
                 {"additionalProperties", false}}},
             {"annotations", readOnlyAnnotations()}},
         .ownerParams = [](const Json& arguments) {
-            refuseUnknown(arguments, "anomalies", {"from", "to", "types", "groups", "cursor", "limit"});
             Json params = rangeParams(arguments);
             copyStrings(arguments, "types", params);
             copyStrings(arguments, "groups", params);
@@ -184,7 +205,6 @@ void copyPaging(const Json& arguments, Json& params) {
                 {"additionalProperties", false}}},
             {"annotations", readOnlyAnnotations()}},
         .ownerParams = [](const Json& arguments) {
-            refuseUnknown(arguments, "gaps", {"from", "to", "cursor", "limit"});
             Json params = rangeParams(arguments);
             copyPaging(arguments, params);
             return params;
@@ -202,7 +222,8 @@ void copyPaging(const Json& arguments, Json& params) {
 }  // namespace
 
 const std::vector<Tool>& tools() {
-    static const std::vector<Tool> all{statusTool(), anomaliesTool(), gapsTool()};
+    static const std::vector<Tool> all{refusingUnknownArguments(statusTool()),
+        refusingUnknownArguments(anomaliesTool()), refusingUnknownArguments(gapsTool())};
     return all;
 }
 
