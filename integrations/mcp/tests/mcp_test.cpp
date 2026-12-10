@@ -1,4 +1,5 @@
 #include "sentinel/mcp/server.h"
+#include "sentinel/monitoring/history.h"
 #include "monitoring/runtime_inputs.h"
 
 #include <gtest/gtest.h>
@@ -10,6 +11,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <functional>
 #include <mutex>
@@ -208,6 +210,126 @@ private:
     pass.processes.report.attemptedAt = utc(TICK_UTC_MS);
     return pass;
 }
+
+/** 2026-12-09T10:00:00Z: second 0 of the history the history tests save. */
+constexpr std::int64_t HISTORY_START_UTC_MS = 1'796'810'400'000;
+
+/** The time `second` seconds into the saved history. */
+[[nodiscard]] std::chrono::system_clock::time_point historyUtc(std::chrono::milliseconds second) {
+    return utc(HISTORY_START_UTC_MS + second.count());
+}
+
+/** The RFC 3339 UTC time `second` seconds into the saved history, as the adapter writes it. */
+[[nodiscard]] std::string historyText(std::chrono::seconds second) {
+    return std::format("{:%FT%T}Z", std::chrono::floor<std::chrono::milliseconds>(historyUtc(second)));
+}
+
+using sentinel::detection::EventState;
+using sentinel::detection::EventType;
+
+/** One anomaly saved in its own tick, occurring and observed `second` seconds into the history. */
+struct SavedAnomaly {
+    int second{};
+    EventType type{};
+    EventState state{};
+    double value{};
+    /** The process groups captured with it; none means process collection failed. */
+    std::vector<std::wstring> groups;
+};
+
+void saveAnomalies(const std::filesystem::path& database, const std::vector<SavedAnomaly>& anomalies) {
+    sentinel::storage::SQLiteStore store(database);
+    for (const SavedAnomaly& item : anomalies) {
+        const std::chrono::steady_clock::time_point steady{std::chrono::seconds(item.second)};
+        const auto time = historyUtc(std::chrono::seconds(item.second));
+        sentinel::attribution::AnomalyEvent event;
+        event.detection = {.type = item.type, .state = item.state, .timestamp = steady, .value = item.value,
+            .occurredAtUtc = time};
+        event.observedAt = {steady, time};
+        if (!item.groups.empty()) {
+            event.processContext = sentinel::attribution::ProcessContext{.sampledAt = {steady, time}};
+            for (const std::wstring& name : item.groups) {
+                event.processContext->groups.push_back({.name = name, .cpuUsagePercent = 10.0,
+                    .workingSetBytes = 1000, .privateBytes = 500, .processCount = 2, .measuredProcessCount = 1});
+            }
+        }
+        store.writeTick(time, sentinel::telemetry::SystemSample{.cpuUsagePercent = item.value,
+            .memoryUsedBytes = 73, .memoryAvailableBytes = 27, .utcTimestamp = time}, std::nullopt, {event});
+    }
+}
+
+/**
+ * A real monitoring owner on `channel` that answers status and history queries from the SQLite
+ * database in `directory`. Its sampling passes run only when the test calls `passAt`, with its
+ * clocks at that second of the history; the test can also refuse its saves and deliver power
+ * notifications, as Windows would on suspend and resume.
+ */
+class HistoryOwner {
+public:
+    HistoryOwner(const std::wstring& channel, const std::filesystem::path& directory)
+        : database_(directory / "sentinel.db"),
+          monitor_({}, directory / "diagnostics.log", detail::RuntimeInputs{
+              .createEngine = [this] { return std::make_unique<Engine>(*this); },
+              .steadyNow = [this] { return std::chrono::steady_clock::time_point{now_}; },
+              .utcNow = [this] { return historyUtc(now_); },
+              .subscribePower = [this](detail::PowerHandler handler) {
+                  notifyPower_ = std::move(handler);
+                  return detail::PowerSubscription{};
+              },
+              .awakeNow = [this] { return std::chrono::steady_clock::time_point{now_}; }}),
+          history_(database_, [this] { return monitor_.read().health.state; }, 1s),
+          owner_([this] { return monitor_.read(); }, channel,
+              [this](const std::string& method, const json& params) { return history_.answer(method, params); }) {}
+
+    /** Run one sampling pass `second` seconds into the history, saving it unless saves are refused. */
+    void passAt(std::chrono::seconds second) {
+        now_ = second;
+        monitor_.poll();
+    }
+    /** Windows announces a suspend `second` seconds into the history; no pass runs until it resumes. */
+    void suspendAt(std::chrono::seconds second) {
+        now_ = second;
+        notifyPower_(detail::PowerEvent::Suspend);
+    }
+    void resumeAt(std::chrono::seconds second) {
+        now_ = second;
+        notifyPower_(detail::PowerEvent::Resume);
+    }
+    /** While true, every save fails, so the owner begins recovery. */
+    bool refusesSaves{false};
+
+private:
+    /** Persist through the production engine; collection measures 42% CPU at the current second. */
+    struct Engine final : detail::MonitoringEngine {
+        HistoryOwner& owner;
+        std::unique_ptr<detail::MonitoringEngine> production;
+        explicit Engine(HistoryOwner& value)
+            : owner(value), production(detail::createWindowsEngine({}, value.database_)) {}
+        detail::SamplingPass collect() override {
+            detail::SamplingPass pass;
+            pass.system.sample = sentinel::telemetry::SystemSample{
+                .timestamp = std::chrono::steady_clock::time_point{owner.now_}, .cpuUsagePercent = 42,
+                .memoryUsedBytes = 73, .memoryAvailableBytes = 27, .utcTimestamp = historyUtc(owner.now_)};
+            pass.system.report.attemptedAt = historyUtc(owner.now_);
+            pass.processes.report.attemptedAt = historyUtc(owner.now_);
+            return pass;
+        }
+        sentinel::storage::WriteResult save(const detail::PendingTick& tick) override {
+            if (owner.refusesSaves) return {sentinel::storage::CommitOutcome::Uncommitted, "disk unavailable"};
+            return production->save(tick);
+        }
+        void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
+        void recordOwnerStart(std::chrono::system_clock::time_point time) override { production->recordOwnerStart(time); }
+        void recordCleanStop(std::chrono::system_clock::time_point time) override { production->recordCleanStop(time); }
+    };
+
+    std::filesystem::path database_;
+    std::chrono::seconds now_{};
+    detail::PowerHandler notifyPower_;
+    sentinel::monitoring::Monitor monitor_;
+    sentinel::monitoring::HistoryQueries history_;
+    sentinel::monitoring::MonitoringOwner owner_;
+};
 
 class McpServerTest : public testing::Test {
 protected:
@@ -431,6 +553,52 @@ TEST_F(McpServerTest, StatusOverFortyThousandCharactersIsReplacedByAdviceOnNarro
     EXPECT_NE(message.find("over the 40000-character limit"), std::string::npos) << message;
     EXPECT_NE(message.find("Narrow the request"), std::string::npos) << message;
     EXPECT_LT(message.size(), 1000u);
+}
+
+/** The `occurredUtc` of each anomaly in an `anomalies` tool result. */
+[[nodiscard]] std::vector<std::string> occurredTimes(const json& result) {
+    std::vector<std::string> times;
+    for (const json& anomaly : result.at("anomalies")) times.push_back(anomaly.at("occurredUtc"));
+    return times;
+}
+
+TEST_F(McpServerTest, AnomaliesToolReturnsSavedAnomaliesWithRfc3339TimesFilteredByTypeAndProcessGroupAlias) {
+    saveAnomalies(directory / "sentinel.db", {{1, EventType::HighCpu, EventState::Started, 95, {L"Cursor", L"WSL"}},
+        {2, EventType::HighMemory, EventState::Started, 91, {L"WSL"}},
+        {3, EventType::HighCpu, EventState::Stopped, 40, {L"notepad.exe"}},
+        {4, EventType::SamplingDelay, EventState::Occurred, 2500, {}},
+        {5, EventType::HighMemory, EventState::Stopped, 50, {L"Cursor"}}});
+    const HistoryOwner owner(channel, directory);
+    static_cast<void>(initialize());
+    // 10:00:01Z to 10:00:05Z, the second written with a -08:00 offset: the half-open range holds seconds 1 to 4.
+    const json range{{"from", "2026-12-09T10:00:01Z"}, {"to", "2026-12-09T02:00:05-08:00"}};
+    const json all = toolJson(callTool(2, "anomalies", range));
+    EXPECT_EQ(all.at("anomalies").at(0), json::parse(R"({"type": "HighCpu", "state": "Started", "value": 95.0,
+        "occurredUtc": "2026-12-09T10:00:01.000Z", "observedUtc": "2026-12-09T10:00:01.000Z",
+        "processContext": {"sampledUtc": "2026-12-09T10:00:01.000Z", "groups": [
+            {"name": "Cursor", "cpuUsagePercent": 10.0, "workingSetBytes": 1000, "privateBytes": 500,
+             "processCount": 2, "measuredProcessCount": 1},
+            {"name": "WSL", "cpuUsagePercent": 10.0, "workingSetBytes": 1000, "privateBytes": 500,
+             "processCount": 2, "measuredProcessCount": 1}]}})"));
+    // Process collection failed with the sampling delay.
+    EXPECT_EQ(all.at("anomalies").at(3).at("processContext"), nullptr);
+    EXPECT_EQ(occurredTimes(all), (std::vector{historyText(1s), historyText(2s), historyText(3s), historyText(4s)}));
+    EXPECT_EQ(all.at("nextCursor"), nullptr);
+    EXPECT_TRUE(all.at("monitoringState").is_string());
+
+    const auto filtered = [&](int id, const json& filters) {
+        json arguments = range;
+        arguments.update(filters);
+        return toolJson(callTool(id, "anomalies", arguments));
+    };
+    EXPECT_EQ(occurredTimes(filtered(3, {{"types", {"HighMemory"}}})), (std::vector{historyText(2s)}));
+    EXPECT_EQ(occurredTimes(filtered(4, {{"types", {"HighCpu", "SamplingDelay"}}})),
+        (std::vector{historyText(1s), historyText(3s), historyText(4s)}));
+    EXPECT_EQ(occurredTimes(filtered(5, {{"groups", {"vmmemWSL"}}})), (std::vector{historyText(1s), historyText(2s)}));
+    // A group named by its executable, in any case, is answered under its canonical name.
+    const json cursor = filtered(6, {{"groups", {"CURSOR.EXE"}}, {"types", {"HighCpu"}}});
+    EXPECT_EQ(occurredTimes(cursor), (std::vector{historyText(1s)}));
+    EXPECT_EQ(cursor.at("anomalies").at(0).at("processContext").at("groups").at(0).at("name"), "Cursor");
 }
 
 TEST_F(McpServerTest, OwnerTimeOutsideRfc3339YearsIsAnIsErrorResultNamingTheFieldNotAWrappedTime) {
