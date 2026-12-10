@@ -189,6 +189,13 @@ void copyPaging(const Json& arguments, Json& params) {
             copyPaging(arguments, params);
             return params;
         },
+        // The owner's one time without the `…UtcMs` suffix, which the generic conversion leaves alone.
+        .addAdapterFields = [](Json& result, std::chrono::system_clock::time_point) {
+            const auto recordedSince = result.find("recordedSince");
+            if (recordedSince != result.end() && recordedSince->is_number_integer()) {
+                *recordedSince = convertUtcTime("recordedSince", *recordedSince);
+            }
+        },
         .narrowingAdvice = PAGE_NARROWING_ADVICE};
 }
 

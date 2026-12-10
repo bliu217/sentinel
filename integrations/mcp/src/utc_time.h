@@ -9,7 +9,7 @@
 
 namespace sentinel::mcp::detail {
 
-/** A `…UtcMs` value outside the years 0000 to 9999, which RFC 3339 cannot write. */
+/** An owner time in epoch milliseconds outside the years 0000 to 9999, which RFC 3339 cannot write. */
 class TimeOutOfRange : public std::out_of_range {
 public:
     using std::out_of_range::out_of_range;
@@ -33,8 +33,13 @@ public:
 [[nodiscard]] std::string formatUtc(std::chrono::system_clock::time_point time);
 
 /**
- * Replace every `…UtcMs` field, at any depth, with an RFC 3339 `…Utc` field, and write `gaps`'
- * `recordedSince` in RFC 3339 under its own name; null stays null.
+ * The owner's field `key`, a UTC time in epoch milliseconds, as RFC 3339 UTC text; null stays
+ * null. Throws `TimeOutOfRange`, naming `key` and its value, as `convertUtcTimes` does.
+ */
+[[nodiscard]] nlohmann::json convertUtcTime(const std::string& key, const nlohmann::json& value);
+
+/**
+ * Replace every `…UtcMs` field, at any depth, with an RFC 3339 `…Utc` field; null stays null.
  * Throws `TimeOutOfRange`, naming the field and its value, for a time outside the years 0000 to
  * 9999, signed or unsigned, rather than wrapping it.
  */

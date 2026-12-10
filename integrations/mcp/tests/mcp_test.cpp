@@ -795,6 +795,31 @@ TEST_F(McpServerTest, OwnerTimeOutsideRfc3339YearsIsAnIsErrorResultNamingTheFiel
     }
 }
 
+TEST_F(McpServerTest, OnlyGapsWritesRecordedSinceInRfc3339AsItIsTheOneOwnerTimeWithoutTheUtcMsSuffix) {
+    static_cast<void>(initialize());
+    const json range{{"from", "2026-12-09T10:00:00Z"}, {"to", "2026-12-09T11:00:00Z"}};
+    const std::string answer = R"({"protocol":2,"result":{"recordedSince":1796810400000,"gaps":[],"nextCursor":null}})";
+    {
+        const ScriptedOwner owner(channel, answer);
+        EXPECT_EQ(toolJson(callTool(2, "gaps", range)).at("recordedSince"), "2026-12-09T10:00:00.000Z");
+    }
+    {
+        // Another tool's field of that name is not known to be a time, so it passes through unchanged.
+        const ScriptedOwner owner(channel, answer);
+        EXPECT_EQ(toolJson(callTool(3, "status")).at("recordedSince"), 1'796'810'400'000);
+    }
+    {
+        const ScriptedOwner owner(channel, R"({"protocol":2,"result":{"recordedSince":null,"gaps":[]}})");
+        EXPECT_EQ(toolJson(callTool(4, "gaps", range)).at("recordedSince"), nullptr);
+    }
+    {
+        const ScriptedOwner owner(channel, R"({"protocol":2,"result":{"recordedSince":253402300800000,"gaps":[]}})");
+        const std::string message = toolError(callTool(5, "gaps", range));
+        EXPECT_NE(message.find("recordedSince"), std::string::npos) << message;
+        EXPECT_NE(message.find("253402300800000"), std::string::npos) << message;
+    }
+}
+
 TEST_F(McpServerTest, UnknownRequestsIncludingServerDiscoverAreMethodNotFoundAndPingIsAnswered) {
     static_cast<void>(initialize());
     EXPECT_EQ(request(2, "server/discover").at("error").at("code"), -32601);
