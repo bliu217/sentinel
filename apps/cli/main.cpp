@@ -210,7 +210,8 @@ void printUsage() {
     // History is answered on its own read-only connections, never the monitor's (ADR 0003).
     const sentinel::monitoring::HistoryQueries history(sentinel::paths::databasePath(),
         [&monitor] { return monitor.state(); }, config.sampleInterval);
-    sentinel::monitoring::MonitoringOwner owner([&monitor] { return monitor.read(); }, L"default",
+    sentinel::monitoring::MonitoringOwner owner([&monitor] { return monitor.read(); },
+        sentinel::monitoring::DEFAULT_CHANNEL,
         [&history](const std::string& method, const nlohmann::json& params) { return history.answer(method, params); });
     std::filesystem::create_directories(sentinel::paths::localDataDirectory());
     std::jthread worker([&monitor](std::stop_token stop) { monitor.run(stop); });

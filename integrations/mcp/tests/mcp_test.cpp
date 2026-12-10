@@ -266,7 +266,7 @@ TEST_F(McpServerTest, InitializeAnswersTheCurrentVersionOrTheOneTheClientAsksFor
     EXPECT_EQ(result.at("protocolVersion"), "2025-11-25");
     EXPECT_EQ(result.at("capabilities"), json({{"tools", json::object()}}));
     EXPECT_EQ(result.at("serverInfo").at("name"), "sentinel");
-    EXPECT_TRUE(result.at("serverInfo").at("version").is_string());
+    EXPECT_EQ(result.at("serverInfo").at("version"), "0.1.0");
     const std::string instructions = result.at("instructions");
     EXPECT_NE(instructions.find("Call `status` first"), std::string::npos) << instructions;
     EXPECT_NE(instructions.find("`gaps`"), std::string::npos) << instructions;
@@ -429,7 +429,7 @@ TEST_F(McpServerTest, CancelledCallGetsNoReplyWhileLaterCallsAreAnswered) {
     return std::filesystem::path(path).parent_path();
 }
 
-/** `sentinel_mcp_test.exe`, the production entry point, run over real stdio pipes against `channel`. */
+/** `sentinel_test_mcp.exe`, the production entry point, run over real stdio pipes against `channel`. */
 class AdapterProcess {
 public:
     explicit AdapterProcess(const std::wstring& channel) {
@@ -449,7 +449,7 @@ public:
         startup.hStdInput = childInput;
         startup.hStdOutput = childOutput;
         startup.hStdError = nul;
-        std::wstring command = L"\"" + (executableDirectory() / "sentinel_mcp_test.exe").wstring() + L"\"";
+        std::wstring command = L"\"" + (executableDirectory() / "sentinel_test_mcp.exe").wstring() + L"\"";
         SetEnvironmentVariableW(L"SENTINEL_TEST_CHANNEL", channel.c_str());
         const BOOL started = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
             nullptr, nullptr, &startup, &process_);

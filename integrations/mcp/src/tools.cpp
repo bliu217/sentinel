@@ -1,6 +1,6 @@
 #include "tools.h"
 
-#include "tool_results.h"
+#include "utc_time.h"
 
 namespace sentinel::mcp::detail {
 namespace {
@@ -28,7 +28,7 @@ using Json = nlohmann::json;
             if (!arguments.empty()) throw InvalidArguments("status takes no arguments");
             return Json::object();
         },
-        .complete = [](Json& result, std::chrono::system_clock::time_point now) {
+        .addAdapterFields = [](Json& result, std::chrono::system_clock::time_point now) {
             result["nowUtc"] = formatUtc(now);
         }};
 }

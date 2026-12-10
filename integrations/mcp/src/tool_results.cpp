@@ -1,8 +1,10 @@
 #include "tool_results.h"
 
+#include "utc_time.h"
+
 #include <algorithm>
 #include <format>
-#include <string_view>
+#include <string>
 
 namespace sentinel::mcp::detail {
 namespace {
@@ -11,34 +13,8 @@ using Json = nlohmann::json;
 using monitoring::ErrorKind;
 using monitoring::ErrorReason;
 
-constexpr std::string_view MILLISECONDS_SUFFIX = "Ms";
 constexpr const char* NARROWING_ADVICE =
     "Narrow the request: a smaller time range, larger buckets, fewer process groups, or a smaller page.";
-
-/** Whether `key` names a UTC time in epoch milliseconds: `utcMs`, or a name ending in `UtcMs`. */
-[[nodiscard]] bool isUtcMilliseconds(const std::string& key) {
-    return key == "utcMs" || (key.size() > 5 && key.ends_with("UtcMs"));
-}
-
-/** Replace every `…UtcMs` field, at any depth, with an RFC 3339 `…Utc` field; null stays null. */
-[[nodiscard]] Json convertTimes(const Json& value) {
-    if (value.is_array()) {
-        Json converted = Json::array();
-        for (const Json& item : value) converted.push_back(convertTimes(item));
-        return converted;
-    }
-    if (!value.is_object()) return value;
-    Json converted = Json::object();
-    for (const auto& [key, item] : value.items()) {
-        if (isUtcMilliseconds(key) && (item.is_number_integer() || item.is_null())) {
-            converted[key.substr(0, key.size() - MILLISECONDS_SUFFIX.size())] = item.is_null() ? Json(nullptr) :
-                Json(formatUtc(std::chrono::system_clock::time_point{std::chrono::milliseconds(item.get<std::int64_t>())}));
-        } else {
-            converted[key] = convertTimes(item);
-        }
-    }
-    return converted;
-}
 
 /** Characters, not bytes: UTF-8 continuation bytes are not counted. */
 [[nodiscard]] std::size_t countCharacters(const std::string& text) {
@@ -79,16 +55,12 @@ constexpr const char* NARROWING_ADVICE =
 
 }  // namespace
 
-std::string formatUtc(std::chrono::system_clock::time_point time) {
-    return std::format("{:%FT%T}Z", std::chrono::floor<std::chrono::milliseconds>(time));
-}
-
-Json callTool(const monitoring::MonitoringClient& client, const Tool& tool, const Json& params, const UtcClock& clock) {
+Json runTool(const monitoring::MonitoringClient& client, const Tool& tool, const Json& params, const UtcClock& clock) {
     try {
         const monitoring::Response response = client.request(tool.name(), params);
         if (response.error) return textResult(explain(*response.error), true);
-        Json result = convertTimes(*response.result);
-        if (tool.complete) tool.complete(result, clock());
+        Json result = convertUtcTimes(*response.result);
+        if (tool.addAdapterFields) tool.addAdapterFields(result, clock());
         std::string text = result.dump(-1, ' ', false, Json::error_handler_t::replace);
         if (const std::size_t characters = countCharacters(text); characters > MAX_RESULT_CHARACTERS) {
             return textResult(std::format("The result is {} characters, over the {}-character limit for one "

@@ -20,6 +20,9 @@ using Json = nlohmann::json;
 constexpr const char* PREFERRED_VERSION = "2025-11-25";
 constexpr const char* OLDER_VERSION = "2025-06-18";
 
+/** The adapter version in `serverInfo`: the CMake project version. */
+constexpr const char* SERVER_VERSION = SENTINEL_VERSION;
+
 constexpr const char* INSTRUCTIONS =
     "Sentinel records this Windows machine's CPU, memory, process groups, anomalies and monitoring "
     "gaps, one tick per second. Call `status` first: its `nowUtc` anchors relative times such as "
@@ -38,7 +41,7 @@ constexpr int INVALID_PARAMS = -32602;
     const bool wantsOlder = requested != params.end() && *requested == OLDER_VERSION;
     return {{"protocolVersion", wantsOlder ? OLDER_VERSION : PREFERRED_VERSION},
         {"capabilities", {{"tools", Json::object()}}},
-        {"serverInfo", {{"name", "sentinel"}, {"title", "Sentinel"}, {"version", "0.1.0"}}},
+        {"serverInfo", {{"name", "sentinel"}, {"title", "Sentinel"}, {"version", SERVER_VERSION}}},
         {"instructions", INSTRUCTIONS}};
 }
 
@@ -149,7 +152,7 @@ struct Server::Impl {
         });
         inFlight.insert(id.dump());
         calls.push_back(std::async(std::launch::async, [this, id, &call = *tool, request = std::move(ownerParams)] {
-            Json result = detail::callTool(client, call, request, clock);
+            Json result = detail::runTool(client, call, request, clock);
             {
                 const std::lock_guard finished(calling);
                 inFlight.erase(id.dump());
