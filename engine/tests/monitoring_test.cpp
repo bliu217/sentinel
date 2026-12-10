@@ -1639,11 +1639,13 @@ TEST_F(MonitoringTest, AnomaliesQueryPagesOf200ReturnEveryAnomalyInTheRangeExact
     EXPECT_TRUE(exact.result->at("nextCursor").is_null());
 }
 
-/** Follow `nextCursor` through every page of `method`, asking for each page's `limit` in turn; the last repeats. */
+/** Every item a paged method returned, and the size of each page it came in. */
 struct Paged {
     std::vector<nlohmann::json> items;
     std::vector<std::size_t> pageSizes;
 };
+
+/** Follow `nextCursor` through every page of `method`, asking for each page's `limit` in turn; the last repeats. */
 [[nodiscard]] Paged readAllPages(const MonitoringClient& client, const std::string& method, nlohmann::json params,
     const std::vector<std::optional<int>>& limits) {
     Paged paged;
@@ -1665,7 +1667,7 @@ struct Paged {
 }
 
 TEST_F(MonitoringTest, AnomaliesQueryPagesOfTheRequestedLimitReturnEveryAnomalyExactlyOnce) {
-    // 120 anomalies in range, three sharing each occurrence second, so pages split ties.
+    // 123 anomalies, three sharing each occurrence second, so pages split ties; 120 of them lie in the range.
     std::vector<SavedAnomaly> anomalies;
     for (int index = 0; index < 123; ++index) {
         anomalies.push_back({100 + index / 3, EventType::HighCpu, EventState::Started, static_cast<double>(index), {}});
