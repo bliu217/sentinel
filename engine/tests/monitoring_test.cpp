@@ -2781,6 +2781,43 @@ TEST_F(MonitoringTest, GapsQueryPagesOf200ReturnEveryGapInTheRangeExactlyOnce) {
     }
 }
 
+TEST_F(MonitoringTest, GapsQueryPagesOfTheRequestedLimitReturnEveryGapExactlyOnce) {
+    // 110 gaps, the first starting before the range, so the range overlaps 101 of them: starts 1 to 1,001.
+    std::vector<sentinel::storage::MonitoringGap> gaps;
+    for (std::int64_t index = 0; index < 110; ++index) gaps.push_back(gapBetween(index * 10 + 1, index * 10 + 9));
+    const auto database = directory / "sentinel.db";
+    saveGaps(database, gaps);
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const MonitoringClient client(channel);
+    const nlohmann::json range{{"from", 5}, {"to", 1'002}};
+    const auto starts = [](const Paged& paged) {
+        std::vector<std::int64_t> found;
+        for (const auto& gap : paged.items) found.push_back(gap.at("startUtcMs").get<std::int64_t>());
+        return found;
+    };
+    std::vector<std::int64_t> expected;
+    for (std::int64_t index = 0; index <= 100; ++index) expected.push_back(index * 10 + 1);
+
+    const Paged ones = readAllPages(client, "gaps", range, {1});
+    EXPECT_EQ(ones.pageSizes, std::vector<std::size_t>(101, 1));
+    EXPECT_EQ(starts(ones), expected);
+
+    const Paged fifties = readAllPages(client, "gaps", range, {50});
+    EXPECT_EQ(fifties.pageSizes, (std::vector<std::size_t>{50, 50, 1}));
+    EXPECT_EQ(starts(fifties), expected);
+
+    const Paged unlimited = readAllPages(client, "gaps", range, {std::nullopt});
+    EXPECT_EQ(unlimited.pageSizes, std::vector<std::size_t>{101});
+    EXPECT_EQ(starts(unlimited), expected);
+
+    // A limit may change from page to page and still every gap comes once.
+    const Paged changing = readAllPages(client, "gaps", range, {50, 1, std::nullopt});
+    EXPECT_EQ(changing.pageSizes, (std::vector<std::size_t>{50, 1, 50}));
+    EXPECT_EQ(starts(changing), expected);
+}
+
 TEST_F(MonitoringTest, GapsQueryAnswersWhileFailedAndIsUnavailableWhenUnreadable) {
     const auto database = directory / "sentinel.db";
     saveGaps(database, {gapBetween(1'000, 3'000)});

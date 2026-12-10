@@ -195,7 +195,7 @@ void selectPage(Query& query, const Json& params, const std::string& items, std:
 }
 
 [[nodiscard]] storage::GapQuery parseGapQuery(const Json& params, std::int64_t pageSize) {
-    const UtcRange range = requireRange(params, {"cursor"});
+    const UtcRange range = requireRange(params, {"cursor", "limit"});
     storage::GapQuery query{range.from, range.to};
     selectPage(query, params, "gaps", pageSize);
     return query;
@@ -347,8 +347,8 @@ struct HistoryQueries::Impl {
         const auto reader = open(deadline);
         std::vector<storage::StoredGap> found = reader->readGaps(query);
         Json next = nullptr;
-        if (static_cast<std::int64_t>(found.size()) > inputs.pageSize) {
-            found.resize(static_cast<std::size_t>(inputs.pageSize));
+        if (const std::int64_t page = query.limit - 1; std::cmp_greater(found.size(), page)) {
+            found.resize(static_cast<std::size_t>(page));
             next = encodeCursor({detail::millis(found.back().gap.start), found.back().id});
         }
         Json list = Json::array();
