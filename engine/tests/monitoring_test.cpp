@@ -2128,7 +2128,7 @@ TEST_F(MonitoringTest, AnomaliesQueryRefusesMalformedParamsWithInvalidParams) {
             nlohmann::json{{"to", 10'000}}, with("from", "yesterday"), with("to", 1.5),
             with("from", 20'000), with("types", "HighCpu"), with("types", {"HighCPU"}), with("types", {1}),
             with("groups", "cursor"), with("groups", {""}), with("groups", {7}), with("cursor", 5),
-            with("cursor", "page-two"), with("cursor", "1.2.3"), with("limit", 10),
+            with("cursor", "page-two"), with("cursor", "1.2.3"), with("pageSize", 10),
             with("to", 2'000'000'000'000'000), with("from", -2'000'000'000'000'000),
             with("from", 18'446'744'073'709'551'611ULL)}) {
         const Response response = client.request("anomalies", params);
@@ -2816,6 +2816,32 @@ TEST_F(MonitoringTest, GapsQueryPagesOfTheRequestedLimitReturnEveryGapExactlyOnc
     const Paged changing = readAllPages(client, "gaps", range, {50, 1, std::nullopt});
     EXPECT_EQ(changing.pageSizes, (std::vector<std::size_t>{50, 1, 50}));
     EXPECT_EQ(starts(changing), expected);
+}
+
+TEST_F(MonitoringTest, PagedHistoryQueriesRefuseALimitOutsideOneTo200WithInvalidParams) {
+    const auto database = directory / "sentinel.db";
+    saveAnomalies(database, {{1, EventType::HighCpu, EventState::Started, 95, {}}});
+    saveGaps(database, {gapBetween(1'000, 3'000)});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const MonitoringClient client(channel);
+    for (const std::string method : {"anomalies", "gaps"}) {
+        for (const nlohmann::json& limit : {nlohmann::json(0), nlohmann::json(201), nlohmann::json(-1),
+                nlohmann::json(1.5), nlohmann::json(5.0), nlohmann::json("5"), nlohmann::json::array({5}),
+                nlohmann::json(true), nlohmann::json(18'446'744'073'709'551'615ULL)}) {
+            const Response refused = client.request(method, {{"from", 0}, {"to", 10'000}, {"limit", limit}});
+            ASSERT_TRUE(refused.error) << method << " " << limit.dump() << ": " << refused.raw;
+            EXPECT_EQ(refused.error->kind, ErrorKind::InvalidParams) << method << " " << limit.dump();
+            EXPECT_EQ(refused.error->message, "limit must be a whole number from 1 to 200") << method;
+        }
+        // The bounds themselves, and null for no limit, are accepted.
+        for (const nlohmann::json& limit : {nlohmann::json(1), nlohmann::json(200), nlohmann::json(nullptr)}) {
+            const Response accepted = client.request(method, {{"from", 0}, {"to", 10'000}, {"limit", limit}});
+            ASSERT_TRUE(accepted.result) << method << " " << limit.dump() << ": " << accepted.raw;
+            EXPECT_EQ(accepted.result->at(method).size(), 1u) << method << " " << limit.dump();
+        }
+    }
 }
 
 TEST_F(MonitoringTest, GapsQueryAnswersWhileFailedAndIsUnavailableWhenUnreadable) {
