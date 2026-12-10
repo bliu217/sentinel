@@ -147,12 +147,25 @@ struct UtcRange {
     return cursor;
 }
 
-/** Set a paged query to start after the request's `cursor` and read one page of `items`. */
+/** The optional `limit` of a paged method: a whole number from 1 to `pageSize`; absent or null is `pageSize`. */
+[[nodiscard]] std::int64_t parsePageLimit(const Json& params, std::int64_t pageSize) {
+    const auto value = params.find("limit");
+    if (value == params.end() || value->is_null()) return pageSize;
+    if (!value->is_number_integer() || value->get<std::int64_t>() < 1 || value->get<std::int64_t>() > pageSize) {
+        refuseParams("limit must be a whole number from 1 to " + std::to_string(pageSize));
+    }
+    return value->get<std::int64_t>();
+}
+
+/**
+ * Set a paged query to start after the request's `cursor` and read one page of `items`, holding the
+ * request's `limit` or else `pageSize`. The query reads one more than a page, which shows whether
+ * another page follows.
+ */
 template<class Query>
 void selectPage(Query& query, const Json& params, const std::string& items, std::int64_t pageSize) {
     query.after = parseCursor(params, items);
-    // One more than a page shows whether another page follows.
-    query.limit = pageSize + 1;
+    query.limit = parsePageLimit(params, pageSize) + 1;
 }
 
 [[nodiscard]] Json encodeAnomaly(const storage::StoredAnomaly& anomaly) {
@@ -171,7 +184,7 @@ void selectPage(Query& query, const Json& params, const std::string& items, std:
 }
 
 [[nodiscard]] storage::AnomalyQuery parseAnomalyQuery(const Json& params, std::int64_t pageSize) {
-    const UtcRange range = requireRange(params, {"types", "groups", "cursor"});
+    const UtcRange range = requireRange(params, {"types", "groups", "cursor", "limit"});
     storage::AnomalyQuery query;
     query.from = range.from;
     query.to = range.to;
@@ -320,8 +333,8 @@ struct HistoryQueries::Impl {
         const storage::AnomalyQuery query = parseAnomalyQuery(params, inputs.pageSize);
         std::vector<storage::StoredAnomaly> found = open(deadline)->readAnomalies(query);
         Json next = nullptr;
-        if (static_cast<std::int64_t>(found.size()) > inputs.pageSize) {
-            found.resize(static_cast<std::size_t>(inputs.pageSize));
+        if (const std::int64_t page = query.limit - 1; std::cmp_greater(found.size(), page)) {
+            found.resize(static_cast<std::size_t>(page));
             next = encodeCursor({found.back().occurredUtcMilliseconds, found.back().id});
         }
         Json list = Json::array();

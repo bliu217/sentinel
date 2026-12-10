@@ -1639,6 +1639,71 @@ TEST_F(MonitoringTest, AnomaliesQueryPagesOf200ReturnEveryAnomalyInTheRangeExact
     EXPECT_TRUE(exact.result->at("nextCursor").is_null());
 }
 
+/** Follow `nextCursor` through every page of `method`, asking for each page's `limit` in turn; the last repeats. */
+struct Paged {
+    std::vector<nlohmann::json> items;
+    std::vector<std::size_t> pageSizes;
+};
+[[nodiscard]] Paged readAllPages(const MonitoringClient& client, const std::string& method, nlohmann::json params,
+    const std::vector<std::optional<int>>& limits) {
+    Paged paged;
+    nlohmann::json cursor = nullptr;
+    do {
+        const std::optional<int> limit = limits.at(std::min(paged.pageSizes.size(), limits.size() - 1));
+        params["cursor"] = cursor;
+        if (limit) params["limit"] = *limit;
+        else params.erase("limit");
+        const Response page = client.request(method, params);
+        if (!page.result) throw std::runtime_error(page.raw);
+        const auto& items = page.result->at(method);
+        paged.pageSizes.push_back(items.size());
+        for (const auto& item : items) paged.items.push_back(item);
+        cursor = page.result->at("nextCursor");
+        if (paged.pageSizes.size() > 1'000) throw std::runtime_error("Paging never ended");
+    } while (!cursor.is_null());
+    return paged;
+}
+
+TEST_F(MonitoringTest, AnomaliesQueryPagesOfTheRequestedLimitReturnEveryAnomalyExactlyOnce) {
+    // 120 anomalies in range, three sharing each occurrence second, so pages split ties.
+    std::vector<SavedAnomaly> anomalies;
+    for (int index = 0; index < 123; ++index) {
+        anomalies.push_back({100 + index / 3, EventType::HighCpu, EventState::Started, static_cast<double>(index), {}});
+    }
+    const auto database = directory / "sentinel.db";
+    saveAnomalies(database, anomalies);
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const MonitoringClient client(channel);
+    // The range excludes the last second: values 120 to 122.
+    const nlohmann::json range{{"from", 100'000}, {"to", 140'000}};
+    const auto values = [](const Paged& paged) {
+        std::vector<double> found;
+        for (const auto& anomaly : paged.items) found.push_back(anomaly.at("value").get<double>());
+        return found;
+    };
+    std::vector<double> expected(120);
+    for (std::size_t index = 0; index < expected.size(); ++index) expected[index] = static_cast<double>(index);
+
+    const Paged ones = readAllPages(client, "anomalies", range, {1});
+    EXPECT_EQ(ones.pageSizes, std::vector<std::size_t>(120, 1));
+    EXPECT_EQ(values(ones), expected);
+
+    const Paged fifties = readAllPages(client, "anomalies", range, {50});
+    EXPECT_EQ(fifties.pageSizes, (std::vector<std::size_t>{50, 50, 20}));
+    EXPECT_EQ(values(fifties), expected);
+
+    const Paged unlimited = readAllPages(client, "anomalies", range, {std::nullopt});
+    EXPECT_EQ(unlimited.pageSizes, std::vector<std::size_t>{120});
+    EXPECT_EQ(values(unlimited), expected);
+
+    // A limit may change from page to page, even mid-tie, and still every anomaly comes once.
+    const Paged changing = readAllPages(client, "anomalies", range, {1, 50, 7, std::nullopt, 2});
+    EXPECT_EQ(changing.pageSizes, (std::vector<std::size_t>{1, 50, 7, 62}));
+    EXPECT_EQ(values(changing), expected);
+}
+
 TEST_F(MonitoringTest, AnomaliesQueryAnswersSavedHistoryWhileRecoveringAndFailedWithTheMonitoringState) {
     const auto database = directory / "sentinel.db";
     saveAnomalies(database, {{1, EventType::HighCpu, EventState::Started, 95, {L"Cursor"}},
