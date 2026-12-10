@@ -1942,6 +1942,24 @@ TEST_F(MonitoringTest, ProductionCliQueryAnomaliesReadsTheRunningOwnersDatabaseF
     ASSERT_EQ(allCode, 0u) << all;
     EXPECT_EQ(nlohmann::json::parse(all).at("result").at("anomalies").size(), 4u);
 
+    // A limit pages the same range, and the next page continues where the first ended.
+    nlohmann::json limited = range;
+    limited["limit"] = 3;
+    const auto [firstCode, first] = runCliPrinting(L"query anomalies --params " + jsonArgument(limited),
+        directory / "first.json");
+    ASSERT_EQ(firstCode, 0u) << first;
+    const auto firstPage = nlohmann::json::parse(first).at("result");
+    ASSERT_EQ(firstPage.at("anomalies").size(), 3u) << first;
+    ASSERT_TRUE(firstPage.at("nextCursor").is_string()) << first;
+    limited["cursor"] = firstPage.at("nextCursor");
+    const auto [secondCode, second] = runCliPrinting(L"query anomalies --params " + jsonArgument(limited),
+        directory / "second.json");
+    ASSERT_EQ(secondCode, 0u) << second;
+    const auto secondPage = nlohmann::json::parse(second).at("result");
+    ASSERT_EQ(secondPage.at("anomalies").size(), 1u) << second;
+    EXPECT_EQ(secondPage.at("anomalies").at(0).at("occurredUtcMs"), from + 3000);
+    EXPECT_TRUE(secondPage.at("nextCursor").is_null());
+
     const auto [invalidCode, invalid] = runCliPrinting(L"query anomalies --params " +
         jsonArgument({{"from", from}}), directory / "invalid.json");
     EXPECT_EQ(invalidCode, 2u);
@@ -3126,6 +3144,23 @@ TEST_F(MonitoringTest, ProductionCliOwnerRestartAfterCtrlCIsAStoppedGapAndAfterB
     EXPECT_LT(gaps.at(0).at("endUtcMs").get<std::int64_t>(), gaps.at(1).at("startUtcMs").get<std::int64_t>());
     EXPECT_LT(gaps.at(1).at("startUtcMs").get<std::int64_t>(), gaps.at(1).at("endUtcMs").get<std::int64_t>());
     EXPECT_LE(gaps.at(1).at("endUtcMs").get<std::int64_t>(), utcNow);
+
+    // With a limit of 1, the gaps come one page each.
+    const auto [firstCode, first] = runCliPrinting(L"query gaps --params " + jsonArgument(
+        {{"from", utcNow - 3'600'000}, {"to", utcNow + 3'600'000}, {"limit", 1}}), directory / "first-gap.json");
+    ASSERT_EQ(firstCode, 0u) << first;
+    const auto firstPage = nlohmann::json::parse(first).at("result");
+    ASSERT_EQ(firstPage.at("gaps").size(), 1u) << first;
+    EXPECT_EQ(firstPage.at("gaps").at(0), gaps.at(0));
+    ASSERT_TRUE(firstPage.at("nextCursor").is_string()) << first;
+    const auto [secondCode, second] = runCliPrinting(L"query gaps --params " + jsonArgument(
+        {{"from", utcNow - 3'600'000}, {"to", utcNow + 3'600'000}, {"limit", 1},
+            {"cursor", firstPage.at("nextCursor")}}), directory / "second-gap.json");
+    ASSERT_EQ(secondCode, 0u) << second;
+    const auto secondPage = nlohmann::json::parse(second).at("result");
+    ASSERT_EQ(secondPage.at("gaps").size(), 1u) << second;
+    EXPECT_EQ(secondPage.at("gaps").at(0), gaps.at(1));
+    EXPECT_TRUE(secondPage.at("nextCursor").is_null());
 
     ChildProcess interrupt(quote(executableDirectory() / "sentinel_test_owner.exe") + L" --interrupt " +
         std::to_wstring(third->getId()));
