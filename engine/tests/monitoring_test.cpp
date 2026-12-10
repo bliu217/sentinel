@@ -1639,6 +1639,73 @@ TEST_F(MonitoringTest, AnomaliesQueryPagesOf200ReturnEveryAnomalyInTheRangeExact
     EXPECT_TRUE(exact.result->at("nextCursor").is_null());
 }
 
+/** Every item a paged method returned, and the size of each page it came in. */
+struct Paged {
+    std::vector<nlohmann::json> items;
+    std::vector<std::size_t> pageSizes;
+};
+
+/** Follow `nextCursor` through every page of `method`, asking for each page's `limit` in turn; the last repeats. */
+[[nodiscard]] Paged readAllPages(const MonitoringClient& client, const std::string& method, nlohmann::json params,
+    const std::vector<std::optional<int>>& limits) {
+    Paged paged;
+    nlohmann::json cursor = nullptr;
+    do {
+        const std::optional<int> limit = limits.at(std::min(paged.pageSizes.size(), limits.size() - 1));
+        params["cursor"] = cursor;
+        if (limit) params["limit"] = *limit;
+        else params.erase("limit");
+        const Response page = client.request(method, params);
+        if (!page.result) throw std::runtime_error(page.raw);
+        const auto& items = page.result->at(method);
+        paged.pageSizes.push_back(items.size());
+        for (const auto& item : items) paged.items.push_back(item);
+        cursor = page.result->at("nextCursor");
+        if (paged.pageSizes.size() > 1'000) throw std::runtime_error("Paging never ended");
+    } while (!cursor.is_null());
+    return paged;
+}
+
+TEST_F(MonitoringTest, AnomaliesQueryPagesOfTheRequestedLimitReturnEveryAnomalyExactlyOnce) {
+    // 123 anomalies, three sharing each occurrence second, so pages split ties; 120 of them lie in the range.
+    std::vector<SavedAnomaly> anomalies;
+    for (int index = 0; index < 123; ++index) {
+        anomalies.push_back({100 + index / 3, EventType::HighCpu, EventState::Started, static_cast<double>(index), {}});
+    }
+    const auto database = directory / "sentinel.db";
+    saveAnomalies(database, anomalies);
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const MonitoringClient client(channel);
+    // The range excludes the last second: values 120 to 122.
+    const nlohmann::json range{{"from", 100'000}, {"to", 140'000}};
+    const auto values = [](const Paged& paged) {
+        std::vector<double> found;
+        for (const auto& anomaly : paged.items) found.push_back(anomaly.at("value").get<double>());
+        return found;
+    };
+    std::vector<double> expected(120);
+    for (std::size_t index = 0; index < expected.size(); ++index) expected[index] = static_cast<double>(index);
+
+    const Paged ones = readAllPages(client, "anomalies", range, {1});
+    EXPECT_EQ(ones.pageSizes, std::vector<std::size_t>(120, 1));
+    EXPECT_EQ(values(ones), expected);
+
+    const Paged fifties = readAllPages(client, "anomalies", range, {50});
+    EXPECT_EQ(fifties.pageSizes, (std::vector<std::size_t>{50, 50, 20}));
+    EXPECT_EQ(values(fifties), expected);
+
+    const Paged unlimited = readAllPages(client, "anomalies", range, {std::nullopt});
+    EXPECT_EQ(unlimited.pageSizes, std::vector<std::size_t>{120});
+    EXPECT_EQ(values(unlimited), expected);
+
+    // A limit may change from page to page, even mid-tie, and still every anomaly comes once.
+    const Paged changing = readAllPages(client, "anomalies", range, {1, 50, 7, std::nullopt, 2});
+    EXPECT_EQ(changing.pageSizes, (std::vector<std::size_t>{1, 50, 7, 62}));
+    EXPECT_EQ(values(changing), expected);
+}
+
 TEST_F(MonitoringTest, AnomaliesQueryAnswersSavedHistoryWhileRecoveringAndFailedWithTheMonitoringState) {
     const auto database = directory / "sentinel.db";
     saveAnomalies(database, {{1, EventType::HighCpu, EventState::Started, 95, {L"Cursor"}},
@@ -1836,7 +1903,10 @@ TEST_F(MonitoringTest, ProductionCliQueryAnomaliesReadsTheRunningOwnersDatabaseF
     saveAnomalies(directory / "sentinel.db", {{hourAgo, EventType::HighCpu, EventState::Started, 95, {L"Cursor", L"WSL"}},
         {hourAgo + 1, EventType::HighMemory, EventState::Started, 91, {L"Cursor"}},
         {hourAgo + 2, EventType::HighCpu, EventState::Stopped, 40, {L"notepad.exe"}},
-        {hourAgo + 3, EventType::HighCpu, EventState::Stopped, 45, {L"Cursor"}}});
+        {hourAgo + 3, EventType::HighCpu, EventState::Stopped, 45, {L"Cursor"}},
+        {hourAgo + 4, EventType::HighMemory, EventState::Stopped, 60, {L"notepad.exe"}},
+        {hourAgo + 5, EventType::HighMemory, EventState::Started, 92, {L"notepad.exe"}},
+        {hourAgo + 6, EventType::HighMemory, EventState::Stopped, 61, {L"notepad.exe"}}});
     const SharedCliDataDirectory shared(directory);
     ChildProcess owner(quote(executableDirectory() / "sentinel_test_cli.exe") + L" start", true);
     std::optional<MonitoringStatus> status;
@@ -1875,7 +1945,27 @@ TEST_F(MonitoringTest, ProductionCliQueryAnomaliesReadsTheRunningOwnersDatabaseF
     const auto [allCode, all] = runCliPrinting(L"query anomalies --params " + jsonArgument(range),
         directory / "all.json");
     ASSERT_EQ(allCode, 0u) << all;
-    EXPECT_EQ(nlohmann::json::parse(all).at("result").at("anomalies").size(), 4u);
+    EXPECT_EQ(nlohmann::json::parse(all).at("result").at("anomalies").size(), 7u);
+
+    // A limit of 5 pages the same range, and the next page continues where the first ended.
+    nlohmann::json limited = range;
+    limited["limit"] = 5;
+    const auto [firstCode, first] = runCliPrinting(L"query anomalies --params " + jsonArgument(limited),
+        directory / "first.json");
+    ASSERT_EQ(firstCode, 0u) << first;
+    const auto firstPage = nlohmann::json::parse(first).at("result");
+    ASSERT_EQ(firstPage.at("anomalies").size(), 5u) << first;
+    EXPECT_EQ(firstPage.at("anomalies").at(4).at("occurredUtcMs"), from + 4000);
+    ASSERT_TRUE(firstPage.at("nextCursor").is_string()) << first;
+    limited["cursor"] = firstPage.at("nextCursor");
+    const auto [secondCode, second] = runCliPrinting(L"query anomalies --params " + jsonArgument(limited),
+        directory / "second.json");
+    ASSERT_EQ(secondCode, 0u) << second;
+    const auto secondPage = nlohmann::json::parse(second).at("result");
+    ASSERT_EQ(secondPage.at("anomalies").size(), 2u) << second;
+    EXPECT_EQ(secondPage.at("anomalies").at(0).at("occurredUtcMs"), from + 5000);
+    EXPECT_EQ(secondPage.at("anomalies").at(1).at("occurredUtcMs"), from + 6000);
+    EXPECT_TRUE(secondPage.at("nextCursor").is_null());
 
     const auto [invalidCode, invalid] = runCliPrinting(L"query anomalies --params " +
         jsonArgument({{"from", from}}), directory / "invalid.json");
@@ -2063,7 +2153,7 @@ TEST_F(MonitoringTest, AnomaliesQueryRefusesMalformedParamsWithInvalidParams) {
             nlohmann::json{{"to", 10'000}}, with("from", "yesterday"), with("to", 1.5),
             with("from", 20'000), with("types", "HighCpu"), with("types", {"HighCPU"}), with("types", {1}),
             with("groups", "cursor"), with("groups", {""}), with("groups", {7}), with("cursor", 5),
-            with("cursor", "page-two"), with("cursor", "1.2.3"), with("limit", 10),
+            with("cursor", "page-two"), with("cursor", "1.2.3"), with("pageSize", 10),
             with("to", 2'000'000'000'000'000), with("from", -2'000'000'000'000'000),
             with("from", 18'446'744'073'709'551'611ULL)}) {
         const Response response = client.request("anomalies", params);
@@ -2716,6 +2806,96 @@ TEST_F(MonitoringTest, GapsQueryPagesOf200ReturnEveryGapInTheRangeExactlyOnce) {
     }
 }
 
+TEST_F(MonitoringTest, GapsQueryPagesOfTheRequestedLimitReturnEveryGapExactlyOnce) {
+    // 110 gaps, the first starting before the range, so the range overlaps 101 of them: starts 1 to 1,001.
+    std::vector<sentinel::storage::MonitoringGap> gaps;
+    for (std::int64_t index = 0; index < 110; ++index) gaps.push_back(gapBetween(index * 10 + 1, index * 10 + 9));
+    const auto database = directory / "sentinel.db";
+    saveGaps(database, gaps);
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const MonitoringClient client(channel);
+    const nlohmann::json range{{"from", 5}, {"to", 1'002}};
+    const auto starts = [](const Paged& paged) {
+        std::vector<std::int64_t> found;
+        for (const auto& gap : paged.items) found.push_back(gap.at("startUtcMs").get<std::int64_t>());
+        return found;
+    };
+    std::vector<std::int64_t> expected;
+    for (std::int64_t index = 0; index <= 100; ++index) expected.push_back(index * 10 + 1);
+
+    const Paged ones = readAllPages(client, "gaps", range, {1});
+    EXPECT_EQ(ones.pageSizes, std::vector<std::size_t>(101, 1));
+    EXPECT_EQ(starts(ones), expected);
+
+    const Paged fifties = readAllPages(client, "gaps", range, {50});
+    EXPECT_EQ(fifties.pageSizes, (std::vector<std::size_t>{50, 50, 1}));
+    EXPECT_EQ(starts(fifties), expected);
+
+    const Paged unlimited = readAllPages(client, "gaps", range, {std::nullopt});
+    EXPECT_EQ(unlimited.pageSizes, std::vector<std::size_t>{101});
+    EXPECT_EQ(starts(unlimited), expected);
+
+    // A limit may change from page to page and still every gap comes once.
+    const Paged changing = readAllPages(client, "gaps", range, {50, 1, std::nullopt});
+    EXPECT_EQ(changing.pageSizes, (std::vector<std::size_t>{50, 1, 50}));
+    EXPECT_EQ(starts(changing), expected);
+}
+
+TEST_F(MonitoringTest, GapsQueryPagesSplittingGapsThatShareAStartTimeReturnEveryGapExactlyOnce) {
+    // Seven gaps, three sharing each start time, told apart by their end times.
+    std::vector<sentinel::storage::MonitoringGap> gaps;
+    std::vector<std::int64_t> expected;
+    for (std::int64_t index = 0; index < 7; ++index) {
+        const std::int64_t end = 10'000 + index * 10;
+        gaps.push_back(gapBetween(1'000 + index / 3 * 1'000, end));
+        expected.push_back(end);
+    }
+    const auto database = directory / "sentinel.db";
+    saveGaps(database, gaps);
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const MonitoringClient client(channel);
+    const auto ends = [](const Paged& paged) {
+        std::vector<std::int64_t> found;
+        for (const auto& gap : paged.items) found.push_back(gap.at("endUtcMs").get<std::int64_t>());
+        return found;
+    };
+
+    // Pages of two end inside each run of three gaps that share a start.
+    const Paged twos = readAllPages(client, "gaps", {{"from", 0}, {"to", 20'000}}, {2});
+    EXPECT_EQ(twos.pageSizes, (std::vector<std::size_t>{2, 2, 2, 1}));
+    EXPECT_EQ(ends(twos), expected);
+}
+
+TEST_F(MonitoringTest, PagedHistoryQueriesRefuseALimitOutsideOneTo200WithInvalidParams) {
+    const auto database = directory / "sentinel.db";
+    saveAnomalies(database, {{1, EventType::HighCpu, EventState::Started, 95, {}}});
+    saveGaps(database, {gapBetween(1'000, 3'000)});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const MonitoringClient client(channel);
+    for (const std::string method : {"anomalies", "gaps"}) {
+        for (const nlohmann::json& limit : {nlohmann::json(0), nlohmann::json(201), nlohmann::json(-1),
+                nlohmann::json(1.5), nlohmann::json(5.0), nlohmann::json("5"), nlohmann::json::array({5}),
+                nlohmann::json(true), nlohmann::json(18'446'744'073'709'551'615ULL)}) {
+            const Response refused = client.request(method, {{"from", 0}, {"to", 10'000}, {"limit", limit}});
+            ASSERT_TRUE(refused.error) << method << " " << limit.dump() << ": " << refused.raw;
+            EXPECT_EQ(refused.error->kind, ErrorKind::InvalidParams) << method << " " << limit.dump();
+            EXPECT_EQ(refused.error->message, "limit must be a whole number from 1 to 200") << method;
+        }
+        // The bounds themselves, and null for no limit, are accepted.
+        for (const nlohmann::json& limit : {nlohmann::json(1), nlohmann::json(200), nlohmann::json(nullptr)}) {
+            const Response accepted = client.request(method, {{"from", 0}, {"to", 10'000}, {"limit", limit}});
+            ASSERT_TRUE(accepted.result) << method << " " << limit.dump() << ": " << accepted.raw;
+            EXPECT_EQ(accepted.result->at(method).size(), 1u) << method << " " << limit.dump();
+        }
+    }
+}
+
 TEST_F(MonitoringTest, GapsQueryAnswersWhileFailedAndIsUnavailableWhenUnreadable) {
     const auto database = directory / "sentinel.db";
     saveGaps(database, {gapBetween(1'000, 3'000)});
@@ -2998,6 +3178,23 @@ TEST_F(MonitoringTest, ProductionCliOwnerRestartAfterCtrlCIsAStoppedGapAndAfterB
     EXPECT_LT(gaps.at(0).at("endUtcMs").get<std::int64_t>(), gaps.at(1).at("startUtcMs").get<std::int64_t>());
     EXPECT_LT(gaps.at(1).at("startUtcMs").get<std::int64_t>(), gaps.at(1).at("endUtcMs").get<std::int64_t>());
     EXPECT_LE(gaps.at(1).at("endUtcMs").get<std::int64_t>(), utcNow);
+
+    // With a limit of 1, the gaps come one page each.
+    const auto [firstCode, first] = runCliPrinting(L"query gaps --params " + jsonArgument(
+        {{"from", utcNow - 3'600'000}, {"to", utcNow + 3'600'000}, {"limit", 1}}), directory / "first-gap.json");
+    ASSERT_EQ(firstCode, 0u) << first;
+    const auto firstPage = nlohmann::json::parse(first).at("result");
+    ASSERT_EQ(firstPage.at("gaps").size(), 1u) << first;
+    EXPECT_EQ(firstPage.at("gaps").at(0), gaps.at(0));
+    ASSERT_TRUE(firstPage.at("nextCursor").is_string()) << first;
+    const auto [secondCode, second] = runCliPrinting(L"query gaps --params " + jsonArgument(
+        {{"from", utcNow - 3'600'000}, {"to", utcNow + 3'600'000}, {"limit", 1},
+            {"cursor", firstPage.at("nextCursor")}}), directory / "second-gap.json");
+    ASSERT_EQ(secondCode, 0u) << second;
+    const auto secondPage = nlohmann::json::parse(second).at("result");
+    ASSERT_EQ(secondPage.at("gaps").size(), 1u) << second;
+    EXPECT_EQ(secondPage.at("gaps").at(0), gaps.at(1));
+    EXPECT_TRUE(secondPage.at("nextCursor").is_null());
 
     ChildProcess interrupt(quote(executableDirectory() / "sentinel_test_owner.exe") + L" --interrupt " +
         std::to_wstring(third->getId()));

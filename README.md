@@ -99,7 +99,7 @@ The build fetches pinned SQLite 3.46.1 and nlohmann/json 3.11.3 sources. Network
 build\sentinel.exe start
 build\sentinel.exe status
 build\sentinel.exe query status
-build\sentinel.exe query anomalies --params "{\"from\":1790000000000,\"to\":1790003600000,\"types\":[\"HighCpu\"],\"groups\":[\"cursor.exe\"]}"
+build\sentinel.exe query anomalies --params "{\"from\":1790000000000,\"to\":1790003600000,\"types\":[\"HighCpu\"],\"groups\":[\"cursor.exe\"],\"limit\":5}"
 build\sentinel.exe query systemSeries --params "{\"from\":1790000000000,\"to\":1790086400000,\"bucket\":300000}"
 build\sentinel.exe query processGroupSeries --params "{\"from\":1790000000000,\"to\":1790003600000,\"bucket\":60000,\"groups\":[\"cursor.exe\",\"wsl\"]}"
 build\sentinel.exe query topProcessGroups --params "{\"from\":1790000000000,\"to\":1790003600000,\"metric\":\"Cpu\",\"limit\":10}"
@@ -175,7 +175,7 @@ runs longer than 2 seconds is `Unavailable` with reason `Timeout`. A result over
 years of 1970 (±922,337,203,685,477 ms, the owner's clock range); a time beyond
 that is `InvalidParams`, as is `to` earlier than `from`.
 
-`anomalies` lists the anomalies that occurred in a time range, in pages of 200:
+`anomalies` lists the anomalies that occurred in a time range, in pages of up to 200:
 
 | Parameter | Meaning |
 | --- | --- |
@@ -183,6 +183,7 @@ that is `InvalidParams`, as is `to` earlier than `from`.
 | `types` | Optional. Anomaly types to include: `HighCpu`, `HighMemory`, `SamplingDelay`. |
 | `groups` | Optional. Process groups to include: an anomaly matches when it captured any of them. Names match case-insensitively, in any script, and accept known executable aliases, so `cursor.exe` finds **Cursor** and `vmmemWSL` finds **WSL**. Other groups are named by their executable, such as `notepad.exe`. |
 | `cursor` | Optional. The `nextCursor` of the previous page. |
+| `limit` | Optional. The most anomalies in this page, a whole number from 1 to 200; 200 when absent or null. It may change from page to page. |
 
 Unknown or malformed parameters are `InvalidParams`. The result is
 `{monitoringState, anomalies, nextCursor}`. Anomalies are ordered by occurrence
@@ -190,7 +191,8 @@ time, and each has `type`, `state` (`Started`, `Stopped`, or `Occurred`), `value
 `occurredUtcMs`, `observedUtcMs`, and `processContext`: `null` when process
 collection failed on that pass, otherwise `sampledUtcMs` and the captured `groups`
 in the same shape as status, always under canonical names. `nextCursor` is `null`
-on the last page; following it returns every anomaly in the range exactly once.
+on the last page; following it returns every anomaly in the range exactly once,
+whatever `limit` each page asks for.
 
 `systemSeries` summarises system CPU and memory over a time range in buckets:
 
@@ -261,12 +263,13 @@ never measured ranks last by CPU. An average covers only the ticks that saved th
 group, so compare `tickCount` with `expectedTickCount`: a group saved on few ticks
 may rank high from a brief burst.
 
-`gaps` lists the monitoring gaps in a time range, in pages of 200:
+`gaps` lists the monitoring gaps in a time range, in pages of up to 200:
 
 | Parameter | Meaning |
 | --- | --- |
 | `from`, `to` | Required. UTC milliseconds since the Unix epoch. A gap is listed when any part of it lies in the half-open range `[from, to)`, including one that started earlier. |
 | `cursor` | Optional. The `nextCursor` of the previous page. |
+| `limit` | Optional. The most gaps in this page, a whole number from 1 to 200; 200 when absent or null. It may change from page to page. |
 
 Unknown or malformed parameters are `InvalidParams`. The result is
 `{monitoringState, recordedSince, gaps, nextCursor}`. Gaps are ordered by start time,
@@ -275,7 +278,8 @@ and each has `startUtcMs`, `endUtcMs`, and `cause` (`Recovery`, `Suspension`,
 millisecond time gaps have been recorded since: no gap is recorded before it, so
 missing ticks earlier than it are unexplained rather than evidence of an idle machine.
 It is `null` until an owner of this version has started on the database. `nextCursor`
-is `null` on the last page; following it returns every gap in the range exactly once.
+is `null` on the last page; following it returns every gap in the range exactly once,
+whatever `limit` each page asks for.
 
 A `Recovery` gap is recorded only once a new tick saves. When an owner stops, or ends,
 while it is `Recovering` or `Failed`, the downtime since its last saved tick is therefore

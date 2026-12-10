@@ -147,12 +147,51 @@ struct UtcRange {
     return cursor;
 }
 
-/** Set a paged query to start after the request's `cursor` and read one page of `items`. */
+/**
+ * A `limit` that is a whole number from 1 to `most`. When `absent` is given, a missing or null
+ * `limit` is that number; otherwise `limit` is required.
+ */
+[[nodiscard]] std::int64_t boundedLimit(const Json& params, std::int64_t most,
+    std::optional<std::int64_t> absent = std::nullopt) {
+    const auto value = params.find("limit");
+    if (absent && (value == params.end() || value->is_null())) return *absent;
+    // An unsigned number past the signed range reads back as a negative limit, so it is refused below 1.
+    if (value == params.end() || !value->is_number_integer() || value->get<std::int64_t>() < 1
+        || value->get<std::int64_t>() > most) {
+        refuseParams("limit must be a whole number from 1 to " + std::to_string(most));
+    }
+    return value->get<std::int64_t>();
+}
+
+/** A paged query, and the most items its page holds: the request's `limit`, or else the full page size. */
 template<class Query>
-void selectPage(Query& query, const Json& params, const std::string& items, std::int64_t pageSize) {
+struct Page {
+    Query query;
+    std::int64_t size;
+};
+
+/**
+ * Set a paged query to start after the request's `cursor` and read one page of `items`, returning the
+ * page with its size. The query reads one more than a page, which shows whether another page follows.
+ */
+template<class Query>
+[[nodiscard]] Page<Query> selectPage(Query query, const Json& params, const std::string& items,
+    std::int64_t pageSize) {
     query.after = parseCursor(params, items);
-    // One more than a page shows whether another page follows.
-    query.limit = pageSize + 1;
+    const std::int64_t size = boundedLimit(params, pageSize, pageSize);
+    query.limit = size + 1;
+    return {std::move(query), size};
+}
+
+/**
+ * Cut `found`, read one past a page, to `size` items. Returns the cursor after the last item kept
+ * when another page follows, else null; `cursorOf` names an item's place in the paging order.
+ */
+template<class Item, class CursorOf>
+[[nodiscard]] Json endPage(std::vector<Item>& found, std::int64_t size, CursorOf cursorOf) {
+    if (!std::cmp_greater(found.size(), size)) return nullptr;
+    found.resize(static_cast<std::size_t>(size));
+    return encodeCursor(cursorOf(found.back()));
 }
 
 [[nodiscard]] Json encodeAnomaly(const storage::StoredAnomaly& anomaly) {
@@ -170,22 +209,19 @@ void selectPage(Query& query, const Json& params, const std::string& items, std:
         {"processContext", std::move(context)}};
 }
 
-[[nodiscard]] storage::AnomalyQuery parseAnomalyQuery(const Json& params, std::int64_t pageSize) {
-    const UtcRange range = requireRange(params, {"types", "groups", "cursor"});
+[[nodiscard]] Page<storage::AnomalyQuery> parseAnomalyQuery(const Json& params, std::int64_t pageSize) {
+    const UtcRange range = requireRange(params, {"types", "groups", "cursor", "limit"});
     storage::AnomalyQuery query;
     query.from = range.from;
     query.to = range.to;
     query.types = parseTypes(params);
     query.groups = parseGroups(params);
-    selectPage(query, params, "anomalies", pageSize);
-    return query;
+    return selectPage(std::move(query), params, "anomalies", pageSize);
 }
 
-[[nodiscard]] storage::GapQuery parseGapQuery(const Json& params, std::int64_t pageSize) {
-    const UtcRange range = requireRange(params, {"cursor"});
-    storage::GapQuery query{range.from, range.to};
-    selectPage(query, params, "gaps", pageSize);
-    return query;
+[[nodiscard]] Page<storage::GapQuery> parseGapQuery(const Json& params, std::int64_t pageSize) {
+    const UtcRange range = requireRange(params, {"cursor", "limit"});
+    return selectPage(storage::GapQuery{range.from, range.to}, params, "gaps", pageSize);
 }
 
 [[nodiscard]] Json encodeGap(const storage::MonitoringGap& gap) {
@@ -264,15 +300,6 @@ void encodeGroupStatistics(Json& encoded, const storage::ProcessGroupStatistics&
     refuseParams("metric must be Cpu or Memory");
 }
 
-[[nodiscard]] std::int64_t requireRankingLimit(const Json& params) {
-    const auto value = params.find("limit");
-    if (value == params.end() || !value->is_number_integer() || value->get<std::int64_t>() < 1
-        || value->get<std::int64_t>() > detail::HISTORY_MAX_RANKED_GROUPS) {
-        refuseParams("limit must be a whole number from 1 to " + std::to_string(detail::HISTORY_MAX_RANKED_GROUPS));
-    }
-    return value->get<std::int64_t>();
-}
-
 /**
  * The canonical names of the required `groups`, from one to the series limit of names, each
  * group once: names that mean the same group, such as `cursor.exe` and `Cursor`, are one group.
@@ -317,27 +344,23 @@ struct HistoryQueries::Impl {
     }
 
     [[nodiscard]] Json anomalies(const Json& params, SteadyClock::time_point deadline) const {
-        const storage::AnomalyQuery query = parseAnomalyQuery(params, inputs.pageSize);
-        std::vector<storage::StoredAnomaly> found = open(deadline)->readAnomalies(query);
-        Json next = nullptr;
-        if (static_cast<std::int64_t>(found.size()) > inputs.pageSize) {
-            found.resize(static_cast<std::size_t>(inputs.pageSize));
-            next = encodeCursor({found.back().occurredUtcMilliseconds, found.back().id});
-        }
+        const auto page = parseAnomalyQuery(params, inputs.pageSize);
+        std::vector<storage::StoredAnomaly> found = open(deadline)->readAnomalies(page.query);
+        Json next = endPage(found, page.size, [](const storage::StoredAnomaly& anomaly) {
+            return storage::PageCursor{anomaly.occurredUtcMilliseconds, anomaly.id};
+        });
         Json list = Json::array();
         for (const storage::StoredAnomaly& anomaly : found) list.push_back(encodeAnomaly(anomaly));
         return {{"monitoringState", readState()}, {"anomalies", std::move(list)}, {"nextCursor", std::move(next)}};
     }
 
     [[nodiscard]] Json gaps(const Json& params, SteadyClock::time_point deadline) const {
-        const storage::GapQuery query = parseGapQuery(params, inputs.pageSize);
+        const auto page = parseGapQuery(params, inputs.pageSize);
         const auto reader = open(deadline);
-        std::vector<storage::StoredGap> found = reader->readGaps(query);
-        Json next = nullptr;
-        if (static_cast<std::int64_t>(found.size()) > inputs.pageSize) {
-            found.resize(static_cast<std::size_t>(inputs.pageSize));
-            next = encodeCursor({detail::millis(found.back().gap.start), found.back().id});
-        }
+        std::vector<storage::StoredGap> found = reader->readGaps(page.query);
+        Json next = endPage(found, page.size, [](const storage::StoredGap& gap) {
+            return storage::PageCursor{detail::millis(gap.gap.start), gap.id};
+        });
         Json list = Json::array();
         for (const storage::StoredGap& gap : found) list.push_back(encodeGap(gap.gap));
         const auto recordedSince = reader->gapsRecordedSince();
@@ -374,7 +397,7 @@ struct HistoryQueries::Impl {
     [[nodiscard]] Json topProcessGroups(const Json& params, SteadyClock::time_point deadline) const {
         const UtcRange range = requireRange(params, {"metric", "limit"});
         const storage::ProcessGroupRankingQuery query{range.from, range.to, requireMetric(params),
-            requireRankingLimit(params)};
+            boundedLimit(params, detail::HISTORY_MAX_RANKED_GROUPS)};
         Json groups = Json::array();
         for (const storage::RankedProcessGroup& group : open(deadline)->readTopProcessGroups(query)) {
             Json encoded{{"name", text::toUtf8(group.name)}};
