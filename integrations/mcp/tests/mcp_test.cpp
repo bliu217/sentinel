@@ -629,6 +629,61 @@ TEST_F(McpServerTest, GapsToolReturnsRecoveryAndSuspensionGapsWithTheirCausesAnd
     EXPECT_EQ(during.at("gaps").at(0).at("cause"), "Suspension");
 }
 
+/** Gap tracking begun at second 0 of the history, then each gap saved, one per second, with the tick that ended it. */
+void saveGaps(const std::filesystem::path& database, int count) {
+    sentinel::storage::SQLiteStore store(database);
+    store.recordOwnerStart(historyUtc(0s));
+    for (int index = 0; index < count; ++index) {
+        const sentinel::storage::MonitoringGap gap{historyUtc(std::chrono::seconds(index) + 100ms),
+            historyUtc(std::chrono::seconds(index + 1)), sentinel::storage::GapCause::Recovery};
+        store.writeTick(gap.end, std::nullopt, std::nullopt, {}, gap);
+    }
+}
+
+TEST_F(McpServerTest, AnomaliesAndGapsPagesHoldAtMostFiftyAndFollowingNextCursorReturnsEveryItemOnce) {
+    // 120 anomalies, three sharing each second, so pages split ties.
+    std::vector<SavedAnomaly> anomalies;
+    for (int index = 0; index < 120; ++index) {
+        anomalies.push_back({index / 3, EventType::HighCpu, EventState::Started, static_cast<double>(index), {}});
+    }
+    saveAnomalies(directory / "sentinel.db", anomalies);
+    saveGaps(directory / "sentinel.db", 60);
+    const HistoryOwner owner(channel, directory);
+    static_cast<void>(initialize());
+    int id = 2;
+    /** Every item of `tool`'s pages, following `nextCursor`, and the size of each page. */
+    const auto readAllPages = [&](const std::string& tool, json arguments) {
+        std::pair<std::vector<json>, std::vector<std::size_t>> paged;
+        do {
+            const json page = toolJson(callTool(id++, tool, arguments));
+            paged.second.push_back(page.at(tool).size());
+            for (const json& item : page.at(tool)) paged.first.push_back(item);
+            if (page.at("nextCursor").is_null()) break;
+            arguments["cursor"] = page.at("nextCursor");
+        } while (paged.second.size() < 10);
+        return paged;
+    };
+    const json range{{"from", "2026-12-09T10:00:00Z"}, {"to", "2026-12-09T11:00:00Z"}};
+
+    const auto [found, anomalyPages] = readAllPages("anomalies", range);
+    EXPECT_EQ(anomalyPages, (std::vector<std::size_t>{50, 50, 20}));
+    ASSERT_EQ(found.size(), 120u);
+    for (std::size_t index = 0; index < found.size(); ++index) {
+        EXPECT_DOUBLE_EQ(found[index].at("value").get<double>(), static_cast<double>(index));
+    }
+    const auto [gaps, gapPages] = readAllPages("gaps", range);
+    EXPECT_EQ(gapPages, (std::vector<std::size_t>{50, 10}));
+    ASSERT_EQ(gaps.size(), 60u);
+    for (std::size_t index = 0; index < gaps.size(); ++index) {
+        EXPECT_EQ(gaps[index].at("endUtc"), historyText(std::chrono::seconds(index + 1)));
+    }
+
+    // A limit the agent names reaches the owner.
+    json limited = range;
+    limited["limit"] = 7;
+    EXPECT_EQ(readAllPages("gaps", limited).second, (std::vector<std::size_t>{7, 7, 7, 7, 7, 7, 7, 7, 4}));
+}
+
 TEST_F(McpServerTest, OwnerTimeOutsideRfc3339YearsIsAnIsErrorResultNamingTheFieldNotAWrappedTime) {
     static_cast<void>(initialize());
     {
