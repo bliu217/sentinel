@@ -38,3 +38,4 @@ endif()
 
 add_subdirectory(engine)
 add_subdirectory(apps/cli)
+add_subdirectory(integrations/mcp)

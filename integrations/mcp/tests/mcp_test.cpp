@@ -1,0 +1,604 @@
+#include "sentinel/mcp/server.h"
+#include "monitoring/runtime_inputs.h"
+
+#include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+#include <windows.h>
+#include <sddl.h>
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <vector>
+
+using namespace std::chrono_literals;
+using nlohmann::json;
+using sentinel::mcp::Server;
+using sentinel::monitoring::MonitoringClient;
+
+namespace {
+
+/** Records every line the server writes, and waits for the reply to one request. */
+class WrittenLines {
+public:
+    void write(const std::string& line) {
+        const std::lock_guard lock(mutex_);
+        lines_.push_back(line);
+        written_.notify_all();
+    }
+    /** The reply to request `id`, waiting up to 10 seconds for it; null if none came. */
+    [[nodiscard]] json awaitReply(const json& id) {
+        std::unique_lock lock(mutex_);
+        json reply;
+        written_.wait_for(lock, 10s, [&] { return (reply = find(id)) != nullptr; });
+        return reply;
+    }
+    /** Whether a reply to `id` arrives within `wait`. */
+    [[nodiscard]] bool hasReply(const json& id, std::chrono::milliseconds wait = 0ms) {
+        std::unique_lock lock(mutex_);
+        return written_.wait_for(lock, wait, [&] { return find(id) != nullptr; });
+    }
+    [[nodiscard]] std::vector<std::string> lines() {
+        const std::lock_guard lock(mutex_);
+        return lines_;
+    }
+private:
+    [[nodiscard]] json find(const json& id) const {
+        for (const std::string& line : lines_) {
+            const json message = json::parse(line, nullptr, false);
+            if (message.is_object() && message.contains("id") && message.at("id") == id &&
+                    (message.contains("result") || message.contains("error"))) return message;
+        }
+        return nullptr;
+    }
+    std::mutex mutex_;
+    std::condition_variable written_;
+    std::vector<std::string> lines_;
+};
+
+namespace detail = sentinel::monitoring::detail;
+
+/** 2026-12-09T10:15:30.250Z, when the test owner saves its tick. */
+constexpr std::int64_t TICK_UTC_MS = 1'796'811'330'250;
+/** 2026-12-09T10:16:00Z, what the adapter's own clock reads. */
+constexpr std::int64_t ADAPTER_NOW_UTC_MS = 1'796'811'360'000;
+
+[[nodiscard]] std::chrono::system_clock::time_point utc(std::int64_t milliseconds) {
+    return std::chrono::system_clock::time_point{std::chrono::milliseconds(milliseconds)};
+}
+
+/** Persist through the production engine; only collection is replaced with a controlled pass. */
+struct ControlledCollection final : detail::MonitoringEngine {
+    std::unique_ptr<detail::MonitoringEngine> production;
+    detail::SamplingPass pass;
+    ControlledCollection(std::unique_ptr<detail::MonitoringEngine> engine, detail::SamplingPass input)
+        : production(std::move(engine)), pass(std::move(input)) {}
+    detail::SamplingPass collect() override { return pass; }
+    sentinel::storage::WriteResult save(const detail::PendingTick& tick) override { return production->save(tick); }
+    void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
+    void recordOwnerStart(std::chrono::system_clock::time_point time) override { production->recordOwnerStart(time); }
+    void recordCleanStop(std::chrono::system_clock::time_point time) override { production->recordCleanStop(time); }
+};
+
+/**
+ * A real monitoring owner on `channel`, saving one controlled sampling pass at TICK_UTC_MS to a
+ * SQLite database in `directory`. `beforeStatus` runs on the owner's pipe thread before each
+ * `status` answer.
+ */
+class TestOwner {
+public:
+    TestOwner(const std::wstring& channel, const std::filesystem::path& directory, detail::SamplingPass pass,
+        std::function<void()> beforeStatus = {})
+        : beforeStatus_(std::move(beforeStatus)),
+          monitor_({}, directory / "diagnostics.log", detail::RuntimeInputs{
+              .createEngine = [pass, database = directory / "sentinel.db"] {
+                  return std::make_unique<ControlledCollection>(
+                      detail::createWindowsEngine({}, database), pass);
+              },
+              .steadyNow = [] { return std::chrono::steady_clock::time_point{}; },
+              .utcNow = [] { return utc(TICK_UTC_MS); },
+              .subscribePower = [](detail::PowerHandler) { return detail::PowerSubscription{}; },
+              .awakeNow = [] { return std::chrono::steady_clock::time_point{}; }}),
+          owner_([this] {
+              if (beforeStatus_) beforeStatus_();
+              return monitor_.read();
+          }, channel) {
+        monitor_.poll();
+    }
+private:
+    std::function<void()> beforeStatus_;
+    sentinel::monitoring::Monitor monitor_;
+    sentinel::monitoring::MonitoringOwner owner_;
+};
+
+[[nodiscard]] std::wstring currentUserSid() {
+    HANDLE token{};
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) throw std::runtime_error("No token");
+    DWORD size{};
+    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+    std::vector<std::byte> user(size);
+    const BOOL hasUser = GetTokenInformation(token, TokenUser, user.data(), size, &size);
+    CloseHandle(token);
+    LPWSTR text{};
+    if (!hasUser || !ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid, &text)) {
+        throw std::runtime_error("No user SID");
+    }
+    std::wstring sid(text);
+    LocalFree(text);
+    return sid;
+}
+
+/** A hand-written owner endpoint on `channel` that answers one request with a fixed response. */
+class ScriptedOwner {
+public:
+    ScriptedOwner(const std::wstring& channel, std::string response)
+        : name_(L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel),
+          pipe_(CreateNamedPipeW(name_.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+              PIPE_TYPE_BYTE | PIPE_WAIT, 1, 0, 0, 0, nullptr)),
+          server_([this, response = std::move(response)] { serve(response); }) {}
+    ~ScriptedOwner() {
+        // Release a server still waiting because the client never connected.
+        const HANDLE unblock = CreateFileW(name_.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (unblock != INVALID_HANDLE_VALUE) CloseHandle(unblock);
+        server_.join();
+        CloseHandle(pipe_);
+    }
+    ScriptedOwner(const ScriptedOwner&) = delete;
+    ScriptedOwner& operator=(const ScriptedOwner&) = delete;
+private:
+    void serve(const std::string& response) {
+        if (!ConnectNamedPipe(pipe_, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) return;
+        std::uint32_t size{};
+        DWORD transferred{};
+        if (!ReadFile(pipe_, &size, sizeof(size), &transferred, nullptr)) return;
+        std::string request(size, '\0');
+        if (!ReadFile(pipe_, request.data(), size, &transferred, nullptr)) return;
+        size = static_cast<std::uint32_t>(response.size());
+        WriteFile(pipe_, &size, sizeof(size), &transferred, nullptr);
+        WriteFile(pipe_, response.data(), size, &transferred, nullptr);
+        std::byte acknowledgement{};
+        static_cast<void>(ReadFile(pipe_, &acknowledgement, 1, &transferred, nullptr));
+        DisconnectNamedPipe(pipe_);
+    }
+    std::wstring name_;
+    HANDLE pipe_;
+    std::thread server_;
+};
+
+/** Holds an owner's `status` answers until released, and reports when one is being held. */
+class StatusGate {
+public:
+    ~StatusGate() { release(); }
+    /** Runs on the owner's pipe thread: wait, at most 10 seconds, until released. */
+    void hold() {
+        std::unique_lock lock(mutex_);
+        ++held_;
+        changed_.notify_all();
+        changed_.wait_for(lock, 10s, [this] { return isReleased_; });
+    }
+    /** Wait until `count` answers have been held at once or in turn. */
+    [[nodiscard]] bool awaitHeld(int count) {
+        std::unique_lock lock(mutex_);
+        return changed_.wait_for(lock, 10s, [&] { return held_ >= count; });
+    }
+    void release() {
+        const std::lock_guard lock(mutex_);
+        isReleased_ = true;
+        changed_.notify_all();
+    }
+private:
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    int held_{0};
+    bool isReleased_{false};
+};
+
+/** A pass with system telemetry and no process telemetry, attempted at TICK_UTC_MS. */
+[[nodiscard]] detail::SamplingPass typicalPass() {
+    detail::SamplingPass pass;
+    pass.system.sample = sentinel::telemetry::SystemSample{.cpuUsagePercent = 42, .memoryUsedBytes = 73,
+        .memoryAvailableBytes = 27, .utcTimestamp = utc(TICK_UTC_MS)};
+    pass.system.report.attemptedAt = utc(TICK_UTC_MS);
+    pass.processes.report.attemptedAt = utc(TICK_UTC_MS);
+    return pass;
+}
+
+class McpServerTest : public testing::Test {
+protected:
+    inline static std::atomic<unsigned> nextId{0};
+    const std::wstring channel = L"mcp-test-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+        std::to_wstring(nextId.fetch_add(1));
+    const std::filesystem::path directory = std::filesystem::temp_directory_path() / channel;
+    /** The adapter's clock reads this. */
+    std::chrono::system_clock::time_point adapterNow{utc(ADAPTER_NOW_UTC_MS)};
+    WrittenLines written;
+    std::optional<Server> server;
+
+    void SetUp() override {
+        std::filesystem::create_directories(directory);
+        server.emplace(MonitoringClient(channel), [this] { return adapterNow; },
+            [this](const std::string& line) { written.write(line); });
+    }
+    void TearDown() override {
+        server.reset();
+        std::error_code ignored;
+        std::filesystem::remove_all(directory, ignored);
+    }
+    void send(const json& message) { server->receive(message.dump()); }
+    [[nodiscard]] json request(const json& id, const std::string& method, const json& params = json::object()) {
+        send({{"jsonrpc", "2.0"}, {"id", id}, {"method", method}, {"params", params}});
+        return written.awaitReply(id);
+    }
+    [[nodiscard]] json initialize(const std::string& version = "2025-11-25") {
+        return request("init-" + version, "initialize", {{"protocolVersion", version},
+            {"capabilities", json::object()}, {"clientInfo", {{"name", "test"}, {"version", "1"}}}});
+    }
+    [[nodiscard]] json callTool(const json& id, const std::string& name, const json& arguments = json::object()) {
+        return request(id, "tools/call", {{"name", name}, {"arguments", arguments}});
+    }
+    /** The JSON in a successful tool result's single text block. */
+    [[nodiscard]] static json toolJson(const json& reply) {
+        const json& result = reply.at("result");
+        EXPECT_FALSE(result.value("isError", false)) << result.dump();
+        EXPECT_FALSE(result.contains("structuredContent"));
+        EXPECT_EQ(result.at("content").size(), 1u);
+        EXPECT_EQ(result.at("content").at(0).at("type"), "text");
+        return json::parse(result.at("content").at(0).at("text").get<std::string>());
+    }
+    /** The text of an `isError` tool result. */
+    [[nodiscard]] static std::string toolError(const json& reply) {
+        const json& result = reply.at("result");
+        EXPECT_EQ(result.value("isError", false), true) << result.dump();
+        return result.at("content").at(0).at("text");
+    }
+};
+
+TEST_F(McpServerTest, InitializeAnswersTheCurrentVersionOrTheOneTheClientAsksForWithTheServerInstructions) {
+    const json reply = initialize();
+    EXPECT_EQ(reply.at("jsonrpc"), "2.0");
+    const json& result = reply.at("result");
+    EXPECT_EQ(result.at("protocolVersion"), "2025-11-25");
+    EXPECT_EQ(result.at("capabilities"), json({{"tools", json::object()}}));
+    EXPECT_EQ(result.at("serverInfo").at("name"), "sentinel");
+    EXPECT_TRUE(result.at("serverInfo").at("version").is_string());
+    const std::string instructions = result.at("instructions");
+    EXPECT_NE(instructions.find("Call `status` first"), std::string::npos) << instructions;
+    EXPECT_NE(instructions.find("`gaps`"), std::string::npos) << instructions;
+    EXPECT_NE(instructions.find("Suspension"), std::string::npos) << instructions;
+    EXPECT_NE(instructions.find("never lag"), std::string::npos) << instructions;
+
+    EXPECT_EQ(initialize("2025-06-18").at("result").at("protocolVersion"), "2025-06-18");
+    // A version the adapter does not speak, newer or older, is answered with the one it prefers.
+    EXPECT_EQ(initialize("2026-07-28").at("result").at("protocolVersion"), "2025-11-25");
+    EXPECT_EQ(initialize("2024-11-05").at("result").at("protocolVersion"), "2025-11-25");
+}
+
+TEST_F(McpServerTest, ToolsListHasExactlyTheReadOnlyStatusToolTakingNoArguments) {
+    static_cast<void>(initialize());
+    send({{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}});
+    const json tools = request(2, "tools/list").at("result").at("tools");
+    ASSERT_EQ(tools.size(), 1u) << tools.dump();
+    const json& status = tools.at(0);
+    EXPECT_EQ(status.at("name"), "status");
+    EXPECT_FALSE(status.at("title").get<std::string>().empty());
+    EXPECT_EQ(status.at("inputSchema"), json::parse(R"({"type":"object","additionalProperties":false})"));
+    EXPECT_EQ(status.at("annotations").at("readOnlyHint"), true);
+    EXPECT_EQ(status.at("annotations").at("openWorldHint"), false);
+    const std::string description = status.at("description");
+    for (const char* covered : {"health", "nowUtc", "RFC 3339"}) {
+        EXPECT_NE(description.find(covered), std::string::npos) << covered << " in " << description;
+    }
+    EXPECT_FALSE(status.contains("outputSchema"));
+}
+
+TEST_F(McpServerTest, StatusToolReturnsTheOwnersStatusWithRfc3339TimesAndNowUtcFromTheAdapterClock) {
+    const TestOwner owner(channel, directory, typicalPass());
+    static_cast<void>(initialize());
+    const json reply = callTool(3, "status");
+    const json status = toolJson(reply);
+    // Compact JSON: no indentation or spaces after separators.
+    EXPECT_EQ(reply.at("result").at("content").at(0).at("text").get<std::string>().find(": "), std::string::npos);
+
+    EXPECT_EQ(status.at("nowUtc"), "2026-12-09T10:16:00.000Z");
+    EXPECT_EQ(status.at("health").at("state"), "Operating");
+    EXPECT_EQ(status.at("health").at("system").at("lastSuccessUtc"), "2026-12-09T10:15:30.250Z");
+    EXPECT_EQ(status.at("health").at("system").at("attemptedUtc"), "2026-12-09T10:15:30.250Z");
+    EXPECT_EQ(status.at("health").at("processes").at("lastSuccessUtc"), nullptr);
+    EXPECT_EQ(status.at("health").at("nextRecoveryUtc"), nullptr);
+    EXPECT_EQ(status.at("snapshot").at("tickUtc"), "2026-12-09T10:15:30.250Z");
+    EXPECT_EQ(status.at("snapshot").at("system").at("utc"), "2026-12-09T10:15:30.250Z");
+    EXPECT_EQ(status.at("snapshot").at("system").at("cpuUsagePercent"), 42);
+    EXPECT_FALSE(status.at("ownerId").get<std::string>().empty());
+    // No field keeps epoch milliseconds.
+    EXPECT_EQ(reply.dump().find("UtcMs"), std::string::npos) << reply.dump();
+    EXPECT_EQ(reply.dump().find("utcMs"), std::string::npos) << reply.dump();
+}
+
+TEST_F(McpServerTest, WithNoOwnerTheServerStillInitializesAndStatusSaysSentinelIsNotRunningUntilItStarts) {
+    EXPECT_EQ(initialize().at("result").at("protocolVersion"), "2025-11-25");
+    EXPECT_EQ(request(2, "tools/list").at("result").at("tools").size(), 1u);
+    const std::string down = toolError(callTool(3, "status"));
+    EXPECT_NE(down.find("Sentinel isn't running; the user should run `sentinel start`"), std::string::npos) << down;
+
+    const TestOwner owner(channel, directory, typicalPass());
+    EXPECT_EQ(toolJson(callTool(4, "status")).at("health").at("state"), "Operating");
+}
+
+TEST_F(McpServerTest, EachOwnerRefusalBecomesAnIsErrorResultSayingWhatToDoNext) {
+    static_cast<void>(initialize());
+    const struct {
+        const char* error;
+        const char* expected;
+    } refusals[]{
+        {R"({"kind":"InvalidParams","message":"to must not be before from"})", "to must not be before from"},
+        {R"({"kind":"Unavailable","message":"query timed out","reason":"Timeout"})", "Narrow the range"},
+        {R"({"kind":"Unavailable","message":"cannot open","reason":"Unreadable"})", "This is not an empty history"},
+        {R"({"kind":"TooLarge","message":"response too large"})", "Narrow the request"},
+        {R"({"kind":"UnknownMethod","message":"unknown method status"})", "older than this adapter"},
+        {R"({"kind":"Overloaded","message":"a kind this adapter predates"})", "older than this adapter"},
+    };
+    int id = 10;
+    for (const auto& refusal : refusals) {
+        const ScriptedOwner owner(channel, R"({"protocol":2,"error":)" + std::string(refusal.error) + "}");
+        const std::string message = toolError(callTool(id++, "status"));
+        if (std::string_view(refusal.expected) == "to must not be before from") {
+            // The owner's own explanation reaches the agent unchanged.
+            EXPECT_EQ(message, refusal.expected);
+        } else {
+            EXPECT_NE(message.find(refusal.expected), std::string::npos) << refusal.error << " gave " << message;
+        }
+    }
+    const ScriptedOwner olderOwner(channel, R"({"protocol":2,"error":{"kind":"UnknownMethod","message":"x"}})");
+    EXPECT_NE(toolError(callTool(id++, "status")).find("restart"), std::string::npos);
+}
+
+TEST_F(McpServerTest, UnknownToolsAndMalformedArgumentsAreJsonRpcErrorsNotToolResults) {
+    const TestOwner owner(channel, directory, typicalPass());
+    static_cast<void>(initialize());
+    EXPECT_EQ(callTool(2, "statuses").at("error").at("code"), -32602);
+    EXPECT_EQ(callTool(3, "status", {{"verbose", true}}).at("error").at("code"), -32602);
+    EXPECT_EQ(request(4, "tools/call", {{"name", "status"}, {"arguments", json::array()}}).at("error").at("code"), -32602);
+    EXPECT_EQ(request(5, "tools/call", {{"arguments", json::object()}}).at("error").at("code"), -32602);
+    // Arguments may be left out of a tool that takes none.
+    EXPECT_EQ(toolJson(request(6, "tools/call", {{"name", "status"}})).at("health").at("state"), "Operating");
+}
+
+TEST_F(McpServerTest, StatusOverFortyThousandCharactersIsReplacedByAdviceOnNarrowingTheRequest) {
+    // Twenty selected process groups with 2,500-character names make a status of over 50,000 characters.
+    detail::SamplingPass pass = typicalPass();
+    pass.processes.sample.emplace();
+    pass.processes.sample->time.utc = utc(TICK_UTC_MS);
+    for (std::uint32_t index = 0; index < 20; ++index) {
+        const bool isBusy = index < 10;
+        pass.processes.sample->processes.push_back({.identity = {100 + index, 1},
+            .imageName = std::wstring(2'500, static_cast<wchar_t>(L'a' + index)) + L".exe",
+            .cpuUsagePercent = isBusy ? 5.0 + index : 0.0, .workingSetBytes = isBusy ? 1 : 1000u + index});
+    }
+    const TestOwner owner(channel, directory, pass);
+    static_cast<void>(initialize());
+    const std::string message = toolError(callTool(2, "status"));
+    EXPECT_NE(message.find("over the 40000-character limit"), std::string::npos) << message;
+    EXPECT_NE(message.find("Narrow the request"), std::string::npos) << message;
+    EXPECT_LT(message.size(), 1000u);
+}
+
+TEST_F(McpServerTest, UnknownRequestsIncludingServerDiscoverAreMethodNotFoundAndPingIsAnswered) {
+    static_cast<void>(initialize());
+    EXPECT_EQ(request(2, "server/discover").at("error").at("code"), -32601);
+    EXPECT_EQ(request(3, "resources/list").at("error").at("code"), -32601);
+    EXPECT_EQ(request("four", "prompts/list").at("error").at("code"), -32601);
+    EXPECT_EQ(request(5, "ping").at("result"), json::object());
+
+    // Notifications, known or not, are never answered.
+    const std::size_t before = written.lines().size();
+    send({{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}});
+    send({{"jsonrpc", "2.0"}, {"method", "notifications/roots/list_changed"}});
+    EXPECT_EQ(request(6, "ping").at("result"), json::object());
+    EXPECT_EQ(written.lines().size(), before + 1);
+
+    // A line that is not JSON is a parse error.
+    server->receive("{not json");
+    EXPECT_EQ(written.lines().size(), before + 2);
+    EXPECT_EQ(json::parse(written.lines().back()).at("error").at("code"), -32700);
+}
+
+TEST_F(McpServerTest, CancelledCallGetsNoReplyWhileLaterCallsAreAnswered) {
+    StatusGate gate;
+    const TestOwner owner(channel, directory, typicalPass(), [&] { gate.hold(); });
+    static_cast<void>(initialize());
+    send({{"jsonrpc", "2.0"}, {"id", 7}, {"method", "tools/call"}, {"params", {{"name", "status"}}}});
+    ASSERT_TRUE(gate.awaitHeld(1));
+    send({{"jsonrpc", "2.0"}, {"method", "notifications/cancelled"},
+        {"params", {{"requestId", 7}, {"reason", "The user stopped waiting"}}}});
+    gate.release();
+
+    EXPECT_EQ(toolJson(callTool(8, "status")).at("health").at("state"), "Operating");
+    EXPECT_FALSE(written.hasReply(7, 500ms));
+}
+
+/** The directory of this test binary, where the build writes every executable. */
+[[nodiscard]] std::filesystem::path executableDirectory() {
+    std::wstring path(32768, L'\0');
+    path.resize(GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size())));
+    return std::filesystem::path(path).parent_path();
+}
+
+/** `sentinel_mcp_test.exe`, the production entry point, run over real stdio pipes against `channel`. */
+class AdapterProcess {
+public:
+    explicit AdapterProcess(const std::wstring& channel) {
+        SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+        HANDLE childInput{};
+        HANDLE childOutput{};
+        if (!CreatePipe(&childInput, &input_, &inheritable, 0) || !CreatePipe(&output_, &childOutput, &inheritable, 0)) {
+            throw std::runtime_error("Cannot create adapter pipes");
+        }
+        // Only the child's ends are inherited.
+        SetHandleInformation(input_, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(output_, HANDLE_FLAG_INHERIT, 0);
+        const HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_WRITE, &inheritable, OPEN_EXISTING, 0, nullptr);
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.hStdInput = childInput;
+        startup.hStdOutput = childOutput;
+        startup.hStdError = nul;
+        std::wstring command = L"\"" + (executableDirectory() / "sentinel_mcp_test.exe").wstring() + L"\"";
+        SetEnvironmentVariableW(L"SENTINEL_TEST_CHANNEL", channel.c_str());
+        const BOOL started = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+            nullptr, nullptr, &startup, &process_);
+        SetEnvironmentVariableW(L"SENTINEL_TEST_CHANNEL", nullptr);
+        CloseHandle(childInput);
+        CloseHandle(childOutput);
+        CloseHandle(nul);
+        if (!started) throw std::runtime_error("Cannot start the adapter");
+        CloseHandle(process_.hThread);
+        reader_ = std::thread([this] { readOutput(); });
+    }
+    ~AdapterProcess() {
+        closeInput();
+        if (WaitForSingleObject(process_.hProcess, 2000) != WAIT_OBJECT_0) TerminateProcess(process_.hProcess, 99);
+        reader_.join();
+        CloseHandle(output_);
+        CloseHandle(process_.hProcess);
+    }
+    AdapterProcess(const AdapterProcess&) = delete;
+    AdapterProcess& operator=(const AdapterProcess&) = delete;
+
+    void send(const json& message) {
+        const std::string line = message.dump() + "\n";
+        DWORD transferred{};
+        ASSERT_TRUE(WriteFile(input_, line.data(), static_cast<DWORD>(line.size()), &transferred, nullptr));
+    }
+    /** Close the adapter's stdin, as an MCP client does when it disconnects. */
+    void closeInput() {
+        if (input_ != nullptr) CloseHandle(std::exchange(input_, nullptr));
+    }
+    /** How long the adapter takes to exit, up to `limit`; nothing if it is still running. */
+    [[nodiscard]] std::optional<std::chrono::milliseconds> timeToExit(std::chrono::milliseconds limit) const {
+        const auto start = std::chrono::steady_clock::now();
+        if (WaitForSingleObject(process_.hProcess, static_cast<DWORD>(limit.count())) != WAIT_OBJECT_0) return std::nullopt;
+        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+    }
+    [[nodiscard]] DWORD exitCode() const {
+        DWORD code{};
+        GetExitCodeProcess(process_.hProcess, &code);
+        return code;
+    }
+    /** Everything the adapter wrote to stdout, line by line. */
+    WrittenLines output;
+
+private:
+    void readOutput() {
+        std::string pending;
+        std::array<char, 4096> buffer{};
+        DWORD transferred{};
+        while (ReadFile(output_, buffer.data(), static_cast<DWORD>(buffer.size()), &transferred, nullptr) && transferred > 0) {
+            pending.append(buffer.data(), transferred);
+            for (std::size_t end; (end = pending.find('\n')) != std::string::npos; pending.erase(0, end + 1)) {
+                output.write(pending.substr(0, end));
+            }
+        }
+        if (!pending.empty()) output.write(pending);
+    }
+    HANDLE input_{};
+    HANDLE output_{};
+    PROCESS_INFORMATION process_{};
+    std::thread reader_;
+};
+
+class McpExecutableTest : public testing::Test {
+protected:
+    inline static std::atomic<unsigned> nextId{0};
+    const std::wstring channel = L"mcp-exe-test-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+        std::to_wstring(nextId.fetch_add(1));
+    const std::filesystem::path directory = std::filesystem::temp_directory_path() / channel;
+
+    void SetUp() override { std::filesystem::create_directories(directory); }
+    void TearDown() override {
+        std::error_code ignored;
+        std::filesystem::remove_all(directory, ignored);
+    }
+    static void initialize(AdapterProcess& adapter) {
+        adapter.send({{"jsonrpc", "2.0"}, {"id", 1}, {"method", "initialize"}, {"params", {
+            {"protocolVersion", "2025-11-25"}, {"capabilities", json::object()},
+            {"clientInfo", {{"name", "test"}, {"version", "1"}}}}}});
+        EXPECT_EQ(adapter.output.awaitReply(1).at("result").at("protocolVersion"), "2025-11-25");
+        adapter.send({{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}});
+    }
+    static void callStatus(AdapterProcess& adapter, int id) {
+        adapter.send({{"jsonrpc", "2.0"}, {"id", id}, {"method", "tools/call"}, {"params", {{"name", "status"}}}});
+    }
+};
+
+TEST_F(McpExecutableTest, SpawnedAdapterAnswersParallelCallsAndWritesOnlyJsonRpcLinesToStdout) {
+    StatusGate gate;
+    const TestOwner owner(channel, directory, typicalPass(), [&] { gate.hold(); });
+    AdapterProcess adapter(channel);
+    initialize(adapter);
+    adapter.send({{"jsonrpc", "2.0"}, {"id", 2}, {"method", "server/discover"}});
+    EXPECT_EQ(adapter.output.awaitReply(2).at("error").at("code"), -32601);
+
+    for (int id = 3; id <= 5; ++id) callStatus(adapter, id);
+    // All three calls reach the owner before any is answered.
+    EXPECT_TRUE(gate.awaitHeld(3));
+    gate.release();
+    for (int id = 3; id <= 5; ++id) {
+        const json reply = adapter.output.awaitReply(id);
+        ASSERT_TRUE(reply.contains("result")) << reply.dump();
+        EXPECT_FALSE(reply.at("result").value("isError", false)) << reply.dump();
+    }
+
+    adapter.closeInput();
+    ASSERT_TRUE(adapter.timeToExit(2s));
+    EXPECT_EQ(adapter.exitCode(), 0u);
+    const std::vector<std::string> lines = adapter.output.lines();
+    EXPECT_EQ(lines.size(), 5u);
+    for (const std::string& line : lines) {
+        const json message = json::parse(line, nullptr, false);
+        ASSERT_TRUE(message.is_object()) << line;
+        EXPECT_EQ(message.at("jsonrpc"), "2.0") << line;
+        EXPECT_TRUE(message.contains("id")) << line;
+        EXPECT_NE(message.contains("result"), message.contains("error")) << line;
+        EXPECT_EQ(line.find('\r'), std::string::npos);
+    }
+}
+
+TEST_F(McpExecutableTest, SpawnedAdapterExitsWithin300MillisecondsOfStdinClosingWithACallInFlight) {
+    StatusGate gate;
+    const TestOwner owner(channel, directory, typicalPass(), [&] { gate.hold(); });
+    AdapterProcess adapter(channel);
+    initialize(adapter);
+    callStatus(adapter, 2);
+    ASSERT_TRUE(gate.awaitHeld(1));
+
+    adapter.closeInput();
+    const auto exited = adapter.timeToExit(2s);
+    gate.release();
+    ASSERT_TRUE(exited) << "The adapter did not exit";
+    EXPECT_LT(*exited, 300ms);
+    EXPECT_FALSE(adapter.output.hasReply(2));
+}
+
+TEST(McpExecutableLinkTest, AdapterExecutableLinksNoSqliteOrCollectorCode) {
+    const auto contains = [](const std::filesystem::path& path, const std::string& text) {
+        std::ifstream file(path, std::ios::binary);
+        const std::string bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        EXPECT_FALSE(bytes.empty()) << path;
+        return bytes.find(text) != std::string::npos;
+    };
+    // SQLite's file header and one of its error messages, and the process collector's system call:
+    // only engine code has them.
+    for (const char* marker : {"SQLite format 3", "database disk image is malformed", "NtQuerySystemInformation"}) {
+        EXPECT_TRUE(contains(executableDirectory() / "sentinel.exe", marker)) << marker << " marks engine code";
+        EXPECT_FALSE(contains(executableDirectory() / "sentinel-mcp.exe", marker)) << marker;
+    }
+}
+
+}  // namespace
