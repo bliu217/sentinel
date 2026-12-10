@@ -1903,7 +1903,10 @@ TEST_F(MonitoringTest, ProductionCliQueryAnomaliesReadsTheRunningOwnersDatabaseF
     saveAnomalies(directory / "sentinel.db", {{hourAgo, EventType::HighCpu, EventState::Started, 95, {L"Cursor", L"WSL"}},
         {hourAgo + 1, EventType::HighMemory, EventState::Started, 91, {L"Cursor"}},
         {hourAgo + 2, EventType::HighCpu, EventState::Stopped, 40, {L"notepad.exe"}},
-        {hourAgo + 3, EventType::HighCpu, EventState::Stopped, 45, {L"Cursor"}}});
+        {hourAgo + 3, EventType::HighCpu, EventState::Stopped, 45, {L"Cursor"}},
+        {hourAgo + 4, EventType::HighMemory, EventState::Stopped, 60, {L"notepad.exe"}},
+        {hourAgo + 5, EventType::HighMemory, EventState::Started, 92, {L"notepad.exe"}},
+        {hourAgo + 6, EventType::HighMemory, EventState::Stopped, 61, {L"notepad.exe"}}});
     const SharedCliDataDirectory shared(directory);
     ChildProcess owner(quote(executableDirectory() / "sentinel_test_cli.exe") + L" start", true);
     std::optional<MonitoringStatus> status;
@@ -1942,24 +1945,26 @@ TEST_F(MonitoringTest, ProductionCliQueryAnomaliesReadsTheRunningOwnersDatabaseF
     const auto [allCode, all] = runCliPrinting(L"query anomalies --params " + jsonArgument(range),
         directory / "all.json");
     ASSERT_EQ(allCode, 0u) << all;
-    EXPECT_EQ(nlohmann::json::parse(all).at("result").at("anomalies").size(), 4u);
+    EXPECT_EQ(nlohmann::json::parse(all).at("result").at("anomalies").size(), 7u);
 
-    // A limit pages the same range, and the next page continues where the first ended.
+    // A limit of 5 pages the same range, and the next page continues where the first ended.
     nlohmann::json limited = range;
-    limited["limit"] = 3;
+    limited["limit"] = 5;
     const auto [firstCode, first] = runCliPrinting(L"query anomalies --params " + jsonArgument(limited),
         directory / "first.json");
     ASSERT_EQ(firstCode, 0u) << first;
     const auto firstPage = nlohmann::json::parse(first).at("result");
-    ASSERT_EQ(firstPage.at("anomalies").size(), 3u) << first;
+    ASSERT_EQ(firstPage.at("anomalies").size(), 5u) << first;
+    EXPECT_EQ(firstPage.at("anomalies").at(4).at("occurredUtcMs"), from + 4000);
     ASSERT_TRUE(firstPage.at("nextCursor").is_string()) << first;
     limited["cursor"] = firstPage.at("nextCursor");
     const auto [secondCode, second] = runCliPrinting(L"query anomalies --params " + jsonArgument(limited),
         directory / "second.json");
     ASSERT_EQ(secondCode, 0u) << second;
     const auto secondPage = nlohmann::json::parse(second).at("result");
-    ASSERT_EQ(secondPage.at("anomalies").size(), 1u) << second;
-    EXPECT_EQ(secondPage.at("anomalies").at(0).at("occurredUtcMs"), from + 3000);
+    ASSERT_EQ(secondPage.at("anomalies").size(), 2u) << second;
+    EXPECT_EQ(secondPage.at("anomalies").at(0).at("occurredUtcMs"), from + 5000);
+    EXPECT_EQ(secondPage.at("anomalies").at(1).at("occurredUtcMs"), from + 6000);
     EXPECT_TRUE(secondPage.at("nextCursor").is_null());
 
     const auto [invalidCode, invalid] = runCliPrinting(L"query anomalies --params " +
