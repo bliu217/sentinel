@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <format>
+#include <optional>
 #include <string_view>
 
 namespace sentinel::mcp::detail {
@@ -15,9 +16,17 @@ constexpr std::string_view MILLISECONDS_SUFFIX = "Ms";
 constexpr std::int64_t EARLIEST_UTC_MS = -62'167'219'200'000;
 constexpr std::int64_t LATEST_UTC_MS = 253'402'300'799'999;
 
-/** Whether `key` names a UTC time in epoch milliseconds: `utcMs`, or a name ending in `UtcMs`. */
-[[nodiscard]] bool isUtcMilliseconds(const std::string& key) {
-    return key == "utcMs" || (key.size() > 5 && key.ends_with("UtcMs"));
+/**
+ * The name an RFC 3339 field takes in place of `key`, when `key` names a UTC time in epoch
+ * milliseconds: `utcMs`, or a name ending in `UtcMs`, loses its `Ms`; `gaps`' `recordedSince`, the
+ * one owner time without the suffix, keeps its name. Nothing for any other key.
+ */
+[[nodiscard]] std::optional<std::string> rfc3339Name(const std::string& key) {
+    if (key == "recordedSince") return key;
+    if (key == "utcMs" || (key.size() > 5 && key.ends_with("UtcMs"))) {
+        return key.substr(0, key.size() - MILLISECONDS_SUFFIX.size());
+    }
+    return std::nullopt;
 }
 
 /** The time `value` milliseconds after the epoch; throws `TimeOutOfRange` if RFC 3339 cannot write it. */
@@ -133,9 +142,8 @@ Json convertUtcTimes(const Json& value) {
     if (!value.is_object()) return value;
     Json converted = Json::object();
     for (const auto& [key, item] : value.items()) {
-        if (isUtcMilliseconds(key) && (item.is_number_integer() || item.is_null())) {
-            converted[key.substr(0, key.size() - MILLISECONDS_SUFFIX.size())] =
-                item.is_null() ? Json(nullptr) : Json(formatUtc(utcTime(key, item)));
+        if (const auto name = rfc3339Name(key); name && (item.is_number_integer() || item.is_null())) {
+            converted[*name] = item.is_null() ? Json(nullptr) : Json(formatUtc(utcTime(key, item)));
         } else {
             converted[key] = convertUtcTimes(item);
         }

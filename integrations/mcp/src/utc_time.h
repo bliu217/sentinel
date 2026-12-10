@@ -33,7 +33,8 @@ public:
 [[nodiscard]] std::string formatUtc(std::chrono::system_clock::time_point time);
 
 /**
- * Replace every `…UtcMs` field, at any depth, with an RFC 3339 `…Utc` field; null stays null.
+ * Replace every `…UtcMs` field, at any depth, with an RFC 3339 `…Utc` field, and write `gaps`'
+ * `recordedSince` in RFC 3339 under its own name; null stays null.
  * Throws `TimeOutOfRange`, naming the field and its value, for a time outside the years 0000 to
  * 9999, signed or unsigned, rather than wrapping it.
  */

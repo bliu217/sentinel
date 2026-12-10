@@ -601,6 +601,34 @@ TEST_F(McpServerTest, AnomaliesToolReturnsSavedAnomaliesWithRfc3339TimesFiltered
     EXPECT_EQ(cursor.at("anomalies").at(0).at("processContext").at("groups").at(0).at("name"), "Cursor");
 }
 
+TEST_F(McpServerTest, GapsToolReturnsRecoveryAndSuspensionGapsWithTheirCausesAndRecordedSinceInRfc3339) {
+    constexpr std::chrono::seconds FORTY_MINUTES{40 * 60};
+    HistoryOwner owner(channel, directory);
+    owner.passAt(0s);
+    owner.passAt(1s);
+    owner.refusesSaves = true; // The pass at 2s is not saved yet: the owner begins recovery.
+    owner.passAt(2s);
+    owner.passAt(3s); // The first recovery attempt still cannot save.
+    owner.refusesSaves = false;
+    owner.passAt(5s); // The second attempt saves the pass from 2s, then a new pass.
+    owner.passAt(6s);
+    owner.suspendAt(6s);
+    owner.resumeAt(6s + FORTY_MINUTES);
+    owner.passAt(7s + FORTY_MINUTES);
+    static_cast<void>(initialize());
+
+    const json gaps = toolJson(callTool(2, "gaps", {{"from", "2026-12-09T10:00:00Z"}, {"to", "2026-12-09T11:00:00Z"}}));
+    EXPECT_EQ(gaps, json({{"monitoringState", "Operating"}, {"recordedSince", "2026-12-09T10:00:00.000Z"},
+        {"gaps", {
+            {{"startUtc", historyText(2s)}, {"endUtc", historyText(5s)}, {"cause", "Recovery"}},
+            {{"startUtc", historyText(6s)}, {"endUtc", historyText(7s + FORTY_MINUTES)}, {"cause", "Suspension"}}}},
+        {"nextCursor", nullptr}}));
+    // A gap that started before the range is listed when any part of it lies in the range.
+    const json during = toolJson(callTool(3, "gaps", {{"from", "2026-12-09T10:20:00Z"}, {"to", "2026-12-09T10:21:00Z"}}));
+    ASSERT_EQ(during.at("gaps").size(), 1u) << during.dump();
+    EXPECT_EQ(during.at("gaps").at(0).at("cause"), "Suspension");
+}
+
 TEST_F(McpServerTest, OwnerTimeOutsideRfc3339YearsIsAnIsErrorResultNamingTheFieldNotAWrappedTime) {
     static_cast<void>(initialize());
     {
