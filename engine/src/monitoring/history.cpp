@@ -147,12 +147,18 @@ struct UtcRange {
     return cursor;
 }
 
-/** The optional `limit` of a paged method: a whole number from 1 to `pageSize`; absent or null is `pageSize`. */
-[[nodiscard]] std::int64_t parsePageLimit(const Json& params, std::int64_t pageSize) {
+/**
+ * A `limit` that is a whole number from 1 to `most`. When `absent` is given, a missing or null
+ * `limit` is that number; otherwise `limit` is required.
+ */
+[[nodiscard]] std::int64_t boundedLimit(const Json& params, std::int64_t most,
+    std::optional<std::int64_t> absent = std::nullopt) {
     const auto value = params.find("limit");
-    if (value == params.end() || value->is_null()) return pageSize;
-    if (!value->is_number_integer() || value->get<std::int64_t>() < 1 || value->get<std::int64_t>() > pageSize) {
-        refuseParams("limit must be a whole number from 1 to " + std::to_string(pageSize));
+    if (absent && (value == params.end() || value->is_null())) return *absent;
+    // An unsigned number past the signed range reads back as a negative limit, so it is refused below 1.
+    if (value == params.end() || !value->is_number_integer() || value->get<std::int64_t>() < 1
+        || value->get<std::int64_t>() > most) {
+        refuseParams("limit must be a whole number from 1 to " + std::to_string(most));
     }
     return value->get<std::int64_t>();
 }
@@ -165,7 +171,7 @@ struct UtcRange {
 template<class Query>
 void selectPage(Query& query, const Json& params, const std::string& items, std::int64_t pageSize) {
     query.after = parseCursor(params, items);
-    query.limit = parsePageLimit(params, pageSize) + 1;
+    query.limit = boundedLimit(params, pageSize, pageSize) + 1;
 }
 
 [[nodiscard]] Json encodeAnomaly(const storage::StoredAnomaly& anomaly) {
@@ -277,15 +283,6 @@ void encodeGroupStatistics(Json& encoded, const storage::ProcessGroupStatistics&
     refuseParams("metric must be Cpu or Memory");
 }
 
-[[nodiscard]] std::int64_t requireRankingLimit(const Json& params) {
-    const auto value = params.find("limit");
-    if (value == params.end() || !value->is_number_integer() || value->get<std::int64_t>() < 1
-        || value->get<std::int64_t>() > detail::HISTORY_MAX_RANKED_GROUPS) {
-        refuseParams("limit must be a whole number from 1 to " + std::to_string(detail::HISTORY_MAX_RANKED_GROUPS));
-    }
-    return value->get<std::int64_t>();
-}
-
 /**
  * The canonical names of the required `groups`, from one to the series limit of names, each
  * group once: names that mean the same group, such as `cursor.exe` and `Cursor`, are one group.
@@ -387,7 +384,7 @@ struct HistoryQueries::Impl {
     [[nodiscard]] Json topProcessGroups(const Json& params, SteadyClock::time_point deadline) const {
         const UtcRange range = requireRange(params, {"metric", "limit"});
         const storage::ProcessGroupRankingQuery query{range.from, range.to, requireMetric(params),
-            requireRankingLimit(params)};
+            boundedLimit(params, detail::HISTORY_MAX_RANKED_GROUPS)};
         Json groups = Json::array();
         for (const storage::RankedProcessGroup& group : open(deadline)->readTopProcessGroups(query)) {
             Json encoded{{"name", text::toUtf8(group.name)}};
