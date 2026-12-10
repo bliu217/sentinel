@@ -2843,6 +2843,33 @@ TEST_F(MonitoringTest, GapsQueryPagesOfTheRequestedLimitReturnEveryGapExactlyOnc
     EXPECT_EQ(starts(changing), expected);
 }
 
+TEST_F(MonitoringTest, GapsQueryPagesSplittingGapsThatShareAStartTimeReturnEveryGapExactlyOnce) {
+    // Seven gaps, three sharing each start time, told apart by their end times.
+    std::vector<sentinel::storage::MonitoringGap> gaps;
+    std::vector<std::int64_t> expected;
+    for (std::int64_t index = 0; index < 7; ++index) {
+        const std::int64_t end = 10'000 + index * 10;
+        gaps.push_back(gapBetween(1'000 + index / 3 * 1'000, end));
+        expected.push_back(end);
+    }
+    const auto database = directory / "sentinel.db";
+    saveGaps(database, gaps);
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const MonitoringClient client(channel);
+    const auto ends = [](const Paged& paged) {
+        std::vector<std::int64_t> found;
+        for (const auto& gap : paged.items) found.push_back(gap.at("endUtcMs").get<std::int64_t>());
+        return found;
+    };
+
+    // Pages of two end inside each run of three gaps that share a start.
+    const Paged twos = readAllPages(client, "gaps", {{"from", 0}, {"to", 20'000}}, {2});
+    EXPECT_EQ(twos.pageSizes, (std::vector<std::size_t>{2, 2, 2, 1}));
+    EXPECT_EQ(ends(twos), expected);
+}
+
 TEST_F(MonitoringTest, PagedHistoryQueriesRefuseALimitOutsideOneTo200WithInvalidParams) {
     const auto database = directory / "sentinel.db";
     saveAnomalies(database, {{1, EventType::HighCpu, EventState::Started, 95, {}}});
