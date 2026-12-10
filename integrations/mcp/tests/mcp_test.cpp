@@ -388,6 +388,25 @@ TEST_F(McpServerTest, StatusOverFortyThousandCharactersIsReplacedByAdviceOnNarro
     EXPECT_LT(message.size(), 1000u);
 }
 
+TEST_F(McpServerTest, OwnerTimeOutsideRfc3339YearsIsAnIsErrorResultNamingTheFieldNotAWrappedTime) {
+    static_cast<void>(initialize());
+    {
+        // The last representable millisecond still converts.
+        const ScriptedOwner owner(channel, R"({"protocol":2,"result":{"tick":{"lastUtcMs":253402300799999}}})");
+        EXPECT_EQ(toolJson(callTool(2, "status")).at("tick").at("lastUtc"), "9999-12-31T23:59:59.999Z");
+    }
+    int id = 3;
+    // Year 10000, before year 0, past the largest signed 64-bit integer, and the largest unsigned one.
+    for (const char* milliseconds :
+            {"253402300800000", "-62167219200001", "9223372036854775808", "18446744073709551615"}) {
+        const ScriptedOwner owner(channel,
+            R"({"protocol":2,"result":{"tick":{"lastUtcMs":)" + std::string(milliseconds) + "}}}");
+        const std::string message = toolError(callTool(id++, "status"));
+        EXPECT_NE(message.find("lastUtcMs"), std::string::npos) << milliseconds << " gave " << message;
+        EXPECT_NE(message.find(milliseconds), std::string::npos) << milliseconds << " gave " << message;
+    }
+}
+
 TEST_F(McpServerTest, UnknownRequestsIncludingServerDiscoverAreMethodNotFoundAndPingIsAnswered) {
     static_cast<void>(initialize());
     EXPECT_EQ(request(2, "server/discover").at("error").at("code"), -32601);

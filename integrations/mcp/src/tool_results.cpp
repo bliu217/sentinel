@@ -70,6 +70,9 @@ Json runTool(const monitoring::MonitoringClient& client, const Tool& tool, const
     } catch (const monitoring::ConnectionError&) {
         return textResult("Sentinel isn't running; the user should run `sentinel start`. "
             "This says nothing about the machine's history.", true);
+    } catch (const TimeOutOfRange& error) {
+        return textResult(std::string("Sentinel answered with a time that can't be written in RFC 3339 (") +
+            error.what() + "). The running Sentinel or its history is faulty; this is not a real time.", true);
     } catch (const std::exception& error) {
         return textResult(std::string("The adapter could not complete the request: ") + error.what(), true);
     }
