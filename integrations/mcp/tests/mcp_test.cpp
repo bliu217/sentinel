@@ -427,7 +427,7 @@ TEST_F(McpServerTest, UnknownRequestsIncludingServerDiscoverAreMethodNotFoundAnd
     EXPECT_EQ(json::parse(written.lines().back()).at("error").at("code"), -32700);
 }
 
-TEST_F(McpServerTest, CancelledCallGetsNoReplyWhileLaterCallsAreAnswered) {
+TEST_F(McpServerTest, CancelledCallGetsNoReplyEvenOnceTheOwnerAnswersItWhileOtherRequestsAreAnswered) {
     StatusGate gate;
     const TestOwner owner(channel, directory, typicalPass(), [&] { gate.hold(); });
     static_cast<void>(initialize());
@@ -435,10 +435,22 @@ TEST_F(McpServerTest, CancelledCallGetsNoReplyWhileLaterCallsAreAnswered) {
     ASSERT_TRUE(gate.awaitHeld(1));
     send({{"jsonrpc", "2.0"}, {"method", "notifications/cancelled"},
         {"params", {{"requestId", 7}, {"reason", "The user stopped waiting"}}}});
+    const std::size_t afterCancel = written.lines().size();
+    // The owner is still holding the cancelled call: other requests are answered meanwhile.
+    EXPECT_EQ(request(8, "ping").at("result"), json::object());
+    EXPECT_FALSE(written.hasReply(7, 200ms));
     gate.release();
 
-    EXPECT_EQ(toolJson(callTool(8, "status")).at("health").at("state"), "Operating");
-    EXPECT_FALSE(written.hasReply(7, 500ms));
+    EXPECT_EQ(toolJson(callTool(9, "status")).at("health").at("state"), "Operating");
+    // Give the released call time to finish and its dropped reply time to be written.
+    std::this_thread::sleep_for(500ms);
+    EXPECT_EQ(request(10, "ping").at("result"), json::object());
+    // After the cancel, the replies to 8, 9 and 10 are the only lines, in order: none is for 7.
+    const std::vector<std::string> lines = written.lines();
+    ASSERT_EQ(lines.size(), afterCancel + 3);
+    for (std::size_t index = 0; index < 3; ++index) {
+        EXPECT_EQ(json::parse(lines.at(afterCancel + index)).at("id"), 8 + static_cast<int>(index));
+    }
 }
 
 TEST_F(McpServerTest, RequestReusingTheIdOfACallInFlightIsRefusedAndTheCancelOfThatCallStillHolds) {
