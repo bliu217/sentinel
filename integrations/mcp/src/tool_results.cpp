@@ -28,8 +28,13 @@ constexpr const char* NARROWING_ADVICE =
     return result;
 }
 
-/** What an owner refusal means to the agent, and what to do next. */
-[[nodiscard]] std::string explain(const monitoring::ProtocolError& error) {
+/** How to ask `tool` for a smaller result. */
+[[nodiscard]] std::string narrowingAdvice(const Tool& tool) {
+    return tool.narrowingAdvice.empty() ? NARROWING_ADVICE : tool.narrowingAdvice;
+}
+
+/** What an owner refusal of `tool`'s request means to the agent, and what to do next. */
+[[nodiscard]] std::string explain(const Tool& tool, const monitoring::ProtocolError& error) {
     switch (error.kind) {
     case ErrorKind::InvalidParams:
         return error.message;
@@ -43,7 +48,7 @@ constexpr const char* NARROWING_ADVICE =
         }
         return "Sentinel can't answer right now: " + error.message;
     case ErrorKind::TooLarge:
-        return std::string("Sentinel's answer is too large to return. ") + NARROWING_ADVICE;
+        return "Sentinel's answer is too large to return. " + narrowingAdvice(tool);
     case ErrorKind::UnknownMethod:
     case ErrorKind::Unrecognized:
         break;
@@ -58,13 +63,13 @@ constexpr const char* NARROWING_ADVICE =
 Json runTool(const monitoring::MonitoringClient& client, const Tool& tool, const Json& params, const UtcClock& clock) {
     try {
         const monitoring::Response response = client.request(tool.name(), params);
-        if (response.error) return textResult(explain(*response.error), true);
+        if (response.error) return textResult(explain(tool, *response.error), true);
         Json result = convertUtcTimes(*response.result);
         if (tool.addAdapterFields) tool.addAdapterFields(result, clock());
         std::string text = result.dump(-1, ' ', false, Json::error_handler_t::replace);
         if (const std::size_t characters = countCharacters(text); characters > MAX_RESULT_CHARACTERS) {
             return textResult(std::format("The result is {} characters, over the {}-character limit for one "
-                "tool result. {}", characters, MAX_RESULT_CHARACTERS, NARROWING_ADVICE), true);
+                "tool result. {}", characters, MAX_RESULT_CHARACTERS, narrowingAdvice(tool)), true);
         }
         return textResult(std::move(text), false);
     } catch (const monitoring::ConnectionError&) {

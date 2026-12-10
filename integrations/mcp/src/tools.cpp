@@ -41,6 +41,10 @@ using Json = nlohmann::json;
 /** The page size `anomalies` and `gaps` ask the owner for when the agent names none. */
 constexpr int DEFAULT_PAGE_LIMIT = 50;
 
+/** How to ask `anomalies` or `gaps` for a smaller page. */
+constexpr const char* PAGE_NARROWING_ADVICE =
+    "Ask again with a smaller `limit` or a shorter time range, and follow `nextCursor` for the rest.";
+
 /** Refuse any argument of `tool` that is not in `known`. */
 void refuseUnknown(const Json& arguments, const std::string& tool, std::initializer_list<std::string_view> known) {
     for (const auto& [name, value] : arguments.items()) {
@@ -149,7 +153,8 @@ void copyPaging(const Json& arguments, Json& params) {
             copyStrings(arguments, "groups", params);
             copyPaging(arguments, params);
             return params;
-        }};
+        },
+        .narrowingAdvice = PAGE_NARROWING_ADVICE};
 }
 
 [[nodiscard]] Tool gapsTool() {
@@ -183,7 +188,8 @@ void copyPaging(const Json& arguments, Json& params) {
             Json params = rangeParams(arguments);
             copyPaging(arguments, params);
             return params;
-        }};
+        },
+        .narrowingAdvice = PAGE_NARROWING_ADVICE};
 }
 
 }  // namespace

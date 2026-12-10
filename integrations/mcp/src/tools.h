@@ -24,6 +24,8 @@ struct Tool {
     std::function<nlohmann::json(const nlohmann::json& arguments)> ownerParams;
     /** Adds the adapter's own fields to the owner's result, after its times are converted. */
     std::function<void(nlohmann::json& result, std::chrono::system_clock::time_point now)> addAdapterFields;
+    /** How to ask this tool for a smaller result; empty for the general advice. */
+    std::string narrowingAdvice;
 
     /** The tool's name, which is also the owner method it calls. */
     [[nodiscard]] std::string name() const { return definition.at("name"); }

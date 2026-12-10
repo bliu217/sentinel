@@ -748,6 +748,27 @@ TEST_F(McpServerTest, OwnerRefusalsOfAnomaliesAndGapsArgumentsReachTheAgentAsIts
     EXPECT_EQ(toolError(callTool(6, "gaps", range)), "cursor must be a nextCursor from an earlier gaps page");
 }
 
+TEST_F(McpServerTest, AnomaliesPageOverFortyThousandCharactersIsReplacedByAdviceNamingASmallerLimitOrRange) {
+    // 50 anomalies, each capturing a group with a 1,000-character name, make a page of over 50,000 characters.
+    std::vector<SavedAnomaly> anomalies;
+    for (int index = 0; index < 50; ++index) {
+        anomalies.push_back({index, EventType::HighCpu, EventState::Started, 95,
+            {std::wstring(1'000, static_cast<wchar_t>(L'a' + index % 26)) + L".exe"}});
+    }
+    saveAnomalies(directory / "sentinel.db", anomalies);
+    const HistoryOwner owner(channel, directory);
+    static_cast<void>(initialize());
+    json range{{"from", "2026-12-09T10:00:00Z"}, {"to", "2026-12-09T11:00:00Z"}};
+    const std::string message = toolError(callTool(2, "anomalies", range));
+    EXPECT_NE(message.find("over the 40000-character limit"), std::string::npos) << message;
+    EXPECT_NE(message.find("smaller `limit`"), std::string::npos) << message;
+    EXPECT_NE(message.find("range"), std::string::npos) << message;
+    EXPECT_LT(message.size(), 1000u);
+    // Following the advice works.
+    range["limit"] = 10;
+    EXPECT_EQ(toolJson(callTool(3, "anomalies", range)).at("anomalies").size(), 10u);
+}
+
 TEST_F(McpServerTest, OwnerTimeOutsideRfc3339YearsIsAnIsErrorResultNamingTheFieldNotAWrappedTime) {
     static_cast<void>(initialize());
     {
