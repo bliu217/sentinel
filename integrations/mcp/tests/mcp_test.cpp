@@ -684,6 +684,70 @@ TEST_F(McpServerTest, AnomaliesAndGapsPagesHoldAtMostFiftyAndFollowingNextCursor
     EXPECT_EQ(readAllPages("gaps", limited).second, (std::vector<std::size_t>{7, 7, 7, 7, 7, 7, 7, 7, 4}));
 }
 
+TEST_F(McpServerTest, MalformedAnomaliesAndGapsArgumentsAreRefusedBeforeAnyOwnerCall) {
+    // No owner runs: an argument the adapter let through would be answered "Sentinel isn't running".
+    static_cast<void>(initialize());
+    const json range{{"from", "2026-12-09T10:00:00Z"}, {"to", "2026-12-09T11:00:00+01:00"}};
+    const auto with = [&](const json& changes) {
+        json arguments = range;
+        arguments.update(changes);
+        return arguments;
+    };
+    const struct {
+        json arguments;
+        const char* named;
+    } malformed[]{
+        // Local times without an offset are ambiguous.
+        {with({{"from", "2026-12-09T10:00:00"}}), "UTC offset"},
+        {with({{"to", "2026-12-09T11:00:00.250"}}), "UTC offset"},
+        {with({{"from", "yesterday"}}), "not an RFC 3339 timestamp"},
+        {with({{"from", "2026-12-09"}}), "not an RFC 3339 timestamp"},
+        {with({{"from", "2026-12-09T10:00:00 UTC"}}), "not an RFC 3339 timestamp"},
+        {with({{"from", "2026-12-09T10:00:00+0100"}}), "not an RFC 3339 timestamp"},
+        {with({{"from", "2026-02-30T10:00:00Z"}}), "not a real date and time"},
+        {with({{"from", "2026-12-09T24:00:00Z"}}), "not a real date and time"},
+        {with({{"from", 1'796'810'400'000}}), "RFC 3339"},
+        {json{{"to", "2026-12-09T11:00:00Z"}}, "`from` is required"},
+        {json{{"from", "2026-12-09T10:00:00Z"}}, "`to` is required"},
+        {with({{"verbose", true}}), "verbose"},
+        {with({{"limit", "50"}}), "limit"},
+        {with({{"limit", 2.5}}), "limit"},
+        {with({{"cursor", 7}}), "cursor"},
+    };
+    int id = 2;
+    for (const char* tool : {"anomalies", "gaps"}) {
+        for (const auto& [arguments, named] : malformed) {
+            const json reply = callTool(id++, tool, arguments);
+            ASSERT_TRUE(reply.contains("error")) << tool << " " << arguments.dump() << " gave " << reply.dump();
+            EXPECT_EQ(reply.at("error").at("code"), -32602) << arguments.dump();
+            const std::string message = reply.at("error").at("message");
+            EXPECT_NE(message.find(named), std::string::npos) << arguments.dump() << " gave " << message;
+        }
+    }
+    EXPECT_EQ(callTool(id++, "anomalies", with({{"types", "HighCpu"}})).at("error").at("code"), -32602);
+    EXPECT_EQ(callTool(id++, "anomalies", with({{"groups", {"Cursor", 3}}})).at("error").at("code"), -32602);
+    EXPECT_EQ(callTool(id++, "gaps", with({{"types", {"HighCpu"}}})).at("error").at("code"), -32602);
+    // Well-formed arguments reach the owner, which is not running.
+    EXPECT_NE(toolError(callTool(id++, "gaps", range)).find("Sentinel isn't running"), std::string::npos);
+}
+
+TEST_F(McpServerTest, OwnerRefusalsOfAnomaliesAndGapsArgumentsReachTheAgentAsItsInvalidParamsMessage) {
+    const HistoryOwner owner(channel, directory);
+    static_cast<void>(initialize());
+    const json backwards{{"from", "2026-12-09T11:00:00Z"}, {"to", "2026-12-09T10:00:00Z"}};
+    EXPECT_EQ(toolError(callTool(2, "anomalies", backwards)), "to must not be earlier than from");
+    EXPECT_EQ(toolError(callTool(3, "gaps", backwards)), "to must not be earlier than from");
+    json range{{"from", "2026-12-09T10:00:00Z"}, {"to", "2026-12-09T11:00:00Z"}};
+    range["types"] = {"HighDisk"};
+    EXPECT_EQ(toolError(callTool(4, "anomalies", range)), "Unknown anomaly type: HighDisk");
+    range.erase("types");
+    range["limit"] = 201;
+    EXPECT_EQ(toolError(callTool(5, "gaps", range)), "limit must be a whole number from 1 to 200");
+    range["limit"] = 5;
+    range["cursor"] = "not a cursor";
+    EXPECT_EQ(toolError(callTool(6, "gaps", range)), "cursor must be a nextCursor from an earlier gaps page");
+}
+
 TEST_F(McpServerTest, OwnerTimeOutsideRfc3339YearsIsAnIsErrorResultNamingTheFieldNotAWrappedTime) {
     static_cast<void>(initialize());
     {
