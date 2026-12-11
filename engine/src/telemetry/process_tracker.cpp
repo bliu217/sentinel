@@ -6,6 +6,10 @@
 
 namespace sentinel::telemetry {
 
+bool ProcessTracker::hasBaseline() const noexcept {
+    return hasPreviousSystemCpuTime_;
+}
+
 ProcessSnapshot ProcessTracker::update(
     SampleTime time,
     std::uint64_t systemCpuTime,

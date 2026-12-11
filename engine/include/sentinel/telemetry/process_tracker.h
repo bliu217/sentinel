@@ -18,6 +18,8 @@ struct ProcessIdentityHash {
 
 class ProcessTracker {
 public:
+    /** Whether an earlier update left readings to measure against; never depends on individual processes. */
+    [[nodiscard]] bool hasBaseline() const noexcept;
     [[nodiscard]] ProcessSnapshot update(
         SampleTime time,
         std::uint64_t systemCpuTime,

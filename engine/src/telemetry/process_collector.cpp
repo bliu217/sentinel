@@ -54,12 +54,9 @@ CollectionResult<ProcessSnapshot> ProcessCollector::collectDetailed() {
         return result;
     }
     const SampleTime time{std::chrono::steady_clock::now(), std::chrono::system_clock::now()};
-    result.sample = tracker_.update(time, systemCpuTime, std::move(list.processes));
-    result.report.hasCpuBaseline = true;
-    for (const ProcessSample& process : result.sample->processes) {
-        if (!process.cpuUsagePercent) result.report.hasCpuBaseline = false;
-    }
+    result.report.hasCpuBaseline = tracker_.hasBaseline();
     result.report.isBaseline = !result.report.hasCpuBaseline;
+    result.sample = tracker_.update(time, systemCpuTime, std::move(list.processes));
     return result;
 }
 

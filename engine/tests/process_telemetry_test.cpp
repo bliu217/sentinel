@@ -250,6 +250,21 @@ TEST(ProcessCollector, SamplesItsOwnProcessAcrossTwoTicks) {
     EXPECT_GT(second->time.utc.time_since_epoch().count(), 0);
 }
 
+TEST(ProcessCollector, OnlyTheFirstSuccessfulReadIsABaseline) {
+    ProcessCollector collector;
+
+    const auto first = collector.collectDetailed();
+    ASSERT_TRUE(first.sample.has_value());
+    EXPECT_TRUE(first.report.isBaseline);
+    EXPECT_FALSE(first.report.hasCpuBaseline);
+
+    // Read again at once: processes may still lack a CPU figure, which must not change the flags.
+    const auto second = collector.collectDetailed();
+    ASSERT_TRUE(second.sample.has_value());
+    EXPECT_FALSE(second.report.isBaseline);
+    EXPECT_TRUE(second.report.hasCpuBaseline);
+}
+
 TEST(ProcessCollector, ReadsSubstantiallyAllRunningProcessesWithoutElevation) {
     if (isElevated()) GTEST_SKIP() << "Coverage without elevation needs a non-elevated test run";
     std::vector<DWORD> processIds(4096);
@@ -330,6 +345,51 @@ TEST(ProcessTracker, InvalidDeltasRemainUnavailableAndRecoverNextTick) {
     ASSERT_EQ(recovered.processes.size(), 1u);
     ASSERT_TRUE(recovered.processes[0].cpuUsagePercent.has_value());
     EXPECT_DOUBLE_EQ(*recovered.processes[0].cpuUsagePercent, 0.0);
+}
+
+TEST(ProcessTracker, FirstUpdateEstablishesTheBaseline) {
+    ProcessTracker tracker;
+    EXPECT_FALSE(tracker.hasBaseline());
+
+    static_cast<void>(tracker.update({}, 100, {raw(7, 1, 10)}));
+    EXPECT_TRUE(tracker.hasBaseline());
+}
+
+TEST(ProcessTracker, BaselineStaysEstablishedWhenANewProcessAppears) {
+    ProcessTracker tracker;
+    static_cast<void>(tracker.update({}, 100, {raw(7, 1, 10)}));
+
+    const auto snapshot = tracker.update({}, 200, {raw(7, 1, 20), raw(8, 2, 5)});
+    ASSERT_EQ(snapshot.processes.size(), 2u);
+    EXPECT_FALSE(snapshot.processes[1].cpuUsagePercent.has_value());
+    EXPECT_TRUE(tracker.hasBaseline());
+}
+
+TEST(ProcessTracker, BaselineStaysEstablishedWhenAPidIsReused) {
+    ProcessTracker tracker;
+    static_cast<void>(tracker.update({}, 100, {raw(7, 1, 10)}));
+
+    const auto snapshot = tracker.update({}, 200, {raw(7, 2, 5)});
+    ASSERT_EQ(snapshot.processes.size(), 1u);
+    EXPECT_FALSE(snapshot.processes[0].cpuUsagePercent.has_value());
+    EXPECT_TRUE(tracker.hasBaseline());
+}
+
+TEST(ProcessTracker, BaselineStaysEstablishedWhenInvalidDeltasLeaveNoProcessWithCpu) {
+    ProcessTracker tracker;
+    static_cast<void>(tracker.update({}, 100, {raw(7, 1, 10), raw(8, 2, 10)}));
+
+    const auto zeroSystemDelta = tracker.update({}, 100, {raw(7, 1, 20), raw(8, 2, 20)});
+    ASSERT_EQ(zeroSystemDelta.processes.size(), 2u);
+    EXPECT_FALSE(zeroSystemDelta.processes[0].cpuUsagePercent.has_value());
+    EXPECT_FALSE(zeroSystemDelta.processes[1].cpuUsagePercent.has_value());
+    EXPECT_TRUE(tracker.hasBaseline());
+
+    const auto backwardsProcessTime = tracker.update({}, 200, {raw(7, 1, 5), raw(8, 2, 5)});
+    ASSERT_EQ(backwardsProcessTime.processes.size(), 2u);
+    EXPECT_FALSE(backwardsProcessTime.processes[0].cpuUsagePercent.has_value());
+    EXPECT_FALSE(backwardsProcessTime.processes[1].cpuUsagePercent.has_value());
+    EXPECT_TRUE(tracker.hasBaseline());
 }
 
 TEST(ProcessAggregator, GroupsCursorAndWslWithoutLosingOtherProcesses) {
