@@ -316,12 +316,13 @@ public:
     /** Every bucket of the range in time order, those without ticks included; the caller bounds `bucketCount`. */
     [[nodiscard]] std::vector<SystemBucket> readSystemSeries(const BucketedRangeQuery& query) const;
     /**
-     * One process group's buckets, laid out as `readSystemSeries` lays them out. `group` is any
-     * name of the group, its canonical name or a known executable alias, in any case; rows saved
-     * under any of those names are the group's.
+     * Each of `groups`' buckets, in the order named and laid out as `readSystemSeries` lays them
+     * out, from one read of the range however many groups are named. A group is any name of it,
+     * its canonical name or a known executable alias, in any case; rows saved under any of those
+     * names are the group's.
      */
-    [[nodiscard]] std::vector<ProcessGroupBucket> readProcessGroupSeries(const BucketedRangeQuery& query,
-        const std::wstring& group) const;
+    [[nodiscard]] std::vector<std::vector<ProcessGroupBucket>> readProcessGroupSeries(
+        const BucketedRangeQuery& query, const std::vector<std::wstring>& groups) const;
     /**
      * The highest-ranked process groups of the range, ties broken by name. Rows saved under any
      * name of one group rank as that group.

@@ -382,14 +382,14 @@ struct HistoryQueries::Impl {
         const UtcRange range = requireRange(params, {"bucket", "groups"});
         const storage::BucketedRangeQuery query = requireBuckets(range, params);
         const std::vector<std::wstring> requested = requireGroups(params);
-        const auto reader = open(deadline);
+        const auto series = open(deadline)->readProcessGroupSeries(query, requested);
         Json groups = Json::array();
-        for (const std::wstring& group : requested) {
+        for (std::size_t index = 0; index < requested.size(); ++index) {
             Json buckets = Json::array();
-            for (const storage::ProcessGroupBucket& bucket : reader->readProcessGroupSeries(query, group)) {
+            for (const storage::ProcessGroupBucket& bucket : series[index]) {
                 buckets.push_back(encodeGroupBucket(bucket, sampleInterval));
             }
-            groups.push_back({{"name", text::toUtf8(group)}, {"buckets", std::move(buckets)}});
+            groups.push_back({{"name", text::toUtf8(requested[index])}, {"buckets", std::move(buckets)}});
         }
         return {{"monitoringState", readState()}, {"groups", std::move(groups)}};
     }

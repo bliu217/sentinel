@@ -112,12 +112,18 @@ without a measured member counted in `tickCount` but left out of CPU, coverage u
 them with newer rows, no coverage from ticks that saved a group without members, empty
 buckets for a group never saved, one answer for names that mean the same group, rows
 saved under any alias of a group matched by any of its names and ranked as one
-canonical group, ranking by average CPU (a never-measured group last) and by average
+canonical group, several groups and an alias answered from one request in the order
+requested, names that differ only in case beyond ASCII taken as one group, the lowest
+coverage taken by share of members rather than by count, ties ranked by name ignoring
+case, a read past the time limit given up and answered `Unavailable` with reason
+`Timeout`, ranking by average CPU (a never-measured group last) and by average
 working set within the range and limit, `InvalidParams` for malformed or unknown
 parameters and for more than 20 group names, answers while `Failed`, and `Unavailable` when the database cannot
 be read. `sentinel query processGroupSeries` and `sentinel query topProcessGroups`
 read a real CLI owner's saved ticks. `persistence_test.cpp` reads both from an
-unmigrated database as coverage unknown.
+unmigrated database as coverage unknown, and gets empty buckets and no ranking from one
+that never saved process groups. How long these queries take is measured by hand in a
+Release build, never asserted, so a busy machine cannot fail the suite.
 
 Monitoring gaps and the `gaps` history query are exercised against owners saving to a
 real temporary SQLite database: after an injected persistence failure and recovery, one
