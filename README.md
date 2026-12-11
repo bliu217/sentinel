@@ -86,29 +86,40 @@ in `apps/desktop/` when implemented.
 
 Toolchain: Visual Studio 2026 Build Tools (`cl`), CMake, Ninja, Windows SDK. Run these from an x64 Developer Command Prompt so `cl` is on `PATH` (MSYS `g++` must not win).
 
+To run Sentinel, build Release:
+
+```bat
+cmake --preset windows-msvc-ninja-release
+cmake --build --preset windows-msvc-ninja-release
+```
+
+Binaries: `build-release/sentinel.exe` and the MCP adapter `build-release/sentinel-mcp.exe`.
+
+For development, build Debug, which goes to `build/`:
+
 ```bat
 cmake --preset windows-msvc-ninja
 cmake --build --preset windows-msvc-ninja
 ```
 
-Binaries: `build/sentinel.exe` and the MCP adapter `build/sentinel-mcp.exe`.
+Run the monitoring owner from the Release build: a Debug owner answers history queries many times slower, so long ranges run past their time limit.
 
 The build fetches pinned SQLite 3.46.1 and nlohmann/json 3.11.3 sources. Network access is needed for the first configure unless CMake's dependency cache is populated.
 
 ## Use
 
 ```bat
-build\sentinel.exe start
-build\sentinel.exe status
-build\sentinel.exe query status
-build\sentinel.exe query anomalies --params "{\"from\":1790000000000,\"to\":1790003600000,\"types\":[\"HighCpu\"],\"groups\":[\"cursor.exe\"],\"limit\":5}"
-build\sentinel.exe query systemSeries --params "{\"from\":1790000000000,\"to\":1790086400000,\"bucket\":300000}"
-build\sentinel.exe query processGroupSeries --params "{\"from\":1790000000000,\"to\":1790003600000,\"bucket\":60000,\"groups\":[\"cursor.exe\",\"wsl\"]}"
-build\sentinel.exe query topProcessGroups --params "{\"from\":1790000000000,\"to\":1790003600000,\"metric\":\"Cpu\",\"limit\":10}"
-build\sentinel.exe query gaps --params "{\"from\":1790000000000,\"to\":1790086400000}"
-build\sentinel.exe start --max-db-size-mib 4096
-build\sentinel.exe archive create cursor-investigation --name "Cursor lag investigation"
-build\sentinel.exe archive add cursor-investigation --from 2026-09-24T18:00:00Z --to 2026-09-24T19:00:00Z --app cursor.exe --events cpu,memory,collection-lag --include-samples
+build-release\sentinel.exe start
+build-release\sentinel.exe status
+build-release\sentinel.exe query status
+build-release\sentinel.exe query anomalies --params "{\"from\":1790000000000,\"to\":1790003600000,\"types\":[\"HighCpu\"],\"groups\":[\"cursor.exe\"],\"limit\":5}"
+build-release\sentinel.exe query systemSeries --params "{\"from\":1790000000000,\"to\":1790086400000,\"bucket\":300000}"
+build-release\sentinel.exe query processGroupSeries --params "{\"from\":1790000000000,\"to\":1790003600000,\"bucket\":60000,\"groups\":[\"cursor.exe\",\"wsl\"]}"
+build-release\sentinel.exe query topProcessGroups --params "{\"from\":1790000000000,\"to\":1790003600000,\"metric\":\"Cpu\",\"limit\":10}"
+build-release\sentinel.exe query gaps --params "{\"from\":1790000000000,\"to\":1790086400000}"
+build-release\sentinel.exe start --max-db-size-mib 4096
+build-release\sentinel.exe archive create cursor-investigation --name "Cursor lag investigation"
+build-release\sentinel.exe archive add cursor-investigation --from 2026-09-24T18:00:00Z --to 2026-09-24T19:00:00Z --app cursor.exe --events cpu,memory,collection-lag --include-samples
 ```
 
 Sentinel stores runtime data under `%LOCALAPPDATA%\Sentinel\`, using Windows known folders rather than an environment variable lookup. `sentinel.db` holds system samples, selected process groups, and anomaly events, and `diagnostics.log` holds monitoring diagnostics. Existing per-PID rows from older versions remain readable. Records older than 30 days are removed at startup and then hourly while the owner runs; a 2 GiB default database cap may remove older records sooner. Monitoring gaps go with the ticks around them: a gap that ended before the oldest kept record is removed, one spanning it keeps only its later part, and `recordedSince` advances to that point. The cap covers `sentinel.db` itself; its write-ahead log, `sentinel.db-wal`, is kept to about 4 MiB beyond it. A retention failure while operating is reported as a diagnostic and retried an hour later without interrupting monitoring. The `--max-db-size-mib` option changes that cap for a monitoring run. Persistence failures pause collection and trigger up to three engine recovery attempts after 1, 2, and 4 seconds. The budget replenishes after 60 seconds of successful persistence. Exhaustion leaves the owner reachable in `Failed` until Ctrl+C and an explicit restart.
@@ -342,10 +353,10 @@ range; for the series tools, larger buckets, a smaller range, or fewer groups; f
 `topProcessGroups`, a smaller `limit`), and each owner error is explained with what to do next.
 The adapter exits as soon as its client closes stdin.
 
-Register it once for every Claude Code session, using the absolute path of your build:
+Register it once for every Claude Code session, using the absolute path of your Release build:
 
 ```bat
-claude mcp add --scope user sentinel -- C:\path\to\sentinel\build\sentinel-mcp.exe
+claude mcp add --scope user sentinel -- C:\path\to\sentinel\build-release\sentinel-mcp.exe
 ```
 
 For Claude Desktop, add it to `%APPDATA%\Claude\claude_desktop_config.json`:
@@ -353,9 +364,9 @@ For Claude Desktop, add it to `%APPDATA%\Claude\claude_desktop_config.json`:
 ```json
 {
   "mcpServers": {
-    "sentinel": { "command": "C:\\path\\to\\sentinel\\build\\sentinel-mcp.exe" }
+    "sentinel": { "command": "C:\\path\\to\\sentinel\\build-release\\sentinel-mcp.exe" }
   }
 }
 ```
 
-In either client, keep `sentinel start` running in its own console.
+In either client, keep the Release build's `sentinel start` running in its own console.

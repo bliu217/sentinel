@@ -542,12 +542,14 @@ TEST(SQLiteReader, ReadsAnUnmigratedDatabaseWithoutChangingIt) {
         ASSERT_TRUE(ticks[0].anomalies[0].processContext);
         EXPECT_FALSE(ticks[0].anomalies[0].processContext->groups[0].measuredProcessCount.has_value());
         // Summarised, the group keeps its statistics and its coverage reads as unknown.
-        const auto series = reader.readProcessGroupSeries({at(12), at(13), std::chrono::seconds(1)}, L"cursor");
+        const auto series = reader.readProcessGroupSeries({at(12), at(13), std::chrono::seconds(1)}, {L"cursor"});
         ASSERT_EQ(series.size(), 1u);
-        EXPECT_EQ(series[0].statistics.tickCount, 1);
-        ASSERT_TRUE(series[0].statistics.cpuUsagePercent);
-        EXPECT_EQ(series[0].statistics.cpuUsagePercent->average, 38.0);
-        EXPECT_FALSE(series[0].statistics.lowestCoverage);
+        EXPECT_EQ(series[0].name, L"cursor");
+        ASSERT_EQ(series[0].buckets.size(), 1u);
+        EXPECT_EQ(series[0].buckets[0].statistics.tickCount, 1);
+        ASSERT_TRUE(series[0].buckets[0].statistics.cpuUsagePercent);
+        EXPECT_EQ(series[0].buckets[0].statistics.cpuUsagePercent->average, 38.0);
+        EXPECT_FALSE(series[0].buckets[0].statistics.lowestCoverage);
         const auto top = reader.readTopProcessGroups({at(12), at(13), sentinel::storage::ProcessGroupMetric::Cpu, 5});
         ASSERT_EQ(top.size(), 1u);
         EXPECT_EQ(top[0].name, L"Cursor");
@@ -558,6 +560,39 @@ TEST(SQLiteReader, ReadsAnUnmigratedDatabaseWithoutChangingIt) {
         EXPECT_FALSE(reader.gapsRecordedSince());
     }
     EXPECT_EQ(contents(database), before);
+}
+
+TEST(SQLiteReader, AnswersProcessGroupQueriesWithEmptyBucketsAndNoRankingFromADatabaseThatNeverSavedGroups) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open16(database.c_str(), &db), SQLITE_OK);
+    // A database saved before process groups were, which only an owner would migrate.
+    ASSERT_EQ(sqlite3_exec(db,
+        "CREATE TABLE ticks (id INTEGER PRIMARY KEY AUTOINCREMENT, utc_ms INTEGER NOT NULL);"
+        "CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "INSERT INTO metadata VALUES('store_id','legacy-store');"
+        "INSERT INTO ticks(utc_ms) VALUES(12000);", nullptr, nullptr, nullptr), SQLITE_OK);
+    sqlite3_close(db);
+
+    const sentinel::storage::SQLiteReader reader(database);
+    const auto series = reader.readProcessGroupSeries({at(12), at(15), std::chrono::seconds(2)}, {L"cursor", L"WSL"});
+    ASSERT_EQ(series.size(), 2u);
+    for (const auto& [name, buckets] : series) {
+        ASSERT_EQ(buckets.size(), 2u);
+        EXPECT_EQ(buckets[0].start, at(12));
+        EXPECT_EQ(buckets[0].end, at(14));
+        EXPECT_EQ(buckets[1].start, at(14));
+        EXPECT_EQ(buckets[1].end, at(15));
+        for (const auto& bucket : buckets) {
+            EXPECT_EQ(bucket.statistics.tickCount, 0);
+            EXPECT_FALSE(bucket.statistics.cpuUsagePercent);
+            EXPECT_FALSE(bucket.statistics.workingSetBytes);
+            EXPECT_FALSE(bucket.statistics.privateBytes);
+            EXPECT_FALSE(bucket.statistics.lowestCoverage);
+        }
+    }
+    EXPECT_TRUE(reader.readTopProcessGroups({at(12), at(15), sentinel::storage::ProcessGroupMetric::Cpu, 5}).empty());
 }
 
 TEST(SQLiteReader, ReadsTicksLeftInTheLogByAnInterruptedOwnerWithoutChangingFiles) {

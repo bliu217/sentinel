@@ -1,4 +1,5 @@
 /build/
+/build-release/
 /data/
 /out/
 /.vs/
