@@ -24,7 +24,7 @@ The MCP adapter's tests are in `integrations/mcp/tests/mcp_test.cpp`, built as `
 
 ## Run
 
-From an x64 Developer Command Prompt at the repo root (same preset as the app; tests are on by default):
+From an x64 Developer Command Prompt at the repo root (the Debug development preset; tests are on by default):
 
 ```bat
 cmake --preset windows-msvc-ninja
@@ -113,7 +113,8 @@ them with newer rows, no coverage from ticks that saved a group without members,
 buckets for a group never saved, one answer for names that mean the same group, rows
 saved under any alias of a group matched by any of its names and ranked as one
 canonical group, several groups and an alias answered from one request in the order
-requested, names that differ only in case beyond ASCII taken as one group, the lowest
+requested, names that differ only in case beyond ASCII taken as one group and ranked
+as its row with the most private bytes spells it, the lowest
 coverage taken by share of members rather than by count, ties ranked by name ignoring
 case, a read past the time limit given up and answered `Unavailable` with reason
 `Timeout`, ranking by average CPU (a never-measured group last) and by average

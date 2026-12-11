@@ -918,7 +918,9 @@ void bindBuckets(Statement& statement, const BucketedRangeQuery& query) {
 }
 
 /** The columns `groupRowsSql` answers, in order. */
-enum GroupRowColumn : int { BUCKET, NAME, CPU, WORKING_SET, PRIVATE, MEASURED, MEMBERS };
+struct GroupRowColumn {
+    enum : int { BUCKET, NAME, CPU, WORKING_SET, PRIVATE, MEASURED, MEMBERS };
+};
 
 /**
  * One row per saved process group row `g` of the ticks `t` in `[:from, :to)`, with the index
@@ -942,8 +944,8 @@ public:
         minimum_ = count_ == 0 ? value : std::min(minimum_, value);
         maximum_ = count_ == 0 ? value : std::max(maximum_, value);
         ++count_;
-        // Neumaier's compensated sum, as SQLite's AVG uses: groups that really tie average to equal
-        // numbers, rather than rank by the rounding left over from a plain sum.
+        // Neumaier's compensated sum, as SQLite's AVG uses, so a long run of ticks does not build up
+        // a plain sum's rounding. The average itself is still rounded.
         const double term = static_cast<double>(value);
         const double sum = sum_ + term;
         lost_ += std::abs(sum_) >= std::abs(term) ? (sum_ - sum) + term : (term - sum) + sum_;
@@ -969,14 +971,17 @@ class ProcessGroupTotal {
 public:
     /** Add the current row of a `groupRowsSql` statement. */
     void addRow(const Statement& statement) {
+        using Column = GroupRowColumn;
         sqlite3_stmt* const row = statement.get();
         ++tickCount_;
         // A pass on which no member was measured counts toward memory but not CPU.
-        if (sqlite3_column_type(row, CPU) != SQLITE_NULL) cpuUsagePercent_.add(sqlite3_column_double(row, CPU));
-        workingSetBytes_.add(sqlite3_column_int64(row, WORKING_SET));
-        privateBytes_.add(sqlite3_column_int64(row, PRIVATE));
-        if (sqlite3_column_type(row, MEASURED) == SQLITE_NULL) hasUnknownCoverage_ = true;
-        else addCoverage({sqlite3_column_int64(row, MEASURED), sqlite3_column_int64(row, MEMBERS)});
+        if (sqlite3_column_type(row, Column::CPU) != SQLITE_NULL) {
+            cpuUsagePercent_.add(sqlite3_column_double(row, Column::CPU));
+        }
+        workingSetBytes_.add(sqlite3_column_int64(row, Column::WORKING_SET));
+        privateBytes_.add(sqlite3_column_int64(row, Column::PRIVATE));
+        if (sqlite3_column_type(row, Column::MEASURED) == SQLITE_NULL) hasUnknownCoverage_ = true;
+        else addCoverage({sqlite3_column_int64(row, Column::MEASURED), sqlite3_column_int64(row, Column::MEMBERS)});
     }
     [[nodiscard]] ProcessGroupStatistics summarize() const {
         return {.tickCount = tickCount_, .cpuUsagePercent = cpuUsagePercent_.summarize(),
@@ -1013,22 +1018,27 @@ template<class Value>
 using ByProcessGroup = std::map<std::wstring, Value, OrderIgnoringCase>;
 
 /**
- * Finds the value of the group each row of a `groupRowsSql` statement belongs to. The group is
- * worked out once per distinct saved name, because doing so for every row would dominate a long read.
+ * Remembers, per saved name in the rows of a `groupRowsSql` statement, the value found for its
+ * group. The group is worked out once per distinct saved name, because doing so for every row
+ * would dominate a long read.
  */
 template<class Value>
-class SavedGroupNames {
+class GroupValueBySavedName {
 public:
-    /** The value of the current row's group, from `find(canonicalName)` when its saved name is new. */
+    /**
+     * The value for the current row's saved name, from `find(canonicalName)` when the name is new.
+     * It stays where it is as more names are read.
+     */
     template<class Find>
-    [[nodiscard]] Value* findValue(const Statement& rows, Find find) {
+    [[nodiscard]] const Value& findValue(const Statement& rows, Find find) {
+        constexpr int NAME = GroupRowColumn::NAME;
         const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(rows.get(), NAME));
         const std::string_view saved(text != nullptr ? text : "",
             static_cast<std::size_t>(sqlite3_column_bytes(rows.get(), NAME)));
         if (const auto known = values_.find(saved); known != values_.end()) return known->second;
-        Value* const value = find(telemetry::canonicalProcessGroupName(rows.readWideText(NAME)));
-        values_.emplace(saved, value);
-        return value;
+        std::string key(saved);
+        return values_.emplace(std::move(key), find(telemetry::canonicalProcessGroupName(rows.readWideText(NAME))))
+            .first->second;
     }
 
 private:
@@ -1038,34 +1048,59 @@ private:
             return std::hash<std::string_view>{}(name);
         }
     };
-    std::unordered_map<std::string, Value*, Hash, std::equal_to<>> values_;
+    std::unordered_map<std::string, Value, Hash, std::equal_to<>> values_;
+};
+
+/**
+ * A process group being ranked. Spellings that differ only in case beyond ASCII are one group but
+ * have different canonical names, so the answer picks one: that of the row with the most private
+ * bytes, the earliest when several have it. The choice means nothing, but clients have always seen it.
+ */
+struct RankingTotal {
+    ProcessGroupTotal total;
+    /** Null before the first row. */
+    const std::wstring* name{};
+    /** Of the row that gave `name`. */
+    std::int64_t privateBytes{};
+};
+
+/** A saved name's canonical name, and the group it counts toward. */
+struct RankedSpelling {
+    std::wstring name;
+    RankingTotal* group{};
 };
 
 }  // namespace
 
-std::vector<std::vector<ProcessGroupBucket>> SQLiteReader::readProcessGroupSeries(const BucketedRangeQuery& query,
+std::vector<ProcessGroupSeries> SQLiteReader::readProcessGroupSeries(const BucketedRangeQuery& query,
     const std::vector<std::wstring>& groups) const {
-    std::vector<std::vector<ProcessGroupBucket>> series(groups.size(), layOutBuckets<ProcessGroupBucket>(query));
+    std::vector<ProcessGroupSeries> series;
+    for (const std::wstring& group : groups) series.push_back({group, layOutBuckets<ProcessGroupBucket>(query)});
     // A database older than saved process groups never saved these.
     if (!hasTable(db_, "tick_process_groups")) return series;
     using BucketTotals = std::vector<ProcessGroupTotal>;
     ByProcessGroup<BucketTotals> totals;
+    // Each requested group's totals, in the order requested.
+    std::vector<const BucketTotals*> requestedTotals;
     for (const std::wstring& group : groups) {
-        totals.try_emplace(telemetry::canonicalProcessGroupName(group), static_cast<std::size_t>(query.bucketCount()));
+        requestedTotals.push_back(&totals.try_emplace(telemetry::canonicalProcessGroupName(group),
+            static_cast<std::size_t>(query.bucketCount())).first->second);
     }
     Statement rows(db_, groupRowsSql(db_, BUCKET_OF_TICK).c_str());
     bindBuckets(rows, query);
-    SavedGroupNames<BucketTotals> names;
+    // Null for a group nobody requested.
+    GroupValueBySavedName<BucketTotals*> totalsBySavedName;
     while (rows.stepRow()) {
-        BucketTotals* const group = names.findValue(rows, [&totals](const std::wstring& name) {
+        BucketTotals* const group = totalsBySavedName.findValue(rows, [&totals](const std::wstring& name) {
             const auto requested = totals.find(name);
             return requested == totals.end() ? nullptr : &requested->second;
         });
-        if (group != nullptr) group->at(static_cast<std::size_t>(sqlite3_column_int64(rows.get(), BUCKET))).addRow(rows);
+        if (group == nullptr) continue;
+        group->at(static_cast<std::size_t>(sqlite3_column_int64(rows.get(), GroupRowColumn::BUCKET))).addRow(rows);
     }
-    for (std::size_t index = 0; index < groups.size(); ++index) {
-        const BucketTotals& group = totals.at(telemetry::canonicalProcessGroupName(groups[index]));
-        std::ranges::transform(series[index], group, series[index].begin(),
+    for (std::size_t index = 0; index < series.size(); ++index) {
+        std::vector<ProcessGroupBucket>& buckets = series[index].buckets;
+        std::ranges::transform(buckets, *requestedTotals[index], buckets.begin(),
             [](ProcessGroupBucket bucket, const ProcessGroupTotal& total) {
                 bucket.statistics = total.summarize();
                 return bucket;
@@ -1081,12 +1116,21 @@ std::vector<RankedProcessGroup> SQLiteReader::readTopProcessGroups(const Process
     Statement rows(db_, groupRowsSql(db_, "0").c_str());
     rows.bind(":from", millis(query.from));
     rows.bind(":to", millis(query.to));
-    ByProcessGroup<ProcessGroupTotal> totals;
-    SavedGroupNames<ProcessGroupTotal> names;
+    ByProcessGroup<RankingTotal> totals;
+    GroupValueBySavedName<RankedSpelling> spellings;
     while (rows.stepRow()) {
-        names.findValue(rows, [&totals](const std::wstring& name) { return &totals[name]; })->addRow(rows);
+        const RankedSpelling& spelling = spellings.findValue(rows, [&totals](const std::wstring& name) {
+            return RankedSpelling{name, &totals[name]};
+        });
+        RankingTotal& group = *spelling.group;
+        group.total.addRow(rows);
+        const std::int64_t privateBytes = sqlite3_column_int64(rows.get(), GroupRowColumn::PRIVATE);
+        if (group.name == nullptr || privateBytes > group.privateBytes) {
+            group.name = &spelling.name;
+            group.privateBytes = privateBytes;
+        }
     }
-    for (const auto& [name, total] : totals) ranked.push_back({name, total.summarize()});
+    for (const auto& [firstName, group] : totals) ranked.push_back({*group.name, group.total.summarize()});
     const auto average = [metric = query.metric](const RankedProcessGroup& group) -> std::optional<double> {
         const ProcessGroupStatistics& statistics = group.statistics;
         if (metric == ProcessGroupMetric::Memory) return statistics.workingSetBytes->average;

@@ -2661,10 +2661,14 @@ TEST_F(MonitoringTest, ProcessGroupSeriesAnswersSeveralGroupsFromOneRequestInThe
 TEST_F(MonitoringTest, ProcessGroupQueriesTreatNamesThatDifferOnlyInCaseBeyondAsciiAsOneGroup) {
     const auto database = directory / "sentinel.db";
     saveGroupTicks(database, {
-        {0, {{L"\u00c9diteur.exe", 10, 100, 10, 1, 1}}},
-        {1'000, {{L"\u00e9diteur.exe", 30, 300, 30, 1, 1}}},
+        // Saved out of time order, as after the clock is set back.
+        {1'000, {{L"\u00e9diteur.exe", 10, 100, 30, 1, 1}}},
+        {0, {{L"\u00c9diteur.exe", 30, 300, 10, 1, 1}}},
         // An accent is never ignored: another group.
-        {2'000, {{L"editeur.exe", 5, 500, 50, 1, 1}}}});
+        {2'000, {{L"editeur.exe", 5, 50, 50, 1, 1}}},
+        {3'000, {{L"\u00c9diteur.exe", 20, 200, 30, 1, 1}}},
+        {4'000, {{L"\u00c9diteur.exe", 20, 200, 40, 1, 1}, {L"\u00e9diteur.exe", 20, 200, 40, 1, 1}}},
+        {5'000, {{L"\u00e9diteur.exe", 20, 200, 50, 1, 1}, {L"\u00c9diteur.exe", 20, 200, 20, 1, 1}}}});
     Monitor monitor({}, directory / "diagnostics.log", inputs());
     const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
     MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
@@ -2690,6 +2694,20 @@ TEST_F(MonitoringTest, ProcessGroupQueriesTreatNamesThatDifferOnlyInCaseBeyondAs
     EXPECT_EQ(top.result->at("groups").at(0).at("tickCount"), 2);
     EXPECT_EQ(top.result->at("groups").at(0).at("cpuUsagePercent").at("avg"), 20.0);
     EXPECT_EQ(top.result->at("groups").at(1).at("name"), "editeur.exe");
+
+    // A ranked group is spelled as in its row with the most private bytes, the earliest when several have it.
+    const std::string upper = "\xC3\x89" "diteur.exe";
+    const std::string lower = "\xC3\xA9" "diteur.exe";
+    for (const char* metric : {"Cpu", "Memory"}) {
+        std::vector<std::string> names;
+        for (int to = 1'000; to <= 6'000; to += 1'000) {
+            const Response ranked = client.request("topProcessGroups",
+                {{"from", 0}, {"to", to}, {"metric", metric}, {"limit", 1}});
+            ASSERT_TRUE(ranked.result) << ranked.raw;
+            names.push_back(ranked.result->at("groups").at(0).at("name"));
+        }
+        EXPECT_EQ(names, (std::vector<std::string>{upper, lower, lower, lower, upper, lower})) << metric;
+    }
 }
 
 TEST_F(MonitoringTest, ProcessGroupQueriesTakeLowestCoverageFromTheSmallestMeasuredShareOfMembers) {
@@ -2730,11 +2748,12 @@ TEST_F(MonitoringTest, ProcessGroupQueriesTakeLowestCoverageFromTheSmallestMeasu
 
 TEST_F(MonitoringTest, TopProcessGroupsBreaksTiesByNameIgnoringCaseAndRanksNeverMeasuredGroupsLastByCpu) {
     const auto database = directory / "sentinel.db";
-    // beta.exe and Cursor average exactly the same CPU, over different numbers of ticks.
+    // beta.exe and Cursor average exactly the same CPU, over different numbers of ticks: sums of 0.5
+    // are exact, so only their names can order them.
     std::vector<SavedGroupTick> ticks;
     for (int index = 0; index < 10; ++index) {
-        ticks.push_back({index * 1'000, {{L"Cursor", 0.1, 100, 10, 1, 1}}});
-        if (index < 6) ticks.back().groups.push_back({L"beta.exe", 0.1, 100, 10, 1, 1});
+        ticks.push_back({index * 1'000, {{L"Cursor", 0.5, 100, 10, 1, 1}}});
+        if (index < 6) ticks.back().groups.push_back({L"beta.exe", 0.5, 100, 10, 1, 1});
     }
     ticks.front().groups.push_back({L"zeta.exe", 0.0, 900, 90, 1, 1});
     ticks.front().groups.push_back({L"WSL", std::nullopt, 999, 90, 1, 0});

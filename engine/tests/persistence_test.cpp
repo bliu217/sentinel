@@ -544,11 +544,12 @@ TEST(SQLiteReader, ReadsAnUnmigratedDatabaseWithoutChangingIt) {
         // Summarised, the group keeps its statistics and its coverage reads as unknown.
         const auto series = reader.readProcessGroupSeries({at(12), at(13), std::chrono::seconds(1)}, {L"cursor"});
         ASSERT_EQ(series.size(), 1u);
-        ASSERT_EQ(series[0].size(), 1u);
-        EXPECT_EQ(series[0][0].statistics.tickCount, 1);
-        ASSERT_TRUE(series[0][0].statistics.cpuUsagePercent);
-        EXPECT_EQ(series[0][0].statistics.cpuUsagePercent->average, 38.0);
-        EXPECT_FALSE(series[0][0].statistics.lowestCoverage);
+        EXPECT_EQ(series[0].name, L"cursor");
+        ASSERT_EQ(series[0].buckets.size(), 1u);
+        EXPECT_EQ(series[0].buckets[0].statistics.tickCount, 1);
+        ASSERT_TRUE(series[0].buckets[0].statistics.cpuUsagePercent);
+        EXPECT_EQ(series[0].buckets[0].statistics.cpuUsagePercent->average, 38.0);
+        EXPECT_FALSE(series[0].buckets[0].statistics.lowestCoverage);
         const auto top = reader.readTopProcessGroups({at(12), at(13), sentinel::storage::ProcessGroupMetric::Cpu, 5});
         ASSERT_EQ(top.size(), 1u);
         EXPECT_EQ(top[0].name, L"Cursor");
@@ -577,7 +578,7 @@ TEST(SQLiteReader, AnswersProcessGroupQueriesWithEmptyBucketsAndNoRankingFromADa
     const sentinel::storage::SQLiteReader reader(database);
     const auto series = reader.readProcessGroupSeries({at(12), at(15), std::chrono::seconds(2)}, {L"cursor", L"WSL"});
     ASSERT_EQ(series.size(), 2u);
-    for (const auto& buckets : series) {
+    for (const auto& [name, buckets] : series) {
         ASSERT_EQ(buckets.size(), 2u);
         EXPECT_EQ(buckets[0].start, at(12));
         EXPECT_EQ(buckets[0].end, at(14));

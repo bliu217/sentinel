@@ -153,6 +153,13 @@ struct ProcessGroupBucket {
     ProcessGroupStatistics statistics;
 };
 
+/** One requested process group's buckets, in time order. */
+struct ProcessGroupSeries {
+    /** The group as the request named it. */
+    std::wstring name;
+    std::vector<ProcessGroupBucket> buckets;
+};
+
 enum class ProcessGroupMetric { Cpu, Memory };
 
 /**
@@ -316,12 +323,12 @@ public:
     /** Every bucket of the range in time order, those without ticks included; the caller bounds `bucketCount`. */
     [[nodiscard]] std::vector<SystemBucket> readSystemSeries(const BucketedRangeQuery& query) const;
     /**
-     * Each of `groups`' buckets, in the order named and laid out as `readSystemSeries` lays them
+     * The series of each of `groups`, in the order named and laid out as `readSystemSeries` lays them
      * out, from one read of the range however many groups are named. A group is any name of it,
      * its canonical name or a known executable alias, in any case; rows saved under any of those
      * names are the group's.
      */
-    [[nodiscard]] std::vector<std::vector<ProcessGroupBucket>> readProcessGroupSeries(
+    [[nodiscard]] std::vector<ProcessGroupSeries> readProcessGroupSeries(
         const BucketedRangeQuery& query, const std::vector<std::wstring>& groups) const;
     /**
      * The highest-ranked process groups of the range, ties broken by name. Rows saved under any
