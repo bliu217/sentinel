@@ -96,6 +96,11 @@ public:
      * `RequestError` when it refuses, such as `UnknownMethod` from an owner older than this method.
      */
     [[nodiscard]] StopOutcome stopOwner(std::chrono::milliseconds timeout) const;
+    /**
+     * Whether the owner answering `status` is the process `processId`, rather than another owner
+     * that already served the channel. False when none answers or it refuses.
+     */
+    [[nodiscard]] bool isOwnerAnswering(unsigned long processId) const;
 private:
     std::wstring channel_;
 };

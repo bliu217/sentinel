@@ -1,0 +1,143 @@
+#include "background_owner.h"
+
+#include "sentinel/monitoring/client.h"
+
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <filesystem>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+#include <windows.h>
+
+namespace sentinel::cli {
+namespace {
+
+// How long a new owner may take to answer before the command reports a failure.
+constexpr std::chrono::seconds ANSWER_WAIT{10};
+constexpr DWORD POLL_MILLISECONDS = 20;
+
+struct HandleCloser {
+    void operator()(HANDLE handle) const noexcept { CloseHandle(handle); }
+};
+using Handle = std::unique_ptr<void, HandleCloser>;
+
+[[nodiscard]] std::runtime_error windowsError(const std::string& action, DWORD error) {
+    return std::runtime_error(action + ": " + std::system_category().message(static_cast<int>(error)));
+}
+
+[[nodiscard]] std::filesystem::path backgroundExecutable() {
+    std::wstring path(32768, L'\0');
+    const DWORD size = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (size == 0 || size == path.size()) throw std::runtime_error("Cannot locate the Sentinel executable");
+    path.resize(size);
+    return std::filesystem::path(path).replace_filename(L"sentinel-background.exe");
+}
+
+/** A startup attribute that lets a new process inherit one handle and no other. */
+class InheritOnly {
+public:
+    explicit InheritOnly(HANDLE handle) : handle_(handle) {
+        SIZE_T size{};
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+        buffer_.resize(size);
+        if (!InitializeProcThreadAttributeList(get(), 1, 0, &size)) {
+            throw windowsError("Cannot prepare the background owner", GetLastError());
+        }
+        if (!UpdateProcThreadAttribute(get(), 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handle_, sizeof(handle_),
+                nullptr, nullptr)) {
+            const DWORD error = GetLastError();
+            DeleteProcThreadAttributeList(get());
+            throw windowsError("Cannot prepare the background owner", error);
+        }
+    }
+    ~InheritOnly() { DeleteProcThreadAttributeList(get()); }
+    InheritOnly(const InheritOnly&) = delete;
+    InheritOnly& operator=(const InheritOnly&) = delete;
+    [[nodiscard]] LPPROC_THREAD_ATTRIBUTE_LIST get() noexcept {
+        return reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buffer_.data());
+    }
+private:
+    HANDLE handle_;
+    std::vector<std::byte> buffer_;
+};
+
+/** A `sentinel-background.exe` this process launched, and the pipe on which it says why it failed. */
+class BackgroundProcess {
+public:
+    explicit BackgroundProcess(const std::filesystem::path& executable) {
+        SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+        HANDLE read{};
+        HANDLE write{};
+        if (!CreatePipe(&read, &write, &inheritable, 0)) {
+            throw windowsError("Cannot prepare the background owner", GetLastError());
+        }
+        failure_ = Handle(read);
+        const Handle childError(write);
+        // Only its standard error: the caller's other handles, such as redirected output, stay the caller's.
+        InheritOnly inherited(childError.get());
+        STARTUPINFOEXW startup{};
+        startup.StartupInfo.cb = sizeof(startup);
+        // It shows no window, so Windows must not show a busy cursor while waiting for one.
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_FORCEOFFFEEDBACK;
+        startup.StartupInfo.hStdError = childError.get();
+        startup.lpAttributeList = inherited.get();
+        std::wstring command = L"\"" + executable.wstring() + L"\"";
+        PROCESS_INFORMATION started{};
+        // Its own folder as the current directory, so it does not keep the terminal's folder in use.
+        if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT,
+                nullptr, executable.parent_path().c_str(), &startup.StartupInfo, &started)) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+                throw std::runtime_error("sentinel-background.exe is missing; it must be in the same folder as this executable");
+            }
+            throw windowsError("Cannot start sentinel-background.exe", error);
+        }
+        CloseHandle(started.hThread);
+        process_ = Handle(started.hProcess);
+        id_ = started.dwProcessId;
+    }
+    [[nodiscard]] DWORD getId() const noexcept { return id_; }
+    [[nodiscard]] bool waitForExit(DWORD milliseconds) const {
+        return WaitForSingleObject(process_.get(), milliseconds) == WAIT_OBJECT_0;
+    }
+    /** Why it failed, once it has exited: what it printed, or else its exit code. */
+    [[nodiscard]] std::string readFailure() const {
+        std::string text;
+        std::array<char, 512> chunk;
+        DWORD size{};
+        while (ReadFile(failure_.get(), chunk.data(), static_cast<DWORD>(chunk.size()), &size, nullptr) && size > 0) {
+            text.append(chunk.data(), size);
+        }
+        text.erase(text.find_last_not_of("\r\n") + 1);
+        if (!text.empty()) return text;
+        DWORD code{};
+        GetExitCodeProcess(process_.get(), &code);
+        return "The background monitoring owner ended while starting, with exit code " + std::to_string(code);
+    }
+private:
+    Handle failure_;
+    Handle process_;
+    DWORD id_{};
+};
+
+}  // namespace
+
+void startBackgroundOwner(const std::wstring& channel) {
+    const BackgroundProcess owner(backgroundExecutable());
+    const monitoring::MonitoringClient client(channel);
+    const auto deadline = std::chrono::steady_clock::now() + ANSWER_WAIT;
+    while (std::chrono::steady_clock::now() < deadline) {
+        // Another owner may be the one answering, while the new one is about to be refused.
+        if (client.isOwnerAnswering(owner.getId())) return;
+        if (owner.waitForExit(POLL_MILLISECONDS)) throw std::runtime_error(owner.readFailure());
+    }
+    throw std::runtime_error("The background monitoring owner did not answer");
+}
+
+}  // namespace sentinel::cli

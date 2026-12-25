@@ -1889,7 +1889,8 @@ TEST_F(MonitoringTest, AnomaliesQueryOnALockedDatabaseTimesOutWithinItsLimitNotT
 
 /** Run `sentinel_test_cli` with `arguments`, returning its exit code and everything it printed to stdout. */
 [[nodiscard]] std::pair<DWORD, std::string> runCliPrinting(const std::wstring& arguments,
-    const std::filesystem::path& output) {
+    const std::filesystem::path& output,
+    const std::filesystem::path& executable = executableDirectory() / "sentinel_test_cli.exe") {
     SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
     const HANDLE file = CreateFileW(output.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inheritable, CREATE_ALWAYS,
         FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -1899,7 +1900,7 @@ TEST_F(MonitoringTest, AnomaliesQueryOnALockedDatabaseTimesOutWithinItsLimitNotT
     startup.dwFlags = STARTF_USESTDHANDLES;
     startup.hStdOutput = file;
     startup.hStdError = file;
-    std::wstring command = quote(executableDirectory() / "sentinel_test_cli.exe") + L" " + arguments;
+    std::wstring command = quote(executable) + L" " + arguments;
     PROCESS_INFORMATION process{};
     const BOOL started = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
         nullptr, nullptr, &startup, &process);
@@ -4230,6 +4231,145 @@ TEST_F(CliStopTest, OwnerStillStopsOnCtrlCAndCtrlBreakAndRejectsADuplicate) {
     const auto next = startOwner();
     EXPECT_EQ(gapCauses(), (std::vector<std::string>{"OwnerStopped", "OwnerStopped"}));
     EXPECT_EQ(cli(L"stop").first, 0u);
+}
+
+/**
+ * An owner that `sentinel start --background` left running, found through its endpoint because no
+ * test process is its parent. It is ended with the test if nothing stopped it before.
+ */
+class BackgroundOwner {
+public:
+    explicit BackgroundOwner(const std::wstring& channel) {
+        const std::wstring name = L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel;
+        const HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (pipe == INVALID_HANDLE_VALUE) throw std::runtime_error("No background owner serves the test's channel");
+        GetNamedPipeServerProcessId(pipe, &id_);
+        process_ = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, FALSE, id_);
+        CloseHandle(pipe);
+        if (process_ == nullptr) throw std::runtime_error("Cannot open the background owner");
+    }
+    ~BackgroundOwner() {
+        if (!hasExited()) kill();
+        CloseHandle(process_);
+    }
+    BackgroundOwner(const BackgroundOwner&) = delete;
+    BackgroundOwner& operator=(const BackgroundOwner&) = delete;
+    [[nodiscard]] DWORD getId() const noexcept { return id_; }
+    [[nodiscard]] bool hasExited() const { return WaitForSingleObject(process_, 0) == WAIT_OBJECT_0; }
+    [[nodiscard]] bool waitForExit() const { return WaitForSingleObject(process_, 5000) == WAIT_OBJECT_0; }
+    void kill() const {
+        TerminateProcess(process_, 99);
+        WaitForSingleObject(process_, 5000);
+    }
+    [[nodiscard]] std::filesystem::path executable() const {
+        std::wstring path(32768, L'\0');
+        DWORD size = static_cast<DWORD>(path.size());
+        if (!QueryFullProcessImageNameW(process_, 0, path.data(), &size)) return {};
+        path.resize(size);
+        return path;
+    }
+    /** Its top-level windows, visible or not. */
+    [[nodiscard]] std::vector<HWND> windows() const {
+        struct Search { DWORD id; std::vector<HWND> found; } search{id_, {}};
+        EnumWindows([](HWND window, LPARAM parameter) -> BOOL {
+            auto& target = *reinterpret_cast<Search*>(parameter);
+            DWORD owner{};
+            GetWindowThreadProcessId(window, &owner);
+            if (owner == target.id) target.found.push_back(window);
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&search));
+        return search.found;
+    }
+private:
+    DWORD id_{};
+    HANDLE process_{};
+};
+
+/**
+ * The production CLI and background entry points, installed side by side in a folder of this test's
+ * own as `sentinel.exe` and `sentinel-background.exe`, on its own channel and data directory.
+ */
+class BackgroundOwnerTest : public CliStopTest {
+protected:
+    // A space and a letter beyond ASCII, as an install folder under a user's name can have.
+    const std::filesystem::path installation = directory / L"Sentinel \u00e9";
+    const std::filesystem::path backgroundExecutable = installation / "sentinel-background.exe";
+
+    void SetUp() override {
+        CliStopTest::SetUp();
+        std::filesystem::create_directories(installation);
+        std::filesystem::copy_file(executableDirectory() / "sentinel_test_cli.exe", installation / "sentinel.exe");
+        std::filesystem::copy_file(executableDirectory() / "sentinel_test_background.exe", backgroundExecutable);
+    }
+    void TearDown() override {
+        // Stop an owner that a failed test left without a `BackgroundOwner`.
+        try { static_cast<void>(MonitoringClient(channel).stopOwner(5s)); } catch (const std::exception&) {}
+        CliStopTest::TearDown();
+    }
+    [[nodiscard]] std::pair<DWORD, std::string> installedCli(const std::wstring& arguments) const {
+        return runCliPrinting(arguments, directory / "installed-output.txt", installation / "sentinel.exe");
+    }
+};
+
+TEST_F(BackgroundOwnerTest, StartReturnsOnceAnOwnerWithNoWindowAnswersAndStopStopsIt) {
+    const auto [code, printed] = installedCli(L"start --background");
+
+    ASSERT_EQ(code, 0u) << printed;
+    EXPECT_NE(printed.find("started in the background"), std::string::npos) << printed;
+    // Read once, without retrying: the command has already seen the owner answer.
+    EXPECT_NO_THROW(static_cast<void>(MonitoringClient(channel).read()));
+    const BackgroundOwner owner(channel);
+    EXPECT_TRUE(std::filesystem::equivalent(owner.executable(), backgroundExecutable)) << owner.executable();
+    for (const HWND window : owner.windows()) EXPECT_FALSE(IsWindowVisible(window));
+    // Holding on to the caller's output would leave a script that reads it to the end waiting.
+    EXPECT_TRUE(std::filesystem::remove(directory / "installed-output.txt"));
+
+    const auto [stopCode, stopPrinted] = installedCli(L"stop");
+    EXPECT_EQ(stopCode, 0u) << stopPrinted;
+    EXPECT_TRUE(owner.hasExited());
+}
+
+TEST_F(BackgroundOwnerTest, StartSaysAnOwnerIsAlreadyRunningAndFailsLeavingItRunning) {
+    ASSERT_EQ(installedCli(L"start --background").first, 0u);
+    const BackgroundOwner owner(channel);
+
+    for (const std::wstring& duplicate : {std::wstring(L"start --background"), std::wstring(L"start")}) {
+        const auto [code, printed] = installedCli(duplicate);
+        EXPECT_EQ(code, 1u) << printed;
+        EXPECT_NE(printed.find("already running"), std::string::npos) << printed;
+    }
+
+    EXPECT_FALSE(owner.hasExited());
+    EXPECT_EQ(installedCli(L"stop").first, 0u);
+    const auto foreground = startOwner();
+    const auto [code, printed] = installedCli(L"start --background");
+    EXPECT_EQ(code, 1u) << printed;
+    EXPECT_NE(printed.find("already running"), std::string::npos) << printed;
+    EXPECT_EQ(installedCli(L"stop").first, 0u);
+}
+
+TEST_F(BackgroundOwnerTest, StartNamesAMissingOrUnusableExecutableAndFails) {
+    std::filesystem::remove(backgroundExecutable);
+    const auto [missingCode, missing] = installedCli(L"start --background");
+    EXPECT_EQ(missingCode, 1u) << missing;
+    EXPECT_NE(missing.find("sentinel-background.exe is missing"), std::string::npos) << missing;
+
+    std::ofstream(backgroundExecutable) << "not a program";
+    const auto [unusableCode, unusable] = installedCli(L"start --background");
+    EXPECT_EQ(unusableCode, 1u) << unusable;
+    EXPECT_NE(unusable.find("Cannot start sentinel-background.exe: "), std::string::npos) << unusable;
+}
+
+TEST_F(BackgroundOwnerTest, StartReportsWhyTheOwnerCouldNotStartAndFails) {
+    // A file where the data directory belongs, so the owner cannot create it.
+    std::ofstream(directory / "occupied") << "a file";
+    const SharedCliDataDirectory occupied(directory / "occupied");
+
+    const auto [code, printed] = installedCli(L"start --background");
+
+    EXPECT_EQ(code, 1u) << printed;
+    EXPECT_NE(printed.find("occupied"), std::string::npos) << printed;
+    EXPECT_THROW(static_cast<void>(MonitoringClient(channel).read()), ConnectionError);
 }
 
 TEST_F(MonitoringTest, StopGivesUpAtItsDeadlineWhetherTheOwnerIsBusyOrNeverAnswers) {

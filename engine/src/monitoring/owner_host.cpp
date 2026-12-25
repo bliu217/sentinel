@@ -11,6 +11,8 @@
 namespace sentinel::monitoring {
 
 void runOwner(const MonitoringConfig& config, const std::wstring& channel, HANDLE stopRequested) {
+    // Before the endpoint exists, so an owner that answers a client has not yet to fail on this.
+    std::filesystem::create_directories(paths::localDataDirectory());
     Monitor monitor(config, paths::databasePath(), paths::localDataDirectory() / "diagnostics.log");
     // History is answered on its own read-only connections, never the monitor's (ADR 0003).
     const HistoryQueries history(paths::databasePath(), [&monitor] { return monitor.state(); }, config.sampleInterval);
@@ -19,7 +21,6 @@ void runOwner(const MonitoringConfig& config, const std::wstring& channel, HANDL
         [stopRequested] { SetEvent(stopRequested); });
     // The endpoint goes before the history connections, the database, and the process do.
     const detail::ClosingNotice notice(channel);
-    std::filesystem::create_directories(paths::localDataDirectory());
     std::jthread worker([&monitor](std::stop_token stop) { monitor.run(stop); });
     WaitForSingleObject(stopRequested, INFINITE);
     worker.request_stop();

@@ -1,3 +1,4 @@
+#include "background_owner.h"
 #include "channel.h"
 #include "sentinel/monitoring/client.h"
 #include "sentinel/monitoring/owner_host.h"
@@ -195,6 +196,11 @@ void printUsage() {
 }
 
 [[nodiscard]] int startCommand(int argc, char* argv[]) {
+    if (argc == 3 && std::string_view(argv[2]) == "--background") {
+        sentinel::cli::startBackgroundOwner(sentinel::cli::monitoringChannel());
+        std::cout << "Sentinel monitoring owner started in the background\n";
+        return 0;
+    }
     sentinel::MonitoringConfig config;
     if (argc != 2) {
         if (argc != 4 || std::string_view(argv[2]) != "--max-db-size-mib") {
