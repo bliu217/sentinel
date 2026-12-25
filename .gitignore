@@ -4,3 +4,5 @@
 /out/
 /.vs/
 /CMakeUserPresets.json
+/.claude/worktrees/
+/.claude/settings.local.json
