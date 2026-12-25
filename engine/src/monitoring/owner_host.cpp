@@ -22,7 +22,7 @@ MonitoringConfig configWithDatabaseSizeCap(const std::string& mebibytes) {
 }
 
 void runOwner(const MonitoringConfig& config, const std::wstring& channel, HANDLE stopRequested) {
-    // Before the endpoint exists, so an owner that answers a client has not yet to fail on this.
+    // Before the endpoint exists, so that an owner which cannot do this never answers a client first.
     std::filesystem::create_directories(paths::localDataDirectory());
     Monitor monitor(config, paths::databasePath(), paths::localDataDirectory() / "diagnostics.log");
     // History is answered on its own read-only connections, never the monitor's (ADR 0003).

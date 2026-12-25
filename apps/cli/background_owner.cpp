@@ -89,10 +89,16 @@ public:
         startup.lpAttributeList = inherited.get();
         std::wstring command = L"\"" + executable.wstring() + L"\" " + arguments;
         PROCESS_INFORMATION started{};
-        // Its own folder as the current directory, so it does not keep the terminal's folder in use.
-        if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT,
-                nullptr, executable.parent_path().c_str(), &startup.StartupInfo, &started)) {
-            const DWORD error = GetLastError();
+        const auto create = [&](DWORD flags) {
+            // Its own folder as the current directory, so it does not keep the terminal's folder in use.
+            return CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
+                flags | EXTENDED_STARTUPINFO_PRESENT, nullptr, executable.parent_path().c_str(),
+                &startup.StartupInfo, &started) ? ERROR_SUCCESS : GetLastError();
+        };
+        // Leave a job that would end the owner along with its terminal, unless the job forbids it.
+        DWORD error = create(CREATE_BREAKAWAY_FROM_JOB);
+        if (error == ERROR_ACCESS_DENIED) error = create(0);
+        if (error != ERROR_SUCCESS) {
             if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
                 throw std::runtime_error("sentinel-background.exe is missing; it must be in the same folder as this executable");
             }
@@ -138,7 +144,8 @@ void startBackgroundOwner(const MonitoringConfig& config, const std::wstring& ch
         if (client.isOwnerAnswering(owner.getId())) return;
         if (owner.waitForExit(POLL_MILLISECONDS)) throw std::runtime_error(owner.readFailure());
     }
-    throw std::runtime_error("The background monitoring owner did not answer");
+    throw std::runtime_error("The background monitoring owner has not answered after " +
+        std::to_string(ANSWER_WAIT.count()) + " seconds; it may still start, so check `sentinel status`");
 }
 
 }  // namespace sentinel::cli
