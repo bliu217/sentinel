@@ -4185,7 +4185,8 @@ TEST_F(CliStopTest, StopWaitsForAnOwnerThatNoLongerAnswersButHasNotExited) {
         EXPECT_TRUE(owner->hasExited());
         return result;
     });
-    EXPECT_EQ(stop.wait_for(500ms), std::future_status::timeout);
+    // Long enough for the command to have started and found the owner, also on a busy machine.
+    EXPECT_EQ(stop.wait_for(2s), std::future_status::timeout);
     EXPECT_FALSE(owner->hasExited());
     gate.open();
 
