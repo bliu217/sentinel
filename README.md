@@ -148,9 +148,9 @@ owner is rejected, and closing a status client does not stop monitoring.
 `sentinel start --background` runs the `sentinel-background.exe` beside `sentinel.exe`, with no
 window and independent of the terminal. It succeeds only once the new owner answers `status`. It
 prints the reason and exits with 1 when an owner is already running, `sentinel-background.exe` is
-missing, the owner cannot start, or the owner has not answered after 10 seconds. In that last case the owner is left
-alone and may still start. A few terminals and tools end everything started from them and allow no
-exception; an owner started there ends with them.
+missing, the owner cannot start, or the owner has not answered after 10 seconds. In that last case
+the owner is left alone and may still start. A few terminals and tools end everything started from
+them and allow no exception; an owner started there ends with them.
 
 `sentinel start` runs the owner in the terminal instead, until it is stopped or the terminal
 closes. Both accept `--max-db-size-mib`.
