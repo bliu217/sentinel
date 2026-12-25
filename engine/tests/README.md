@@ -74,6 +74,7 @@ share one data directory: `archive add` runs repeatedly beside a real CLI owner,
 stays Operating with no persistence diagnostics, and `archive` with no owner leaves the
 database byte-for-byte unchanged. Hourly retention is verified through the production
 SQLite engine with controlled clocks, without restarting the owner.
+The existing process collector smoke check remains enabled.
 
 `sentinel stop` is exercised through the production CLI entry point as separate processes
 (`CliStopTest`), always on the test's own channel and data directory, so these tests are not
@@ -88,7 +89,6 @@ owner between giving up its endpoint and exiting: `stop` waits for that process,
 owner already runs, and reports it when time runs out. It also waits for a killed owner that
 Windows is still ending. One deadline covers a busy endpoint and one
 that never answers. Sign-out is not driven by a test.
-The existing process collector smoke check remains enabled.
 
 The `anomalies` history query is exercised the same way, against an owner reading a real
 temporary SQLite database: the half-open occurrence range with captured process groups

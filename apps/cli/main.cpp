@@ -67,7 +67,7 @@ public:
     }
     ConsoleStopHandler(const ConsoleStopHandler&) = delete;
     ConsoleStopHandler& operator=(const ConsoleStopHandler&) = delete;
-    /** Set once a console event asks the owner to stop. */
+    /** Set once a console event or, through `runOwner`, a client's `stop` asks the owner to stop. */
     [[nodiscard]] HANDLE stopRequested() const noexcept { return g_stopRequested; }
 };
 
