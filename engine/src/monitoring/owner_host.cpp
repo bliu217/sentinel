@@ -1,5 +1,6 @@
 #include "sentinel/monitoring/owner_host.h"
 
+#include "closing_notice.h"
 #include "sentinel/monitoring/client.h"
 #include "sentinel/monitoring/history.h"
 #include "sentinel/paths.h"
@@ -16,6 +17,8 @@ void runOwner(const MonitoringConfig& config, const std::wstring& channel, HANDL
     MonitoringOwner owner([&monitor] { return monitor.read(); }, channel,
         [&history](const std::string& method, const nlohmann::json& params) { return history.answer(method, params); },
         [stopRequested] { SetEvent(stopRequested); });
+    // The endpoint goes before the history connections, the database, and the process do.
+    const detail::ClosingNotice notice(channel);
     std::filesystem::create_directories(paths::localDataDirectory());
     std::jthread worker([&monitor](std::stop_token stop) { monitor.run(stop); });
     WaitForSingleObject(stopRequested, INFINITE);

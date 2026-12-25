@@ -63,6 +63,8 @@ public:
     ChildProcess& operator=(const ChildProcess&) = delete;
     [[nodiscard]] DWORD getId() const noexcept { return process_.dwProcessId; }
     [[nodiscard]] bool hasExited() const { return WaitForSingleObject(process_.hProcess, 0) == WAIT_OBJECT_0; }
+    /** Begin ending the process by force, without waiting for it to exit. */
+    void kill() const { TerminateProcess(process_.hProcess, 99); }
     [[nodiscard]] DWORD wait() const {
         if (WaitForSingleObject(process_.hProcess, 5000) != WAIT_OBJECT_0) throw std::runtime_error("Test child timed out");
         DWORD code{};
@@ -4006,6 +4008,22 @@ protected:
         ADD_FAILURE() << "The owner never became ready";
         return owner;
     }
+    /** Send an owner Ctrl+C, or Ctrl+Break, in its own console. */
+    static void interruptOwner(const ChildProcess& owner, const std::wstring& interruption = L"--interrupt") {
+        const ChildProcess interrupt(quote(executableDirectory() / "sentinel_test_owner.exe") + L" " + interruption +
+            L" " + std::to_wstring(owner.getId()));
+        EXPECT_EQ(interrupt.wait(), 0u);
+    }
+    /** Wait until no owner answers on the channel. */
+    [[nodiscard]] bool waitUntilUnreachable() const {
+        const std::wstring name = L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel;
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (!WaitNamedPipeW(name.c_str(), 1) && GetLastError() == ERROR_FILE_NOT_FOUND) return true;
+            std::this_thread::yield();
+        }
+        return false;
+    }
     /** The causes of every recorded gap, oldest first, as the running owner answers them. */
     [[nodiscard]] std::vector<std::string> gapCauses() const {
         const std::int64_t utcNow = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -4114,8 +4132,10 @@ TEST_F(CliStopTest, SeveralStopsAtOnceAllSucceedOnceTheOwnerHasExited) {
     for (int round = 0; round < 5; ++round) {
         const auto owner = startOwner();
         std::vector<std::future<std::pair<DWORD, std::string>>> stops;
-        for (int index = 0; index < 6; ++index) stops.push_back(std::async(std::launch::async, [this, index] {
-            return runCliPrinting(L"stop", directory / ("stop-" + std::to_string(index) + ".txt"));
+        for (int index = 0; index < 6; ++index) stops.push_back(std::async(std::launch::async, [&, index] {
+            auto result = runCliPrinting(L"stop", directory / ("stop-" + std::to_string(index) + ".txt"));
+            EXPECT_TRUE(owner->hasExited()) << "stop returned first, printing: " << result.second;
+            return result;
         }));
         for (auto& stop : stops) {
             const auto [code, printed] = stop.get();
@@ -4125,15 +4145,86 @@ TEST_F(CliStopTest, SeveralStopsAtOnceAllSucceedOnceTheOwnerHasExited) {
     }
 }
 
+/** Owners started while this lives finish closing, but do not exit until it opens. */
+class ExitGate {
+public:
+    explicit ExitGate(const std::wstring& channel)
+        : event_(CreateEventW(nullptr, TRUE, FALSE, (L"Local\\sentinel-exit-gate-" + channel).c_str())) {
+        SetEnvironmentVariableW(L"SENTINEL_TEST_EXIT_GATE", (L"Local\\sentinel-exit-gate-" + channel).c_str());
+    }
+    ~ExitGate() { open(); stopApplying(); CloseHandle(event_); }
+    ExitGate(const ExitGate&) = delete;
+    ExitGate& operator=(const ExitGate&) = delete;
+    void open() const { SetEvent(event_); }
+    /** Leave processes started from now on, such as `sentinel stop`, to exit freely. */
+    void stopApplying() const { SetEnvironmentVariableW(L"SENTINEL_TEST_EXIT_GATE", nullptr); }
+private:
+    HANDLE event_;
+};
+
+TEST_F(CliStopTest, StopWaitsForAnOwnerThatNoLongerAnswersButHasNotExited) {
+    const ExitGate gate(channel);
+    const auto owner = startOwner();
+    gate.stopApplying();
+    interruptOwner(*owner);
+    ASSERT_TRUE(waitUntilUnreachable());
+
+    EXPECT_EQ(MonitoringClient(channel).stopOwner(300ms), StopOutcome::StillRunning);
+    auto stop = std::async(std::launch::async, [&] {
+        auto result = cli(L"stop");
+        EXPECT_TRUE(owner->hasExited());
+        return result;
+    });
+    EXPECT_EQ(stop.wait_for(500ms), std::future_status::timeout);
+    EXPECT_FALSE(owner->hasExited());
+    gate.open();
+
+    const auto [code, printed] = stop.get();
+    EXPECT_EQ(code, 0u) << printed;
+    EXPECT_NE(printed.find("stopped"), std::string::npos) << printed;
+    EXPECT_EQ(MonitoringClient(channel).stopOwner(300ms), StopOutcome::NotRunning);
+}
+
+TEST_F(CliStopTest, StopOfAnOwnerStartedWhileAnEarlierOneClosesWaitsForBoth) {
+    const ExitGate gate(channel);
+    const auto earlier = startOwner();
+    gate.stopApplying();
+    interruptOwner(*earlier);
+    ASSERT_TRUE(waitUntilUnreachable());
+    const auto next = startOwner();
+
+    auto stop = std::async(std::launch::async, [&] {
+        auto result = cli(L"stop");
+        EXPECT_TRUE(earlier->hasExited());
+        EXPECT_TRUE(next->hasExited());
+        return result;
+    });
+    EXPECT_EQ(next->wait(), 0u);
+    EXPECT_EQ(stop.wait_for(300ms), std::future_status::timeout);
+    gate.open();
+
+    const auto [code, printed] = stop.get();
+    EXPECT_EQ(code, 0u) << printed;
+}
+
+TEST_F(CliStopTest, StopWaitsForAProcessWindowsIsEndingAfterItsEndpointHasGone) {
+    // An owner that is killed says nothing first, so only the state of its process shows it is still there.
+    for (int round = 0; round < 10; ++round) {
+        const auto owner = startOwner();
+        owner->kill();
+        ASSERT_TRUE(waitUntilUnreachable());
+        EXPECT_EQ(MonitoringClient(channel).stopOwner(5s), StopOutcome::NotRunning);
+        EXPECT_TRUE(owner->hasExited());
+    }
+}
+
 TEST_F(CliStopTest, OwnerStillStopsOnCtrlCAndCtrlBreakAndRejectsADuplicate) {
     for (const std::wstring& interruption : {std::wstring(L"--interrupt"), std::wstring(L"--break")}) {
         const auto owner = startOwner();
         const auto [code, printed] = cli(L"start");
         EXPECT_EQ(code, 1u) << printed;
         EXPECT_NE(printed.find("already running"), std::string::npos) << printed;
-        ChildProcess interrupt(quote(executableDirectory() / "sentinel_test_owner.exe") + L" " + interruption + L" " +
-            std::to_wstring(owner->getId()));
-        EXPECT_EQ(interrupt.wait(), 0u);
+        interruptOwner(*owner, interruption);
         EXPECT_EQ(owner->wait(), 0u);
     }
     const auto next = startOwner();

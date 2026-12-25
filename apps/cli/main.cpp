@@ -233,7 +233,7 @@ void printUsage() {
         throw std::runtime_error("The running monitoring owner is too old to understand stop; "
             "stop it with Ctrl+C in its console");
     }
-    throw std::runtime_error("The monitoring owner was asked to stop but has not exited after " +
+    throw std::runtime_error("The monitoring owner is stopping but has not exited after " +
         std::to_string(STOP_WAIT.count()) + " seconds; it was not ended by force");
 }
 

@@ -143,7 +143,8 @@ cooperative stop, so the next owner reports that downtime as `OwnerInterrupted`.
 
 `sentinel stop`, from any terminal of the same user, stops the running owner wherever it was
 started and whatever its state, including `Recovering` and `Failed`. It returns once the owner
-process has exited, so its executable can be replaced. Exit codes:
+process has exited, so its executable can be replaced, including when that owner was already
+stopping and no longer answers. Exit codes:
 
 | Code | Meaning |
 | --- | --- |

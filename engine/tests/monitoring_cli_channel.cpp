@@ -2,6 +2,27 @@
 
 #include <windows.h>
 
+namespace {
+
+/**
+ * Hold a CLI process between the end of `main` and its exit while the event named by
+ * SENTINEL_TEST_EXIT_GATE is unset, so a test can observe an owner that is still closing.
+ */
+struct ExitGate {
+    ~ExitGate() {
+        wchar_t name[128]{};
+        const DWORD length = GetEnvironmentVariableW(L"SENTINEL_TEST_EXIT_GATE", name, ARRAYSIZE(name));
+        if (length == 0 || length >= ARRAYSIZE(name)) return;
+        const HANDLE gate = OpenEventW(SYNCHRONIZE, FALSE, name);
+        if (gate == nullptr) return;
+        WaitForSingleObject(gate, 30'000);
+        CloseHandle(gate);
+    }
+};
+const ExitGate exitGate;
+
+}  // namespace
+
 namespace sentinel::cli {
 
 /**

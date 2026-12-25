@@ -83,7 +83,11 @@ exited and the next owner records an `OwnerStopped` gap; it works on a `Recoveri
 owner, it fails after 10 seconds without ending a process that does not exit, and names Ctrl+C
 when the owner answers `UnknownMethod`. The same fixture checks Ctrl+C, Ctrl+Break, and a
 duplicate `sentinel start`. Over the pipe, the owner does not begin to stop until its answer has
-been read, and refuses `stop` with parameters. Sign-out is not driven by a test.
+been read, and refuses `stop` with parameters. An exit gate (`SENTINEL_TEST_EXIT_GATE`) holds an
+owner between giving up its endpoint and exiting: `stop` waits for that process, also when a new
+owner already runs, and reports it when time runs out. It also waits for a killed owner that
+Windows is still ending. One deadline covers a busy endpoint and one
+that never answers. Sign-out is not driven by a test.
 The existing process collector smoke check remains enabled.
 
 The `anomalies` history query is exercised the same way, against an owner reading a real

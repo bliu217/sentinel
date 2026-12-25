@@ -70,7 +70,7 @@ enum class StopOutcome {
     NotRunning,
     /** The owner's process has exited, so its executable can be replaced. */
     Exited,
-    /** The owner accepted the request but its process had not exited within the time allowed. */
+    /** The owner is stopping but its process had not exited within the time allowed. */
     StillRunning
 };
 
@@ -91,8 +91,8 @@ public:
     [[nodiscard]] MonitoringStatus read() const;
     [[nodiscard]] std::future<MonitoringStatus> readAsync() const;
     /**
-     * Ask the owner to stop cleanly and wait up to `timeout` for its process to exit; it is never
-     * ended by force. Throws `ConnectionError` when an owner is running but cannot be asked, and
+     * Ask the owner to stop cleanly and wait for its process to exit, and for that of any earlier
+     * owner still closing, all within `timeout`; none is ended by force. Throws `ConnectionError` when an owner is running but cannot be asked, and
      * `RequestError` when it refuses, such as `UnknownMethod` from an owner older than this method.
      */
     [[nodiscard]] StopOutcome stopOwner(std::chrono::milliseconds timeout) const;

@@ -1,8 +1,10 @@
 #include "sentinel/monitoring/client.h"
 
+#include "closing_notice.h"
 #include "protocol.h"
 
 #include <windows.h>
+#include <psapi.h>
 #include <sddl.h>
 
 #include <algorithm>
@@ -16,6 +18,8 @@ namespace {
 constexpr DWORD IO_TIMEOUT_MS = 2000;
 constexpr auto ANSWER_TIMEOUT_MS = static_cast<DWORD>(detail::ANSWER_WAIT.count());
 constexpr DWORD SERVER_COUNT = 4;
+// The longest `stop` waits for processes Windows is ending, which are gone within milliseconds.
+constexpr DWORD ENDING_WAIT_MS = 1000;
 
 /** The moment by which an operation of several steps gives up; by default it never does. */
 class Deadline {
@@ -249,6 +253,59 @@ private:
     SECURITY_ATTRIBUTES attributes_{};
 };
 
+/** The name of one process's closing notice; naming the process keeps a new owner's apart from an old one's. */
+[[nodiscard]] std::wstring getClosingNoticeName(const std::wstring& endpoint, DWORD processId) {
+    return L"Global\\" + endpoint + L"-closing-" + std::to_wstring(processId);
+}
+
+[[nodiscard]] std::vector<DWORD> listProcessIds() {
+    std::vector<DWORD> ids(1024);
+    while (true) {
+        DWORD bytes{};
+        const DWORD capacity = static_cast<DWORD>(ids.size() * sizeof(DWORD));
+        if (!K32EnumProcesses(ids.data(), capacity, &bytes)) throw ConnectionError("Cannot list processes");
+        if (bytes < capacity) {
+            ids.resize(bytes / sizeof(DWORD));
+            return ids;
+        }
+        ids.resize(ids.size() * 2);
+    }
+}
+
+/** Processes that may still be a channel's owner although its endpoint is gone. */
+struct ClosingProcesses {
+    /** Owners of the channel that have published their closing notice. */
+    std::vector<Handle> owners;
+    /**
+     * Processes Windows is already ending. It removes a process's notice and pipe a few milliseconds
+     * before the process counts as exited, so one of these may be an owner; nothing says which.
+     */
+    std::vector<Handle> ending;
+};
+
+[[nodiscard]] ClosingProcesses findClosingProcesses(const std::wstring& channel) {
+    const std::wstring endpoint = getEndpoint(channel);
+    ClosingProcesses found;
+    for (const DWORD id : listProcessIds()) {
+        // Opened before its notice is looked up, so its id cannot pass to another process in between.
+        Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, id));
+        const bool isRefused = !process.isValid() && GetLastError() == ERROR_ACCESS_DENIED;
+        const bool hasNotice = Handle(OpenEventW(SYNCHRONIZE, FALSE,
+            getClosingNoticeName(endpoint, id).c_str())).isValid();
+        if (!process.isValid()) {
+            // Otherwise it has exited, whether or not another `stop` still has its notice open.
+            if (hasNotice && isRefused) throw ConnectionError("Cannot wait for the monitoring owner that is closing");
+            continue;
+        }
+        DWORD exitCode{};
+        if (hasNotice) found.owners.push_back(std::move(process));
+        else if (GetExitCodeProcess(process.get(), &exitCode) && exitCode != STILL_ACTIVE) {
+            found.ending.push_back(std::move(process));
+        }
+    }
+    return found;
+}
+
 [[nodiscard]] bool waitForExit(const Handle& process, DWORD timeout) {
     return WaitForSingleObject(process.get(), timeout) == WAIT_OBJECT_0;
 }
@@ -344,6 +401,18 @@ MonitoringOwner::MonitoringOwner(std::function<MonitoringStatus()> read, std::ws
     : impl_(std::make_unique<Impl>(std::move(read), channel, std::move(methods), std::move(requestStop))) {}
 MonitoringOwner::~MonitoringOwner() = default;
 
+detail::ClosingNotice::ClosingNotice(std::wstring channel) : channel_(std::move(channel)) {}
+
+detail::ClosingNotice::~ClosingNotice() {
+    try {
+        SameUserSecurity security;
+        // Never closed: the notice lasts until Windows ends this process. Without one, which takes a
+        // system out of resources, the stop itself is still clean and nothing more can be done.
+        static_cast<void>(CreateEventW(security.get(), TRUE, FALSE,
+            getClosingNoticeName(getEndpoint(channel_), GetCurrentProcessId()).c_str()));
+    } catch (const std::exception&) {}
+}
+
 MonitoringClient::MonitoringClient(std::wstring channel) : channel_(std::move(channel)) {}
 
 RequestError::RequestError(ProtocolError error)
@@ -358,16 +427,26 @@ Response MonitoringClient::request(const std::string& method, const nlohmann::js
 
 StopOutcome MonitoringClient::stopOwner(std::chrono::milliseconds timeout) const {
     const Deadline deadline(timeout);
-    const std::optional<Connection> owner = connectToStop(channel_, deadline);
-    if (!owner) return StopOutcome::NotRunning;
-    try {
-        Response response = exchange(owner->pipe.get(), detail::encodeRequest("stop", nlohmann::json::object()), deadline);
-        if (response.error) throw RequestError(std::move(*response.error));
-    } catch (const ConnectionError&) {
-        // An owner that is already stopping, for Ctrl+C or another client, drops new requests.
-        if (!waitForExit(owner->process, deadline.within(INFINITE))) throw;
+    std::optional<Connection> owner = connectToStop(channel_, deadline);
+    if (owner) {
+        try {
+            Response response = exchange(owner->pipe.get(), detail::encodeRequest("stop", nlohmann::json::object()), deadline);
+            if (response.error) throw RequestError(std::move(*response.error));
+        } catch (const ConnectionError&) {
+            // An owner that is already stopping, for Ctrl+C or another client, drops new requests.
+            if (!waitForExit(owner->process, deadline.within(INFINITE))) throw;
+        }
     }
-    return waitForExit(owner->process, deadline.within(INFINITE)) ? StopOutcome::Exited : StopOutcome::StillRunning;
+    // An owner gives up its endpoint before its process exits, and a new one may have taken its place.
+    ClosingProcesses closing = findClosingProcesses(channel_);
+    if (owner) closing.owners.push_back(std::move(owner->process));
+    for (const Handle& process : closing.owners) {
+        if (!waitForExit(process, deadline.within(INFINITE))) return StopOutcome::StillRunning;
+    }
+    // Most likely none of these was the owner, so one that Windows cannot end is no failure to stop it.
+    const Deadline endingDeadline(std::chrono::milliseconds(deadline.within(ENDING_WAIT_MS)));
+    for (const Handle& process : closing.ending) static_cast<void>(waitForExit(process, endingDeadline.within(INFINITE)));
+    return closing.owners.empty() ? StopOutcome::NotRunning : StopOutcome::Exited;
 }
 
 std::future<Response> MonitoringClient::requestAsync(std::string method, nlohmann::json params) const {
