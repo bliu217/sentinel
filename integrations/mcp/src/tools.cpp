@@ -311,9 +311,9 @@ constexpr const char* CPU_RANKING_RULES =
     "active. With `CpuTime`, each group also has `cpuPercentOfRange`, its CPU sum divided by "
     "`expectedTickCount`: its average share of the whole machine's CPU over the range. It is a lower bound: "
     "ticks that did not save the group, members that were not measured, and time Sentinel saved nothing (check "
-    "`gaps`) add nothing to it. It is null for a group never measured, and for every group when "
-    "`expectedTickCount` is 0. Check `tickCount` and `lowestCoverage` before quoting a `Cpu` rank: a group "
-    "saved on few ticks, compared with `expectedTickCount`, can rank high from a brief burst.";
+    "`gaps`) add nothing to it. It is not clamped, though: a range can hold slightly more ticks than expected, "
+    "so it can slightly exceed the real share, even 100. It is null for a group never measured, and for every "
+    "group when `expectedTickCount` is 0. Check `tickCount` and `lowestCoverage` before quoting a `Cpu` rank.";
 
 /** How a series' buckets are laid out. */
 constexpr const char* SERIES_BUCKET_RULES =
@@ -400,7 +400,8 @@ constexpr const char* SERIES_EVIDENCE_RULES =
                 GROUP_STATISTICS_RULES + " A group "
                 "with no ticks in the range has null statistics, as does any statistic without the ticks to "
                 "support it; values are never interpolated, and a group never measured ranks last by `Cpu` "
-                "and `CpuTime`. " + GROUP_NAMING_RULES},
+                "and `CpuTime`. By `Cpu` or `Memory`, compare `tickCount` with `expectedTickCount`: a group saved on "
+                "few ticks averages only those ticks, so it can rank high from a brief burst. " + GROUP_NAMING_RULES},
             {"inputSchema", {{"type", "object"},
                 {"properties", {
                     {"from", timeProperty("Start of the range, inclusive")},

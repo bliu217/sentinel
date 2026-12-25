@@ -39,6 +39,8 @@ namespace detail { struct HistoryInputs; }
  *   of its CPU percentages over those ticks; or `Memory`, average working set. By `CpuTime` each
  *   group also has `cpuPercentOfRange`, that sum over the range's expected ticks: a lower bound on
  *   its average share of the machine's CPU, null when it was never measured or no tick was expected.
+ *   It is not clamped: a range can hold slightly more ticks than expected, so it can slightly
+ *   exceed the real share, even 100.
  * - `gaps {from, to, cursor?, limit?}`: monitoring gaps that overlap `[from, to)`, each with its
  *   start, end, and cause, in pages of `limit` as for `anomalies`, with `recordedSince`, the time
  *   gaps have been recorded since.

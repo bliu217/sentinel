@@ -295,8 +295,8 @@ while it was active. By `CpuTime`, and only then, each group also has
 average share of the whole machine's CPU over the range, as a lower bound: ticks that did
 not save the group, members that were not measured, and time Sentinel saved nothing add
 nothing to it. It is `null` for a group that was never measured, and for every group when
-`expectedTickCount` is 0, though the ranking still applies. It is not clamped, because a
-range can hold slightly more ticks than expected.
+`expectedTickCount` is 0, though the ranking still applies. It is not clamped: a range can
+hold slightly more ticks than expected, so it can slightly exceed the real share, even 100.
 
 `gaps` lists the monitoring gaps in a time range, in pages of up to 200:
 

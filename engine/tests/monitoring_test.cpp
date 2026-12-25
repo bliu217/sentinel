@@ -2688,6 +2688,18 @@ TEST_F(MonitoringTest, TopProcessGroupsByCpuTimeCountsAliasesTowardTheirGroupAnd
     EXPECT_EQ(rankedNames(rankGroups(history, 0, 4'000, "CpuTime", 2)), (std::vector<std::string>{"WSL", "beta.exe"}));
 }
 
+TEST_F(MonitoringTest, TopProcessGroupsByCpuTimeAddsBothRowsOfAGroupSavedUnderTwoAliasesOnOneTick) {
+    const auto database = directory / "sentinel.db";
+    // WSL's two rows sum 50, above busy.exe's 40; neither row would lead alone.
+    saveGroupTicks(database, {{0, {{L"vmmemwsl", 30, 100, 10, 1, 1}, {L"WSL", 20, 100, 10, 1, 1},
+        {L"busy.exe", 40, 100, 10, 1, 1}}}});
+    const HistoryQueries history(database, [] { return MonitoringState::Operating; }, 1s);
+
+    const nlohmann::json ranking = rankGroups(history, 0, 2'000, "CpuTime");
+    ASSERT_EQ(rankedNames(ranking), (std::vector<std::string>{"WSL", "busy.exe"}));
+    EXPECT_EQ(ranking.at("groups").at(0).at("cpuPercentOfRange"), 25.0);
+}
+
 TEST_F(MonitoringTest, TopProcessGroupsByCpuTimeDoesNotClampThePercentOfARangeHoldingMoreTicksThanExpected) {
     const auto database = directory / "sentinel.db";
     saveGroupTicks(database, {{0, {{L"busy.exe", 90, 100, 10, 1, 1}}}, {1'000, {{L"busy.exe", 90, 100, 10, 1, 1}}}});
