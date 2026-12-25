@@ -15,6 +15,6 @@ alwaysApply: false
 const auto t = (static_cast<std::uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
 ```
 
-- Hot path (`collect()`): no heap, no logging. Shared mutable state uses `std::mutex` or `std::atomic`. Copy value types (`SystemSample`) out of the lock.
+- Hot path (`collect()`): no logging. Shared mutable state uses `std::mutex` or `std::atomic`. Copy value types (`SystemSample`) out of the lock.
 - Counters (CPU times) become rates via delta vs the previous sample. Gauges (memory) are used as-is.
 - Kernel time from `GetSystemTimes` includes idle. Busy = kernel + user − idle.
