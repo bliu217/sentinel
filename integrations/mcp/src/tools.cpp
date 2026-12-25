@@ -350,8 +350,12 @@ constexpr const char* SERIES_EVIDENCE_RULES =
                 "summarised in buckets of `bucketSeconds` seconds, one `{name, buckets}` per group in request "
                 "order. Times in and out are RFC 3339; results are UTC. ") + SERIES_BUCKET_RULES + " " +
                 GROUP_STATISTICS_RULES + " " + SERIES_EVIDENCE_RULES + " " + GROUP_NAMING_RULES + " Names that "
-                "mean one group answer it once, and a group the range never saved is answered with buckets of "
-                "`tickCount` 0. " + bucketCountRule()},
+                "mean one group answer it once. For a group, `tickCount` 0 can mean a wrong name, a group not busy "
+                "enough to be saved, or time Sentinel saved nothing (check `gaps`); it never shows that the group "
+                "was quiet. When the range saved no tick of a requested group, the result also has "
+                "`unsavedGroups`, naming those groups; `savedGroupNames`, the groups the range did save, at most "
+                "100, those saved on the most ticks first; and `savedGroupCount`, how many it saved in all. Then "
+                "look for the name you meant in `savedGroupNames`, or widen the range. " + bucketCountRule()},
             {"inputSchema", {{"type", "object"},
                 {"properties", {
                     {"from", timeProperty("Start of the range, inclusive")},

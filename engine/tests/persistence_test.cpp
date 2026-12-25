@@ -542,7 +542,7 @@ TEST(SQLiteReader, ReadsAnUnmigratedDatabaseWithoutChangingIt) {
         ASSERT_TRUE(ticks[0].anomalies[0].processContext);
         EXPECT_FALSE(ticks[0].anomalies[0].processContext->groups[0].measuredProcessCount.has_value());
         // Summarised, the group keeps its statistics and its coverage reads as unknown.
-        const auto series = reader.readProcessGroupSeries({at(12), at(13), std::chrono::seconds(1)}, {L"cursor"});
+        const auto series = reader.readProcessGroupSeries({at(12), at(13), std::chrono::seconds(1)}, {L"cursor"}).series;
         ASSERT_EQ(series.size(), 1u);
         EXPECT_EQ(series[0].name, L"cursor");
         ASSERT_EQ(series[0].buckets.size(), 1u);
@@ -576,7 +576,10 @@ TEST(SQLiteReader, AnswersProcessGroupQueriesWithEmptyBucketsAndNoRankingFromADa
     sqlite3_close(db);
 
     const sentinel::storage::SQLiteReader reader(database);
-    const auto series = reader.readProcessGroupSeries({at(12), at(15), std::chrono::seconds(2)}, {L"cursor", L"WSL"});
+    const auto [series, unsavedGroups, savedGroups] =
+        reader.readProcessGroupSeries({at(12), at(15), std::chrono::seconds(2)}, {L"cursor", L"WSL"});
+    EXPECT_EQ(unsavedGroups, (std::vector<std::wstring>{L"Cursor", L"WSL"}));
+    EXPECT_TRUE(savedGroups.empty());
     ASSERT_EQ(series.size(), 2u);
     for (const auto& [name, buckets] : series) {
         ASSERT_EQ(buckets.size(), 2u);

@@ -32,6 +32,8 @@ inline constexpr std::int64_t HISTORY_MAX_BUCKETS = 1000;
 inline constexpr std::int64_t HISTORY_MAX_RANKED_GROUPS = 100;
 /** The most process group names one `processGroupSeries` request names; more is `InvalidParams`. */
 inline constexpr std::int64_t HISTORY_MAX_SERIES_GROUPS = 20;
+/** The most saved group names a `processGroupSeries` answer lists beside a group the range never saved. */
+inline constexpr std::size_t HISTORY_MAX_SAVED_GROUP_NAMES = 100;
 
 [[nodiscard]] std::string encodeRequest(const std::string& method, const nlohmann::json& params);
 

@@ -259,7 +259,20 @@ request order. Each bucket has `startUtcMs`, `endUtcMs`, `expectedTickCount` as 
   was saved before measured-member counts were recorded, because that coverage is
   unknown.
 
-A group the range never saved is answered with empty buckets.
+A group the range never saved is answered with empty buckets. That can mean a wrong name, a
+group not busy enough to be saved, or time in which Sentinel saved nothing; it never shows
+that the group was quiet. When at least one requested group was saved on no tick in the
+range, the result also has:
+
+- `unsavedGroups`: the names of those groups, each once, in request order.
+- `savedGroupNames`: the groups the range did save, those saved on the most ticks first,
+  ties by name. At most 100.
+- `savedGroupCount`: how many groups the range saved, so more than 100 means
+  `savedGroupNames` was cut short.
+
+All three are absent when every requested group was saved. When the range saved no group,
+or the database predates saved process groups, `savedGroupNames` is `[]` and
+`savedGroupCount` is 0.
 
 `topProcessGroups` ranks the process groups saved in a time range:
 

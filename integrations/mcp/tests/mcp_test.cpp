@@ -483,7 +483,10 @@ TEST_F(McpServerTest, ToolsListHasTheReadOnlySeriesAndRankingToolsWithTheirEvide
     } expected[]{
         {"systemSeries", {"from", "to", "bucketSeconds"}, {"bucketSeconds", "from", "to"}, {everyTool, seriesTools}},
         {"processGroupSeries", {"from", "to", "bucketSeconds", "groups"}, {"bucketSeconds", "from", "groups", "to"},
-            {everyTool, seriesTools, groupTools}},
+            {everyTool, seriesTools, groupTools,
+                {"`unsavedGroups`", "look for the name you meant in `savedGroupNames`", "widen the range",
+                 "`savedGroupCount`", "wrong name", "not busy enough", "saved nothing (check `gaps`)",
+                 "never shows that the group was quiet"}}},
         {"topProcessGroups", {"from", "to", "metric", "limit"}, {"from", "limit", "metric", "to"},
             {everyTool, groupTools, {"`Cpu`", "`Memory`", "brief burst", "no ticks in the range has null statistics"}}},
     };
@@ -835,6 +838,20 @@ TEST_F(McpServerTest, ProcessGroupSeriesAnswersAliasesUnderCanonicalNamesWithNul
              "lowestCoverage": {"measuredProcessCount": 1, "processCount": 1}}]}]})");
     for (json& group : expected.at("groups")) group.at("buckets").push_back(emptyBucket);
     EXPECT_EQ(withoutMonitoringState(series), expected);
+}
+
+TEST_F(McpServerTest, ProcessGroupSeriesPassesThroughTheUnsavedGroupsAndTheSavedGroupNamesToLookIn) {
+    saveTicks(directory / "sentinel.db", GROUP_TICKS);
+    const HistoryOwner owner(channel, directory);
+    static_cast<void>(initialize());
+    const json series = toolJson(callTool(2, "processGroupSeries", {{"from", "2026-12-09T10:00:00Z"},
+        {"to", "2026-12-09T10:00:10Z"}, {"bucketSeconds", 10}, {"groups", {"cursr.exe", "wsl"}}}));
+    EXPECT_EQ(series.at("unsavedGroups"), json::array({"cursr.exe"}));
+    EXPECT_EQ(series.at("savedGroupNames"), json({"Cursor", "WSL"}));
+    EXPECT_EQ(series.at("savedGroupCount"), 2);
+    ASSERT_EQ(series.at("groups").size(), 2u);
+    EXPECT_EQ(series.at("groups").at(0).at("buckets").at(0).at("tickCount"), 0);
+    EXPECT_EQ(series.at("groups").at(1).at("buckets").at(0).at("tickCount"), 1);
 }
 
 TEST_F(McpServerTest, TopProcessGroupsRanksGroupsByTheMetricUnderCanonicalNamesWithTheRangesExpectedTickCount) {
