@@ -958,6 +958,10 @@ public:
         if (count_ == 0) return std::nullopt;
         return MeasurementSummary<T>{minimum_, (sum_ + lost_) / static_cast<double>(count_), maximum_};
     }
+    /** Absent when nothing was added. */
+    [[nodiscard]] std::optional<double> sum() const {
+        return count_ == 0 ? std::nullopt : std::optional(sum_ + lost_);
+    }
 
 private:
     std::int64_t count_{};
@@ -991,6 +995,8 @@ public:
             // A row of unknown coverage could have been the lowest, so then the lowest is unknown.
             .lowestCoverage = hasUnknownCoverage_ ? std::nullopt : lowestCoverage_};
     }
+    /** The rows' CPU percentages added up; absent when no row had one. */
+    [[nodiscard]] std::optional<double> cpuPercentSum() const { return cpuUsagePercent_.sum(); }
 
 private:
     void addCoverage(const ProcessGroupCoverage& coverage) {
@@ -1167,15 +1173,18 @@ std::vector<RankedProcessGroup> SQLiteReader::readTopProcessGroups(const Process
             group.privateBytes = privateBytes;
         }
     }
-    for (const auto& [firstName, group] : totals) ranked.push_back({*group.name, group.total.summarize()});
-    const auto average = [metric = query.metric](const RankedProcessGroup& group) -> std::optional<double> {
+    for (const auto& [firstName, group] : totals) {
+        ranked.push_back({*group.name, group.total.summarize(), group.total.cpuPercentSum()});
+    }
+    const auto rankedValue = [metric = query.metric](const RankedProcessGroup& group) -> std::optional<double> {
         const ProcessGroupStatistics& statistics = group.statistics;
         if (metric == ProcessGroupMetric::Memory) return statistics.workingSetBytes->average;
+        if (metric == ProcessGroupMetric::CpuTime) return group.cpuPercentSum;
         return statistics.cpuUsagePercent ? std::optional(statistics.cpuUsagePercent->average) : std::nullopt;
     };
     // The groups are in name order, so a stable sort leaves ties by name. Absent orders below every
     // number, so a group that never had a measured member ranks after every group that did.
-    std::ranges::stable_sort(ranked, std::ranges::greater{}, average);
+    std::ranges::stable_sort(ranked, std::ranges::greater{}, rankedValue);
     if (std::cmp_greater(ranked.size(), query.limit)) ranked.resize(static_cast<std::size_t>(query.limit));
     return ranked;
 }

@@ -488,7 +488,10 @@ TEST_F(McpServerTest, ToolsListHasTheReadOnlySeriesAndRankingToolsWithTheirEvide
                  "`savedGroupCount`", "wrong name", "not busy enough", "saved nothing (check `gaps`)",
                  "never shows that the group was quiet"}}},
         {"topProcessGroups", {"from", "to", "metric", "limit"}, {"from", "limit", "metric", "to"},
-            {everyTool, groupTools, {"`Cpu`", "`Memory`", "brief burst", "no ticks in the range has null statistics"}}},
+            {everyTool, groupTools, {"`Cpu`", "`Memory`", "brief burst", "no ticks in the range has null statistics",
+                "`CpuTime` for what used the most CPU over the range", "`Cpu` for what was heaviest while it was active",
+                "`cpuPercentOfRange`", "average share of the whole machine's CPU over the range", "lower bound",
+                "Check `tickCount` and `lowestCoverage` before quoting a `Cpu` rank"}}},
     };
     for (const auto& tool : expected) {
         const json definition = findTool(tools, tool.name);
@@ -519,7 +522,7 @@ TEST_F(McpServerTest, ToolsListHasTheReadOnlySeriesAndRankingToolsWithTheirEvide
     EXPECT_EQ(ranking.at("limit").at("type"), "integer");
     EXPECT_EQ(ranking.at("limit").at("minimum"), 1);
     EXPECT_EQ(ranking.at("limit").at("maximum"), 100);
-    EXPECT_EQ(ranking.at("metric").at("enum"), json({"Cpu", "Memory"}));
+    EXPECT_EQ(ranking.at("metric").at("enum"), json({"Cpu", "CpuTime", "Memory"}));
 }
 
 TEST_F(McpServerTest, StatusToolReturnsTheOwnersStatusWithRfc3339TimesAndNowUtcFromTheAdapterClock) {
@@ -879,6 +882,20 @@ TEST_F(McpServerTest, TopProcessGroupsRanksGroupsByTheMetricUnderCanonicalNamesW
     EXPECT_EQ(byMemory.at("groups").at(0).at("name"), "WSL");
 }
 
+TEST_F(McpServerTest, TopProcessGroupsByCpuTimeGivesEachGroupsPercentOfTheRange) {
+    saveTicks(directory / "sentinel.db", GROUP_TICKS);
+    const HistoryOwner owner(channel, directory);
+    static_cast<void>(initialize());
+    const json ranking = toolJson(callTool(2, "topProcessGroups", {{"from", "2026-12-09T10:00:00Z"},
+        {"to", "2026-12-09T10:00:10Z"}, {"metric", "CpuTime"}, {"limit", 5}}));
+    ASSERT_EQ(ranking.at("groups").size(), 2u) << ranking.dump();
+    // Cursor's 10 % and 30 %, and WSL's 5 %, over the 10 ticks expected.
+    EXPECT_EQ(ranking.at("groups").at(0).at("name"), "Cursor");
+    EXPECT_EQ(ranking.at("groups").at(0).at("cpuPercentOfRange"), 4.0);
+    EXPECT_EQ(ranking.at("groups").at(1).at("name"), "WSL");
+    EXPECT_EQ(ranking.at("groups").at(1).at("cpuPercentOfRange"), 0.5);
+}
+
 TEST_F(McpServerTest, MalformedSeriesAndRankingArgumentsAreRefusedBeforeAnyOwnerCall) {
     // No owner runs: an argument the adapter let through would be answered "Sentinel isn't running".
     static_cast<void>(initialize());
@@ -968,7 +985,7 @@ TEST_F(McpServerTest, OwnerRefusalsOfSeriesAndRankingArgumentsReachTheAgentAsIts
     EXPECT_EQ(toolError(callTool(6, "processGroupSeries", with({{"bucketSeconds", 60}, {"groups", json::array()}}))),
         "groups must be an array of 1 to 20 process group names");
     EXPECT_EQ(toolError(callTool(7, "topProcessGroups", with({{"metric", "Disk"}, {"limit", 10}}))),
-        "metric must be Cpu or Memory");
+        "metric must be Cpu, CpuTime, or Memory");
     EXPECT_EQ(toolError(callTool(8, "topProcessGroups", with({{"metric", "Cpu"}, {"limit", 101}}))),
         "limit must be a whole number from 1 to 100");
 }

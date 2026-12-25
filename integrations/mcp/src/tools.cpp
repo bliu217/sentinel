@@ -248,7 +248,7 @@ void copyPaging(const Json& arguments, Json& params) {
 constexpr std::uint64_t MAX_BUCKET_SECONDS = std::numeric_limits<std::int64_t>::max() / 1000;
 
 /** The process group metrics `topProcessGroups` ranks by. */
-constexpr std::array<const char*, 2> RANKING_METRICS{"Cpu", "Memory"};
+constexpr std::array<const char*, 3> RANKING_METRICS{"Cpu", "CpuTime", "Memory"};
 
 /**
  * The required `bucketSeconds`, a whole number of seconds greater than zero, as the owner's
@@ -304,6 +304,16 @@ constexpr const char* GROUP_STATISTICS_RULES =
     "`privateBytes` cover every tick that saved the group. `lowestCoverage` is "
     "`{measuredProcessCount, processCount}` of the tick with the smallest measured share of members, such "
     "as 11 of 14, or null when that is unknown.";
+
+/** Which CPU ranking answers which question, and what each one's numbers can support. */
+constexpr const char* CPU_RANKING_RULES =
+    "Use `CpuTime` for what used the most CPU over the range, and `Cpu` for what was heaviest while it was "
+    "active. With `CpuTime`, each group also has `cpuPercentOfRange`, its CPU sum divided by "
+    "`expectedTickCount`: its average share of the whole machine's CPU over the range. It is a lower bound: "
+    "ticks that did not save the group, members that were not measured, and time Sentinel saved nothing (check "
+    "`gaps`) add nothing to it. It is not clamped, though: a range can hold slightly more ticks than expected, "
+    "so it can slightly exceed the real share, even 100. It is null for a group never measured, and for every "
+    "group when `expectedTickCount` is 0. Check `tickCount` and `lowestCoverage` before quoting a `Cpu` rank.";
 
 /** How a series' buckets are laid out. */
 constexpr const char* SERIES_BUCKET_RULES =
@@ -382,20 +392,23 @@ constexpr const char* SERIES_EVIDENCE_RULES =
             {"description", std::string(
                 "Ranks the process groups Sentinel saved on this Windows machine in the half-open range "
                 "[`from`, `to`) by `metric`: `Cpu` by average CPU over the ticks on which a member was "
-                "measured, `Memory` by average working set. Times in are RFC 3339. Returns at most `limit` "
+                "measured, `CpuTime` by the sum of the group's CPU percentages over those ticks, `Memory` by "
+                "average working set. Times in are RFC 3339. Returns at most `limit` "
                 "groups, highest first, ties by name, and `expectedTickCount` for the whole range, the ticks "
                 "one per sampling interval would give. Each group has `name` and the statistics of one "
-                "`processGroupSeries` bucket covering the whole range. ") + GROUP_STATISTICS_RULES + " A group "
+                "`processGroupSeries` bucket covering the whole range. ") + CPU_RANKING_RULES + " " +
+                GROUP_STATISTICS_RULES + " A group "
                 "with no ticks in the range has null statistics, as does any statistic without the ticks to "
-                "support it; values are never interpolated, and a group never measured ranks last by CPU. Compare "
-                "`tickCount` with `expectedTickCount`: a group saved on few ticks can rank high from a brief "
-                "burst. " + GROUP_NAMING_RULES},
+                "support it; values are never interpolated, and a group never measured ranks last by `Cpu` "
+                "and `CpuTime`. By `Cpu` or `Memory`, compare `tickCount` with `expectedTickCount`: a group saved on "
+                "few ticks averages only those ticks, so it can rank high from a brief burst. " + GROUP_NAMING_RULES},
             {"inputSchema", {{"type", "object"},
                 {"properties", {
                     {"from", timeProperty("Start of the range, inclusive")},
                     {"to", timeProperty("End of the range, exclusive")},
                     {"metric", {{"type", "string"}, {"enum", RANKING_METRICS},
-                        {"description", "`Cpu` ranks by average CPU, `Memory` by average working set."}}},
+                        {"description", "`Cpu` ranks by average CPU while measured, `CpuTime` by total CPU over the "
+                            "range, `Memory` by average working set."}}},
                     {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", OWNER_MAX_RANKED_GROUPS},
                         {"description", std::format("The most groups to return, from 1 to {}.",
                             OWNER_MAX_RANKED_GROUPS)}}}}},

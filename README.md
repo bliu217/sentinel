@@ -279,15 +279,24 @@ or the database predates saved process groups, `savedGroupNames` is `[]` and
 | Parameter | Meaning |
 | --- | --- |
 | `from`, `to` | Required. UTC milliseconds since the Unix epoch; the half-open range `[from, to)` of tick times. |
-| `metric` | Required. `Cpu` ranks by average CPU over the ticks on which a member was measured; `Memory` by average working set. |
+| `metric` | Required. `Cpu` ranks by average CPU over the ticks on which a member was measured; `CpuTime` by the sum of the CPU percentages of those ticks; `Memory` by average working set. |
 | `limit` | Required. The most groups to return, from 1 to 100. |
 
 The result is `{monitoringState, expectedTickCount, groups}`, highest first, ties by
 name. `expectedTickCount` covers the whole range. Each group has `name` and the
 statistics of a `processGroupSeries` bucket over the whole range. A group that was
-never measured ranks last by CPU. An average covers only the ticks that saved the
+never measured ranks last by `Cpu` and `CpuTime`. An average covers only the ticks that saved the
 group, so compare `tickCount` with `expectedTickCount`: a group saved on few ticks
 may rank high from a brief burst.
+
+Use `CpuTime` for what used the most CPU over a range, and `Cpu` for what was heaviest
+while it was active. By `CpuTime`, and only then, each group also has
+`cpuPercentOfRange`: its sum divided by `expectedTickCount`. It reads as the group's
+average share of the whole machine's CPU over the range, as a lower bound: ticks that did
+not save the group, members that were not measured, and time Sentinel saved nothing add
+nothing to it. It is `null` for a group that was never measured, and for every group when
+`expectedTickCount` is 0, though the ranking still applies. It is not clamped: a range can
+hold slightly more ticks than expected, so it can slightly exceed the real share, even 100.
 
 `gaps` lists the monitoring gaps in a time range, in pages of up to 200:
 
