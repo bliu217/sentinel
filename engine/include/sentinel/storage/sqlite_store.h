@@ -172,12 +172,17 @@ struct ProcessGroupSeriesResult {
     std::vector<std::wstring> savedGroups;
 };
 
-enum class ProcessGroupMetric { Cpu, Memory };
+/** What a ranking orders process groups by, highest first. */
+enum class ProcessGroupMetric {
+    /** Average CPU over the ticks that measured the group. */
+    Cpu,
+    /** Average working set over the ticks that saved the group. */
+    Memory,
+    /** The sum of the group's CPU percentages, `RankedProcessGroup::cpuPercentSum`. */
+    CpuTime,
+};
 
-/**
- * Process groups saved in `[from, to)`, ranked by average CPU over the ticks that measured them,
- * or by average working set, highest first.
- */
+/** Process groups saved in `[from, to)`, ranked by `metric`. */
 struct ProcessGroupRankingQuery {
     std::chrono::system_clock::time_point from;
     std::chrono::system_clock::time_point to;
@@ -190,6 +195,11 @@ struct RankedProcessGroup {
     /** The group's canonical name, as grouping spells it. */
     std::wstring name;
     ProcessGroupStatistics statistics;
+    /**
+     * The group's saved CPU percentages of the whole machine, added up over the ticks on which at
+     * least one member was measured; absent when no tick measured one.
+     */
+    std::optional<double> cpuPercentSum;
 };
 
 /**

@@ -120,7 +120,11 @@ as its row with the most private bytes spells it, the lowest
 coverage taken by share of members rather than by count, ties ranked by name ignoring
 case, a read past the time limit given up and answered `Unavailable` with reason
 `Timeout`, ranking by average CPU (a never-measured group last) and by average
-working set within the range and limit, `InvalidParams` for malformed or unknown
+working set within the range and limit, ranking by `CpuTime` (a steady group above a
+brief burst, unmeasured ticks adding nothing, aliases added together, never-measured
+groups last, one read of the range within the time limit) with `cpuPercentOfRange` in no
+other ranking, unclamped, and `null` for a never-measured group and for a range shorter
+than one sampling interval, `InvalidParams` for malformed or unknown
 parameters and for more than 20 group names, answers while `Failed`, and `Unavailable` when the database cannot
 be read. `sentinel query processGroupSeries` and `sentinel query topProcessGroups`
 read a real CLI owner's saved ticks. `persistence_test.cpp` reads both from an

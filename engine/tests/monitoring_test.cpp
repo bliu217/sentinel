@@ -2593,6 +2593,166 @@ TEST_F(MonitoringTest, TopProcessGroupsRanksGroupsByAverageCpuAndByAverageWorkin
     EXPECT_EQ(byMemory.at("groups").at(0).at("tickCount"), 2);
 }
 
+/** The `topProcessGroups` result for `[from, to)`; a failure and no groups when it is refused. */
+[[nodiscard]] nlohmann::json rankGroups(const HistoryQueries& history, std::int64_t from, std::int64_t to,
+    const char* metric, int limit = 10) {
+    const auto answer = history.answer("topProcessGroups",
+        {{"from", from}, {"to", to}, {"metric", metric}, {"limit", limit}});
+    if (answer && std::holds_alternative<nlohmann::json>(*answer)) return std::get<nlohmann::json>(*answer);
+    ADD_FAILURE() << "topProcessGroups refused " << metric;
+    return {{"expectedTickCount", nullptr}, {"groups", nlohmann::json::array()}};
+}
+
+[[nodiscard]] std::vector<std::string> rankedNames(const nlohmann::json& ranking) {
+    std::vector<std::string> names;
+    for (const auto& group : ranking.at("groups")) names.push_back(group.at("name"));
+    return names;
+}
+
+TEST_F(MonitoringTest, TopProcessGroupsRanksSteadyUseAboveABriefBurstByCpuTimeAndBelowItByCpu) {
+    const auto database = directory / "sentinel.db";
+    // Over ten ticks: burst.exe saved on two at 90 %, steady.exe on all ten at 30 %.
+    std::vector<SavedGroupTick> ticks;
+    for (int index = 0; index < 10; ++index) {
+        ticks.push_back({index * 1'000, {{L"steady.exe", 30, 100, 10, 1, 1}}});
+        if (index < 2) ticks.back().groups.push_back({L"burst.exe", 90, 100, 10, 1, 1});
+    }
+    // Outside the range: would otherwise put burst.exe first by CPU time.
+    ticks.push_back({10'000, {{L"burst.exe", 99, 100, 10, 1, 1}}});
+    ticks.push_back({11'000, {{L"burst.exe", 99, 100, 10, 1, 1}}});
+    saveGroupTicks(database, ticks);
+    const HistoryQueries history(database, [] { return MonitoringState::Operating; }, 1s);
+
+    const nlohmann::json byCpu = rankGroups(history, 0, 10'000, "Cpu");
+    EXPECT_EQ(rankedNames(byCpu), (std::vector<std::string>{"burst.exe", "steady.exe"}));
+    const nlohmann::json byCpuTime = rankGroups(history, 0, 10'000, "CpuTime");
+    EXPECT_EQ(byCpuTime.at("expectedTickCount"), 10);
+    ASSERT_EQ(rankedNames(byCpuTime), (std::vector<std::string>{"steady.exe", "burst.exe"}));
+    // 10 ticks at 30 % and 2 at 90 %, each over the 10 ticks expected. The other statistics are the ones `Cpu` gives.
+    EXPECT_EQ(byCpuTime.at("groups").at(0), nlohmann::json::parse(R"({
+        "name": "steady.exe", "tickCount": 10, "cpuPercentOfRange": 30.0,
+        "cpuUsagePercent": {"min": 30.0, "avg": 30.0, "max": 30.0},
+        "workingSetBytes": {"min": 100, "avg": 100.0, "max": 100},
+        "privateBytes": {"min": 10, "avg": 10.0, "max": 10},
+        "lowestCoverage": {"measuredProcessCount": 1, "processCount": 1}})"));
+    EXPECT_EQ(byCpuTime.at("groups").at(1).at("cpuPercentOfRange"), 18.0);
+}
+
+TEST_F(MonitoringTest, TopProcessGroupsByCpuTimeRanksButGivesNoPercentOfARangeShorterThanOneSamplingInterval) {
+    const auto database = directory / "sentinel.db";
+    saveGroupTicks(database, {{0, {{L"idle.exe", 1, 100, 10, 1, 1}, {L"never.exe", std::nullopt, 100, 10, 1, 0},
+        {L"busy.exe", 50, 100, 10, 1, 1}}}});
+    const HistoryQueries history(database, [] { return MonitoringState::Operating; }, 1s);
+
+    const nlohmann::json ranking = rankGroups(history, 0, 999, "CpuTime");
+    EXPECT_EQ(ranking.at("expectedTickCount"), 0);
+    ASSERT_EQ(rankedNames(ranking), (std::vector<std::string>{"busy.exe", "idle.exe", "never.exe"}));
+    for (const auto& group : ranking.at("groups")) EXPECT_TRUE(group.at("cpuPercentOfRange").is_null()) << group;
+}
+
+TEST_F(MonitoringTest, TopProcessGroupsByCpuTimeAddsNothingForUnmeasuredTicksAndRanksNeverMeasuredGroupsLast) {
+    const auto database = directory / "sentinel.db";
+    saveGroupTicks(database, {
+        {0, {{L"partly.exe", 20, 100, 10, 2, 1}, {L"zero.exe", 0, 100, 10, 1, 1},
+            {L"never.exe", std::nullopt, 900, 90, 1, 0}, {L"also-never.exe", std::nullopt, 900, 90, 1, 0}}},
+        {1'000, {{L"partly.exe", std::nullopt, 100, 10, 2, 0}, {L"never.exe", std::nullopt, 900, 90, 1, 0}}},
+        {2'000, {{L"partly.exe", 5, 100, 10, 2, 2}}}});
+    const HistoryQueries history(database, [] { return MonitoringState::Operating; }, 1s);
+
+    const nlohmann::json ranking = rankGroups(history, 0, 5'000, "CpuTime");
+    ASSERT_EQ(rankedNames(ranking),
+        (std::vector<std::string>{"partly.exe", "zero.exe", "also-never.exe", "never.exe"}));
+    // 20 % and 5 % over 5 expected ticks; the tick that measured no member still counts as a tick.
+    EXPECT_EQ(ranking.at("groups").at(0).at("cpuPercentOfRange"), 5.0);
+    EXPECT_EQ(ranking.at("groups").at(0).at("tickCount"), 3);
+    // A measured 0 % is a number, above the groups no tick ever measured.
+    EXPECT_EQ(ranking.at("groups").at(1).at("cpuPercentOfRange"), 0.0);
+    EXPECT_TRUE(ranking.at("groups").at(2).at("cpuPercentOfRange").is_null());
+    EXPECT_TRUE(ranking.at("groups").at(3).at("cpuPercentOfRange").is_null());
+}
+
+TEST_F(MonitoringTest, TopProcessGroupsByCpuTimeCountsAliasesTowardTheirGroupAndCutsTiesByNameIgnoringCase) {
+    const auto database = directory / "sentinel.db";
+    // WSL sums 60 over two aliases, neither of which would lead alone. Cursor and beta.exe tie at 40.
+    saveGroupTicks(database, {
+        {0, {{L"vmmemwsl", 30, 100, 10, 1, 1}, {L"Cursor", 40, 100, 10, 1, 1}, {L"beta.exe", 10, 100, 10, 1, 1}}},
+        {1'000, {{L"WSL", 30, 100, 10, 1, 1}, {L"beta.exe", 30, 100, 10, 1, 1}}}});
+    const HistoryQueries history(database, [] { return MonitoringState::Operating; }, 1s);
+
+    const nlohmann::json ranking = rankGroups(history, 0, 4'000, "CpuTime");
+    ASSERT_EQ(rankedNames(ranking), (std::vector<std::string>{"WSL", "beta.exe", "Cursor"}));
+    EXPECT_EQ(ranking.at("groups").at(0).at("cpuPercentOfRange"), 15.0);
+    EXPECT_EQ(ranking.at("groups").at(0).at("tickCount"), 2);
+    EXPECT_EQ(ranking.at("groups").at(1).at("cpuPercentOfRange"), 10.0);
+    EXPECT_EQ(ranking.at("groups").at(2).at("cpuPercentOfRange"), 10.0);
+    EXPECT_EQ(rankedNames(rankGroups(history, 0, 4'000, "CpuTime", 2)), (std::vector<std::string>{"WSL", "beta.exe"}));
+}
+
+TEST_F(MonitoringTest, TopProcessGroupsByCpuTimeDoesNotClampThePercentOfARangeHoldingMoreTicksThanExpected) {
+    const auto database = directory / "sentinel.db";
+    saveGroupTicks(database, {{0, {{L"busy.exe", 90, 100, 10, 1, 1}}}, {1'000, {{L"busy.exe", 90, 100, 10, 1, 1}}}});
+    const HistoryQueries history(database, [] { return MonitoringState::Operating; }, 1s);
+
+    const nlohmann::json ranking = rankGroups(history, 0, 1'001, "CpuTime");
+    EXPECT_EQ(ranking.at("expectedTickCount"), 1);
+    ASSERT_EQ(rankedNames(ranking), (std::vector<std::string>{"busy.exe"}));
+    EXPECT_EQ(ranking.at("groups").at(0).at("cpuPercentOfRange"), 180.0);
+}
+
+TEST_F(MonitoringTest, TopProcessGroupsGivesThePercentOfTheRangeOnlyByCpuTime) {
+    const auto database = directory / "sentinel.db";
+    saveGroupTicks(database, {{0, {{L"Cursor", 10, 100, 10, 1, 1}, {L"never.exe", std::nullopt, 100, 10, 1, 0}}}});
+    const HistoryQueries history(database, [] { return MonitoringState::Operating; }, 1s);
+
+    for (const auto& [metric, isGiven] : {std::pair{"Cpu", false}, std::pair{"Memory", false}, std::pair{"CpuTime", true}}) {
+        const nlohmann::json ranking = rankGroups(history, 0, 1'000, metric);
+        ASSERT_EQ(ranking.at("groups").size(), 2u) << metric;
+        for (const auto& group : ranking.at("groups")) {
+            EXPECT_EQ(group.contains("cpuPercentOfRange"), isGiven) << metric << ": " << group;
+        }
+    }
+}
+
+TEST_F(MonitoringTest, TopProcessGroupsByCpuTimeReadsTheRangeOnceAndGivesUpAtItsTimeLimit) {
+    const auto database = directory / "sentinel.db";
+    std::vector<SavedGroupTick> ticks;
+    for (int index = 0; index < 500; ++index) {
+        SavedGroupTick tick{index * 1'000, {}};
+        for (int group = 0; group < 40; ++group) {
+            tick.groups.push_back({L"app" + std::to_wstring(group) + L".exe", 1, 100, 10, 1, 1});
+        }
+        ticks.push_back(std::move(tick));
+    }
+    saveGroupTicks(database, ticks);
+    // SQLite has the query check its clock at a steady rate of work, so the checks measure how much was read.
+    std::int64_t checks = 0;
+    std::chrono::milliseconds step{0};
+    detail::HistoryInputs historyInputs;
+    historyInputs.steadyNow = [&] { return std::chrono::steady_clock::time_point{step * checks++}; };
+    const HistoryQueries history(database, [] { return MonitoringState::Operating; }, 1s, std::move(historyInputs));
+    const nlohmann::json ranking{{"from", 0}, {"to", 500'000}, {"metric", "CpuTime"}, {"limit", 10}};
+
+    const auto series = history.answer("processGroupSeries",
+        {{"from", 0}, {"to", 500'000}, {"bucket", 500'000}, {"groups", {"app1.exe"}}});
+    ASSERT_TRUE(series && std::holds_alternative<nlohmann::json>(*series));
+    const std::int64_t oneRead = std::exchange(checks, 0);
+    EXPECT_GT(oneRead, 50);
+    const auto ranked = history.answer("topProcessGroups", ranking);
+    ASSERT_TRUE(ranked && std::holds_alternative<nlohmann::json>(*ranked));
+    const std::int64_t rankingRead = std::exchange(checks, 0);
+    EXPECT_LT(rankingRead, oneRead * 5 / 4);
+
+    // Now each check takes 25 ms, so the read runs past the limit.
+    step = 25ms;
+    const auto past = history.answer("topProcessGroups", ranking);
+    ASSERT_TRUE(past && std::holds_alternative<ProtocolError>(*past));
+    EXPECT_EQ(std::get<ProtocolError>(*past).kind, ErrorKind::Unavailable);
+    EXPECT_EQ(std::get<ProtocolError>(*past).reason, ErrorReason::Timeout);
+    // It gave up at the limit rather than reading the range to its end first.
+    EXPECT_LT(checks, rankingRead);
+    EXPECT_LT(step * checks, 2'500ms);
+}
+
 TEST_F(MonitoringTest, TopProcessGroupsRefusesMalformedParamsWithInvalidParamsAndRanksNothingInAnEmptyRange) {
     const auto database = directory / "sentinel.db";
     saveGroupTicks(database, {{0, {{L"Cursor", 10, 100, 10, 1, 1}}}});

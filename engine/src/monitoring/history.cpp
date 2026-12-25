@@ -287,6 +287,15 @@ void encodeGroupStatistics(Json& encoded, const storage::ProcessGroupStatistics&
         : Json(nullptr);
 }
 
+/**
+ * `cpuPercentSum` spread over the range's expected ticks; null for a group that was never measured
+ * and when no tick was expected. A range can hold a tick more than expected, so it is not clamped.
+ */
+[[nodiscard]] Json encodePercentOfRange(const std::optional<double>& cpuPercentSum, std::int64_t expectedTickCount) {
+    if (!cpuPercentSum || expectedTickCount == 0) return nullptr;
+    return *cpuPercentSum / static_cast<double>(expectedTickCount);
+}
+
 [[nodiscard]] Json encodeGroupBucket(const storage::ProcessGroupBucket& bucket,
     std::chrono::milliseconds sampleInterval) {
     Json encoded = encodeBucketTimes(bucket, sampleInterval);
@@ -304,8 +313,9 @@ template<std::ranges::input_range Names>
 [[nodiscard]] storage::ProcessGroupMetric requireMetric(const Json& params) {
     const auto value = params.find("metric");
     if (value != params.end() && *value == "Cpu") return storage::ProcessGroupMetric::Cpu;
+    if (value != params.end() && *value == "CpuTime") return storage::ProcessGroupMetric::CpuTime;
     if (value != params.end() && *value == "Memory") return storage::ProcessGroupMetric::Memory;
-    refuseParams("metric must be Cpu or Memory");
+    refuseParams("metric must be Cpu, CpuTime, or Memory");
 }
 
 /**
@@ -413,14 +423,18 @@ struct HistoryQueries::Impl {
         const UtcRange range = requireRange(params, {"metric", "limit"});
         const storage::ProcessGroupRankingQuery query{range.from, range.to, requireMetric(params),
             boundedLimit(params, detail::HISTORY_MAX_RANKED_GROUPS)};
+        const std::int64_t expectedTickCount = expectedTicks(range.from, range.to, sampleInterval);
         Json groups = Json::array();
         for (const storage::RankedProcessGroup& group : open(deadline)->readTopProcessGroups(query)) {
             Json encoded{{"name", text::toUtf8(group.name)}};
             encodeGroupStatistics(encoded, group.statistics);
+            if (query.metric == storage::ProcessGroupMetric::CpuTime) {
+                encoded["cpuPercentOfRange"] = encodePercentOfRange(group.cpuPercentSum, expectedTickCount);
+            }
             groups.push_back(std::move(encoded));
         }
         return {{"monitoringState", readState()},
-            {"expectedTickCount", expectedTicks(range.from, range.to, sampleInterval)}, {"groups", std::move(groups)}};
+            {"expectedTickCount", expectedTickCount}, {"groups", std::move(groups)}};
     }
 };
 

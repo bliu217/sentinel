@@ -34,8 +34,11 @@ namespace detail { struct HistoryInputs; }
  *   groups in request order; `savedGroupNames`, the groups the range did save, at most 100, those
  *   saved on the most ticks first and ties by name; and `savedGroupCount`, how many groups it
  *   saved in all. All three are absent when every requested group was saved.
- * - `topProcessGroups {from, to, metric, limit}`: process groups ranked by average CPU or
- *   working set over `[from, to)`, at most 100.
+ * - `topProcessGroups {from, to, metric, limit}`: process groups ranked over `[from, to)`, at most
+ *   100, by `metric`: `Cpu`, average CPU over the ticks that measured the group; `CpuTime`, the sum
+ *   of its CPU percentages over those ticks; or `Memory`, average working set. By `CpuTime` each
+ *   group also has `cpuPercentOfRange`, that sum over the range's expected ticks: a lower bound on
+ *   its average share of the machine's CPU, null when it was never measured or no tick was expected.
  * - `gaps {from, to, cursor?, limit?}`: monitoring gaps that overlap `[from, to)`, each with its
  *   start, end, and cause, in pages of `limit` as for `anomalies`, with `recordedSince`, the time
  *   gaps have been recorded since.
