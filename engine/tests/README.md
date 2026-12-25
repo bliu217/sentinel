@@ -19,6 +19,7 @@ The MCP adapter's tests are in `integrations/mcp/tests/mcp_test.cpp`, built as `
 | `monitoring_test.cpp` | The monitoring owner and shared client; see below |
 | `monitoring_test_owner.cpp` | `sentinel_test_owner`: a separate-process owner, plus helpers that send Ctrl+C to or close another process's console |
 | `monitoring_cli_paths.cpp` | Data-path substitutes linked into `sentinel_test_cli`, so the production CLI entry point never touches the user's data |
+| `monitoring_cli_channel.cpp` | The owner channel substitute linked into `sentinel_test_cli`, read from `SENTINEL_TEST_CHANNEL` |
 
 `SystemCollector` stays out of unit tests. Its CPU transform logic is tested separately; the Win32 reads are thin wrappers.
 
@@ -62,7 +63,8 @@ pipe access policy, and cooperative shutdown. A separate `sentinel_test_owner`
 fixture proves process independence and cleanup. Real `sentinel status` processes
 and duplicate `sentinel start` rejection are exercised without opening the user's
 telemetry database. Production endpoint tests skip if an owner already exists. A test executable built
-from the unchanged production CLI entrypoint substitutes only data-path functions;
+from the unchanged production CLI entrypoint substitutes only data-path functions
+and the owner channel (`SENTINEL_TEST_CHANNEL`, which these tests set to the production one);
 it receives real Ctrl+C events and real console-window close events in a hidden
 console, records the cooperative stop, releases ownership, and restarts without
 touching the user's database. `sentinel query status` and `sentinel status` print the

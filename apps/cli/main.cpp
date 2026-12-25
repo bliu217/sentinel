@@ -1,3 +1,4 @@
+#include "channel.h"
 #include "sentinel/monitoring/client.h"
 #include "sentinel/monitoring/owner_host.h"
 #include "sentinel/paths.h"
@@ -171,7 +172,8 @@ void printUsage() {
 
 /** Print the owner's raw response; a typed error exits with QUERY_REFUSED, a transport failure with 1. */
 [[nodiscard]] int queryCommand(const std::string& method, const nlohmann::json& params) {
-    const sentinel::monitoring::Response response = sentinel::monitoring::MonitoringClient().request(method, params);
+    const sentinel::monitoring::MonitoringClient client(sentinel::cli::monitoringChannel());
+    const sentinel::monitoring::Response response = client.request(method, params);
     std::cout << response.raw << '\n';
     return response.error ? QUERY_REFUSED : 0;
 }
@@ -205,7 +207,7 @@ void printUsage() {
     config.validate();
     // Reports the stop when it goes, by which time the host has ended the worker and pipe owner.
     const ConsoleStopHandler console;
-    sentinel::monitoring::runOwner(config, sentinel::monitoring::DEFAULT_CHANNEL, console.stopRequested());
+    sentinel::monitoring::runOwner(config, sentinel::cli::monitoringChannel(), console.stopRequested());
     return 0;
 }
 
