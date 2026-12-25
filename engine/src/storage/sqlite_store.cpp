@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
-#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -933,7 +932,8 @@ struct GroupRowColumn {
     const std::string measured = hasColumn(db, "tick_process_groups", "measured_process_count")
         ? "g.measured_process_count" : "NULL";
     return "SELECT " + bucket + ",g.group_name,g.cpu_percent,g.working_set_bytes,g.private_bytes," + measured
-        // CROSS JOIN makes SQLite read tick by tick, which keeps each tick's rows together.
+        // CROSS JOIN makes SQLite read tick by tick, which keeps each tick's rows together. It chose
+        // that order without it too, so the ranking's plan is the same.
         + ",g.process_count,t.id FROM ticks t CROSS JOIN tick_process_groups g ON g.tick_id=t.id "
         "WHERE t.utc_ms>=:from AND t.utc_ms<:to";
 }
@@ -1075,7 +1075,7 @@ struct RankedSpelling {
 /** A process group with rows in the range of a series. */
 struct SavedGroupTotal {
     /** The group's totals per bucket; null when nobody requested it. */
-    std::vector<ProcessGroupTotal>* requested{};
+    std::vector<ProcessGroupTotal>* requestedTotals{};
     /** Ticks that saved the group, each once however many of its aliases it was saved under. */
     std::int64_t tickCount{};
     std::optional<std::int64_t> lastTickId;
@@ -1107,46 +1107,41 @@ ProcessGroupSeriesResult SQLiteReader::readProcessGroupSeries(const BucketedRang
     ProcessGroupSeriesResult result;
     using BucketTotals = std::vector<ProcessGroupTotal>;
     ByProcessGroup<BucketTotals> totals;
-    // Each requested group's totals, in the order requested.
-    std::vector<const BucketTotals*> requestedTotals;
-    // The canonical name of each requested group, once, in the order requested.
-    std::vector<std::wstring> requestedNames;
+    // Each of `groups`' entry in `totals`, in the order requested. Names of one group share its entry.
+    std::vector<const ByProcessGroup<BucketTotals>::value_type*> requestedGroups;
     for (const std::wstring& group : groups) {
         result.series.push_back({group, layOutBuckets<ProcessGroupBucket>(query)});
-        const auto [requested, isNew] = totals.try_emplace(telemetry::canonicalProcessGroupName(group),
-            static_cast<std::size_t>(query.bucketCount()));
-        requestedTotals.push_back(&requested->second);
-        if (isNew) requestedNames.push_back(requested->first);
+        requestedGroups.push_back(&*totals.try_emplace(telemetry::canonicalProcessGroupName(group),
+            static_cast<std::size_t>(query.bucketCount())).first);
     }
-    // A database older than saved process groups never saved any.
-    if (!hasTable(db_, "tick_process_groups")) {
-        result.unsavedGroups = std::move(requestedNames);
-        return result;
-    }
-    Statement rows(db_, groupRowsSql(db_, BUCKET_OF_TICK).c_str());
-    bindBuckets(rows, query);
     ByProcessGroup<SavedGroupTotal> saved;
-    GroupValueBySavedName<SavedGroupTotal*> savedBySavedName;
-    while (rows.stepRow()) {
-        SavedGroupTotal& group = *savedBySavedName.findValue(rows, [&](const std::wstring& name) {
-            const auto requested = totals.find(name);
-            return &saved.try_emplace(name, requested == totals.end() ? nullptr : &requested->second).first->second;
-        });
-        group.countTick(rows);
-        if (group.requested == nullptr) continue;
-        const auto bucket = static_cast<std::size_t>(sqlite3_column_int64(rows.get(), GroupRowColumn::BUCKET));
-        group.requested->at(bucket).addRow(rows);
+    // A database older than saved process groups never saved any.
+    if (hasTable(db_, "tick_process_groups")) {
+        Statement rows(db_, groupRowsSql(db_, BUCKET_OF_TICK).c_str());
+        bindBuckets(rows, query);
+        GroupValueBySavedName<SavedGroupTotal*> groupsBySavedName;
+        while (rows.stepRow()) {
+            SavedGroupTotal& group = *groupsBySavedName.findValue(rows, [&](const std::wstring& name) {
+                const auto requested = totals.find(name);
+                return &saved.try_emplace(name, requested == totals.end() ? nullptr : &requested->second).first->second;
+            });
+            group.countTick(rows);
+            if (group.requestedTotals == nullptr) continue;
+            const auto bucket = static_cast<std::size_t>(sqlite3_column_int64(rows.get(), GroupRowColumn::BUCKET));
+            group.requestedTotals->at(bucket).addRow(rows);
+        }
     }
     for (std::size_t index = 0; index < result.series.size(); ++index) {
+        const auto& [name, bucketTotals] = *requestedGroups[index];
         std::vector<ProcessGroupBucket>& buckets = result.series[index].buckets;
-        std::ranges::transform(buckets, *requestedTotals[index], buckets.begin(),
+        std::ranges::transform(buckets, bucketTotals, buckets.begin(),
             [](ProcessGroupBucket bucket, const ProcessGroupTotal& total) {
                 bucket.statistics = total.summarize();
                 return bucket;
             });
+        const bool isListed = std::ranges::find(result.unsavedGroups, name) != result.unsavedGroups.end();
+        if (!saved.contains(name) && !isListed) result.unsavedGroups.push_back(name);
     }
-    std::ranges::copy_if(requestedNames, std::back_inserter(result.unsavedGroups),
-        [&saved](const std::wstring& name) { return !saved.contains(name); });
     result.savedGroups = orderByTickCount(saved);
     return result;
 }

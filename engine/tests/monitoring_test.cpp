@@ -305,6 +305,17 @@ protected:
             return history.answer(method, params);
         };
     }
+    /** An owner's answer over the pipe for `groups` of `database`, in one bucket over `[0, to)`. */
+    [[nodiscard]] nlohmann::json readProcessGroupSeries(const std::filesystem::path& database, int to,
+        nlohmann::json groups) {
+        Monitor monitor({}, directory / "diagnostics.log", inputs());
+        const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+        MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+        const Response response = MonitoringClient(channel).request("processGroupSeries",
+            {{"from", 0}, {"to", to}, {"bucket", to}, {"groups", std::move(groups)}});
+        EXPECT_TRUE(response.result) << response.raw;
+        return response.result.value_or(nlohmann::json::object());
+    }
 };
 
 TEST_F(MonitoringTest, ClientReadsOnlySavedPassAndKeepsIndependentCopies) {
@@ -2665,18 +2676,8 @@ TEST_F(MonitoringTest, ProcessGroupSeriesListsUnsavedGroupsAndTheSavedGroupNames
         {1'000, {{L"chrome.exe", 10, 100, 10, 1, 1}, {L"Cursor", 10, 100, 10, 1, 1}}},
         // Outside the range, so not saved in it.
         {5'000, {{L"chrom.exe", 10, 100, 10, 1, 1}, {L"late.exe", 10, 100, 10, 1, 1}}}});
-    Monitor monitor({}, directory / "diagnostics.log", inputs());
-    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
-    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
-    const MonitoringClient client(channel);
-    const auto query = [&](nlohmann::json groups) {
-        const Response response = client.request("processGroupSeries",
-            {{"from", 0}, {"to", 5'000}, {"bucket", 5'000}, {"groups", std::move(groups)}});
-        EXPECT_TRUE(response.result) << response.raw;
-        return response.result.value_or(nlohmann::json::object());
-    };
 
-    const nlohmann::json mixed = query({"Chrom.exe", "CHROME.exe"});
+    const nlohmann::json mixed = readProcessGroupSeries(database, 5'000, {"Chrom.exe", "CHROME.exe"});
     EXPECT_EQ(mixed.at("unsavedGroups"), nlohmann::json::array({"chrom.exe"}));
     // chrome.exe was saved on the most ticks; Cursor and WSL tie, so by name.
     EXPECT_EQ(mixed.at("savedGroupNames"), nlohmann::json({"chrome.exe", "Cursor", "WSL"}));
@@ -2694,7 +2695,7 @@ TEST_F(MonitoringTest, ProcessGroupSeriesListsUnsavedGroupsAndTheSavedGroupNames
              "lowestCoverage": {"measuredProcessCount": 1, "processCount": 1}}]}])"));
 
     // Every requested group was saved, one of them requested by an alias: none of the three fields.
-    const nlohmann::json allSaved = query({"chrome.exe", "cursor.exe"});
+    const nlohmann::json allSaved = readProcessGroupSeries(database, 5'000, {"chrome.exe", "cursor.exe"});
     EXPECT_EQ(allSaved.size(), 2u) << allSaved;
     EXPECT_TRUE(allSaved.contains("monitoringState"));
     EXPECT_EQ(allSaved.at("groups").size(), 2u);
@@ -2709,26 +2710,16 @@ TEST_F(MonitoringTest, ProcessGroupSeriesJudgesUnsavedGroupsByGroupNotSpellingAn
         // Saved, though no member was measured.
         {1'000, {{L"Chrome.EXE", 10, 100, 10, 1, 1}, {L"idle.exe", std::nullopt, 100, 10, 1, 0},
             {L"Cursor", 10, 100, 10, 1, 1}}}});
-    Monitor monitor({}, directory / "diagnostics.log", inputs());
-    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
-    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
-    const MonitoringClient client(channel);
-    const auto query = [&](nlohmann::json groups) {
-        const Response response = client.request("processGroupSeries",
-            {{"from", 0}, {"to", 2'000}, {"bucket", 2'000}, {"groups", std::move(groups)}});
-        EXPECT_TRUE(response.result) << response.raw;
-        return response.result.value_or(nlohmann::json::object());
-    };
 
     // Aliases, letter case, and a group no pass measured are all saved.
-    const nlohmann::json allSaved = query({"CURSOR.exe", "vmmemwsl", "IDLE.exe"});
+    const nlohmann::json allSaved = readProcessGroupSeries(database, 2'000, {"CURSOR.exe", "vmmemwsl", "IDLE.exe"});
     for (const char* field : {"unsavedGroups", "savedGroupNames", "savedGroupCount"}) {
         EXPECT_FALSE(allSaved.contains(field)) << field << " in " << allSaved;
     }
 
     // Unsaved groups come once each, in request order, even in two spellings `groups` answers separately.
-    const nlohmann::json unsaved = query({"zoom.exe", "\xC3\xA9" "diteur.exe", "wsl", "\xC3\x89" "diteur.exe",
-        "ZOOM.exe", "absent.exe"});
+    const nlohmann::json unsaved = readProcessGroupSeries(database, 2'000,
+        {"zoom.exe", "\xC3\xA9" "diteur.exe", "wsl", "\xC3\x89" "diteur.exe", "ZOOM.exe", "absent.exe"});
     EXPECT_EQ(unsaved.at("unsavedGroups"), nlohmann::json({"zoom.exe", "\xC3\xA9" "diteur.exe", "absent.exe"}));
     EXPECT_EQ(unsaved.at("groups").size(), 5u);
     EXPECT_EQ(unsaved.at("savedGroupNames"), nlohmann::json({"chrome.exe", "Cursor", "idle.exe", "WSL"}));
@@ -2800,16 +2791,20 @@ TEST_F(MonitoringTest, ProcessGroupSeriesReadsTheRangeOnceWhetherOrNotAGroupWasS
     detail::HistoryInputs historyInputs;
     historyInputs.steadyNow = [&] { ++checks; return std::chrono::steady_clock::time_point{}; };
     const HistoryQueries history(database, [] { return MonitoringState::Operating; }, 1s, std::move(historyInputs));
-    const auto countChecks = [&](nlohmann::json groups) {
+    const auto countChecks = [&](const char* method, nlohmann::json params) {
+        params.update({{"from", 0}, {"to", 300'000}});
         checks = 0;
-        const auto answer = history.answer("processGroupSeries",
-            {{"from", 0}, {"to", 300'000}, {"bucket", 300'000}, {"groups", std::move(groups)}});
-        EXPECT_TRUE(answer && std::holds_alternative<nlohmann::json>(*answer));
+        const auto answer = history.answer(method, params);
+        EXPECT_TRUE(answer && std::holds_alternative<nlohmann::json>(*answer)) << method;
         return checks;
     };
-    const std::int64_t allSaved = countChecks({"app1.exe"});
-    EXPECT_GT(allSaved, 50);
-    EXPECT_EQ(countChecks({"app1.exe", "missing.exe", "absent.exe"}), allSaved);
+    // The ranking reads the same rows of the range, once.
+    const std::int64_t oneRead = countChecks("topProcessGroups", {{"metric", "Cpu"}, {"limit", 1}});
+    EXPECT_GT(oneRead, 50);
+    const std::int64_t allSaved = countChecks("processGroupSeries", {{"bucket", 300'000}, {"groups", {"app1.exe"}}});
+    EXPECT_LT(allSaved, oneRead * 5 / 4);
+    EXPECT_EQ(countChecks("processGroupSeries",
+        {{"bucket", 300'000}, {"groups", {"app1.exe", "missing.exe", "absent.exe"}}}), allSaved);
 }
 
 TEST_F(MonitoringTest, ProcessGroupQueriesTreatNamesThatDifferOnlyInCaseBeyondAsciiAsOneGroup) {

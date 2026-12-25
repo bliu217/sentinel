@@ -261,8 +261,8 @@ request order. Each bucket has `startUtcMs`, `endUtcMs`, `expectedTickCount` as 
 
 A group the range never saved is answered with empty buckets. That can mean a wrong name, a
 group not busy enough to be saved, or time in which Sentinel saved nothing; it never shows
-that the group was quiet. When the range saved no row of at least one requested group, the
-result also has:
+that the group was quiet. When at least one requested group was saved on no tick in the
+range, the result also has:
 
 - `unsavedGroups`: the names of those groups, each once, in request order.
 - `savedGroupNames`: the groups the range did save, those saved on the most ticks first,

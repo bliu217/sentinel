@@ -163,7 +163,7 @@ struct ProcessGroupSeries {
 /** The requested process groups' series over a range, and which groups the range saved. */
 struct ProcessGroupSeriesResult {
     std::vector<ProcessGroupSeries> series;
-    /** Canonical names of the requested groups with no saved rows in the range, each group once, in request order. */
+    /** Canonical names of the requested groups saved on no tick in the range, each group once, in request order. */
     std::vector<std::wstring> unsavedGroups;
     /**
      * Canonical names of every group saved in the range, each group once: those saved on the most

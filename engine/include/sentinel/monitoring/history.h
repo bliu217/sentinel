@@ -29,8 +29,8 @@ namespace detail { struct HistoryInputs; }
  *   null statistics.
  * - `processGroupSeries {from, to, bucket, groups}`: the same buckets per named process group,
  *   at most 20 names, with CPU over the passes on which a member was measured, working set and
- *   private bytes, and the bucket's lowest member coverage, null when unknown. When the range
- *   saved no row of a requested group, the answer also has `unsavedGroups`, the names of those
+ *   private bytes, and the bucket's lowest member coverage, null when unknown. When a requested
+ *   group was saved on no tick in the range, the answer also has `unsavedGroups`, the names of those
  *   groups in request order; `savedGroupNames`, the groups the range did save, at most 100, those
  *   saved on the most ticks first and ties by name; and `savedGroupCount`, how many groups it
  *   saved in all. All three are absent when every requested group was saved.
