@@ -29,6 +29,10 @@ add_library(sentinel_client STATIC src/monitoring/protocol.cpp src/monitoring/pi
 target_include_directories(sentinel_client PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(sentinel_client PUBLIC sentinel_text nlohmann_json::nlohmann_json Advapi32)
 
+# Runs the owner over the engine and the pipe, for each executable that can be the owner.
+add_library(sentinel_owner_host STATIC src/monitoring/owner_host.cpp)
+target_link_libraries(sentinel_owner_host PUBLIC sentinel_engine sentinel_client)
+
 if(MSVC)
     foreach(target sentinel_text sentinel_engine sentinel_client)
         target_compile_options(${target} PUBLIC /W4 /permissive-)

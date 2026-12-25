@@ -77,7 +77,8 @@ When the owner was also recovering when the machine slept, that one gap is `Susp
 The root CMake project coordinates the engine, the CLI, and the MCP adapter. The engine builds as
 `sentinel_engine`; `sentinel_telemetry` remains a CMake alias. The shared client
 builds as `sentinel_client` without SQLite or collector dependencies. Both use
-`sentinel_text` (`sentinel/text_encoding.h`) for UTF-8/UTF-16 conversion. The MCP adapter
+`sentinel_text` (`sentinel/text_encoding.h`) for UTF-8/UTF-16 conversion. `sentinel_owner_host`
+(`sentinel/monitoring/owner_host.h`) runs the owner over both; the CLI links it. The MCP adapter
 links only `sentinel_client` (ADR 0005).
 Executables are written to the root of the build directory. The planned desktop GUI will live
 in `apps/desktop/` when implemented.

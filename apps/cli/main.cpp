@@ -1,5 +1,5 @@
 #include "sentinel/monitoring/client.h"
-#include "sentinel/monitoring/history.h"
+#include "sentinel/monitoring/owner_host.h"
 #include "sentinel/paths.h"
 #include "sentinel/storage/archive_manager.h"
 #include "sentinel/storage/sqlite_store.h"
@@ -14,7 +14,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 
 #include <windows.h>
@@ -65,7 +64,8 @@ public:
     }
     ConsoleStopHandler(const ConsoleStopHandler&) = delete;
     ConsoleStopHandler& operator=(const ConsoleStopHandler&) = delete;
-    void waitForStopRequest() const { WaitForSingleObject(g_stopRequested, INFINITE); }
+    /** Set once a console event asks the owner to stop. */
+    [[nodiscard]] HANDLE stopRequested() const noexcept { return g_stopRequested; }
 };
 
 void printUsage() {
@@ -203,21 +203,9 @@ void printUsage() {
         }
     }
     config.validate();
-    // Declared first so the stop is reported only after the worker and pipe owner are gone.
+    // Reports the stop when it goes, by which time the host has ended the worker and pipe owner.
     const ConsoleStopHandler console;
-    sentinel::monitoring::Monitor monitor(config, sentinel::paths::databasePath(),
-        sentinel::paths::localDataDirectory() / "diagnostics.log");
-    // History is answered on its own read-only connections, never the monitor's (ADR 0003).
-    const sentinel::monitoring::HistoryQueries history(sentinel::paths::databasePath(),
-        [&monitor] { return monitor.state(); }, config.sampleInterval);
-    sentinel::monitoring::MonitoringOwner owner([&monitor] { return monitor.read(); },
-        sentinel::monitoring::DEFAULT_CHANNEL,
-        [&history](const std::string& method, const nlohmann::json& params) { return history.answer(method, params); });
-    std::filesystem::create_directories(sentinel::paths::localDataDirectory());
-    std::jthread worker([&monitor](std::stop_token stop) { monitor.run(stop); });
-    console.waitForStopRequest();
-    worker.request_stop();
-    worker.join();
+    sentinel::monitoring::runOwner(config, sentinel::monitoring::DEFAULT_CHANNEL, console.stopRequested());
     return 0;
 }
 
