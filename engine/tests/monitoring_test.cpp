@@ -4372,6 +4372,74 @@ TEST_F(BackgroundOwnerTest, StartReportsWhyTheOwnerCouldNotStartAndFails) {
     EXPECT_THROW(static_cast<void>(MonitoringClient(channel).read()), ConnectionError);
 }
 
+TEST_F(BackgroundOwnerTest, DatabaseSizeCapReachesTheBackgroundOwner) {
+    // About 3 MiB of history from the last hour, which only a cap can remove.
+    const std::int64_t hourAgo = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count() - 3'600'000;
+    std::vector<SavedGroupTick> ticks;
+    for (int tick = 0; tick < 150; ++tick) {
+        SavedGroupTick history{.utcMs = hourAgo + tick * 1000};
+        for (int group = 0; group < 200; ++group) {
+            history.groups.push_back({.name = L"group-with-a-long-name-to-fill-the-database-" + std::to_wstring(group),
+                .cpuUsagePercent = 1.0, .workingSetBytes = 1000, .privateBytes = 500, .processCount = 1, .measured = 1});
+        }
+        ticks.push_back(std::move(history));
+    }
+    saveGroupTicks(directory / "sentinel.db", ticks);
+    const auto countSavedTicks = [&] {
+        const Response response = MonitoringClient(channel).request("systemSeries",
+            {{"from", hourAgo}, {"to", hourAgo + 150'000}, {"bucket", 150'000}});
+        EXPECT_TRUE(response.result) << response.raw;
+        return response.result ? response.result->at("buckets").at(0).at("tickCount").get<int>() : -1;
+    };
+    const auto hasSavedTick = [&] {
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (MonitoringClient(channel).read().snapshot) return true;
+            std::this_thread::sleep_for(10ms);
+        }
+        return false;
+    };
+
+    // Retention runs before the first save, so by then an uncapped owner has kept everything.
+    ASSERT_EQ(installedCli(L"start --background").first, 0u);
+    ASSERT_TRUE(hasSavedTick());
+    EXPECT_EQ(countSavedTicks(), 150);
+    ASSERT_EQ(installedCli(L"stop").first, 0u);
+
+    const auto [code, printed] = installedCli(L"start --background --max-db-size-mib 1");
+    ASSERT_EQ(code, 0u) << printed;
+    ASSERT_TRUE(hasSavedTick());
+    EXPECT_LT(countSavedTicks(), 150);
+    ASSERT_EQ(installedCli(L"stop").first, 0u);
+
+    const auto [reorderedCode, reordered] = installedCli(L"start --max-db-size-mib 1 --background");
+    EXPECT_EQ(reorderedCode, 0u) << reordered;
+}
+
+TEST_F(BackgroundOwnerTest, InvalidDatabaseSizeCapIsRefusedAlikeByEachWayToStart) {
+    for (const std::wstring& cap : {L"0", L"-1", L"abc", L"5x", L"1.5", L"8796093022208", L"99999999999999999999"}) {
+        const auto [foregroundCode, foreground] = installedCli(L"start --max-db-size-mib " + cap);
+        EXPECT_EQ(foregroundCode, 1u) << foreground;
+        const auto [code, printed] = installedCli(L"start --background --max-db-size-mib " + cap);
+        EXPECT_EQ(code, 1u) << printed;
+        EXPECT_EQ(printed, foreground);
+        // Autostart runs the background executable directly, so it checks the cap itself.
+        const auto [directCode, direct] = runCliPrinting(L"--max-db-size-mib " + cap,
+            directory / "direct-output.txt", backgroundExecutable);
+        EXPECT_EQ(directCode, 1u) << direct;
+        EXPECT_EQ("Sentinel: " + direct, foreground);
+    }
+    for (const std::wstring& arguments : {L"--background --max-db-size-mib", L"--background --background",
+             L"--max-db-size-mib 1 --max-db-size-mib 1", L"--background --unknown"}) {
+        const auto [code, printed] = installedCli(L"start " + arguments);
+        EXPECT_EQ(code, 1u) << printed;
+        EXPECT_NE(printed.find("Usage:"), std::string::npos) << arguments << printed;
+    }
+    EXPECT_EQ(runCliPrinting(L"--unknown", directory / "direct-output.txt", backgroundExecutable).first, 1u);
+    EXPECT_THROW(static_cast<void>(MonitoringClient(channel).read()), ConnectionError);
+}
+
 TEST_F(MonitoringTest, StopGivesUpAtItsDeadlineWhetherTheOwnerIsBusyOrNeverAnswers) {
     const std::wstring name = L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel;
     const HANDLE pipe = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1,

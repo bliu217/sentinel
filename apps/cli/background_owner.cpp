@@ -70,7 +70,7 @@ private:
 /** A `sentinel-background.exe` this process launched, and the pipe on which it says why it failed. */
 class BackgroundProcess {
 public:
-    explicit BackgroundProcess(const std::filesystem::path& executable) {
+    BackgroundProcess(const std::filesystem::path& executable, const std::wstring& arguments) {
         SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
         HANDLE read{};
         HANDLE write{};
@@ -87,7 +87,7 @@ public:
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_FORCEOFFFEEDBACK;
         startup.StartupInfo.hStdError = childError.get();
         startup.lpAttributeList = inherited.get();
-        std::wstring command = L"\"" + executable.wstring() + L"\"";
+        std::wstring command = L"\"" + executable.wstring() + L"\" " + arguments;
         PROCESS_INFORMATION started{};
         // Its own folder as the current directory, so it does not keep the terminal's folder in use.
         if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT,
@@ -128,8 +128,9 @@ private:
 
 }  // namespace
 
-void startBackgroundOwner(const std::wstring& channel) {
-    const BackgroundProcess owner(backgroundExecutable());
+void startBackgroundOwner(const MonitoringConfig& config, const std::wstring& channel) {
+    const BackgroundProcess owner(backgroundExecutable(),
+        L"--max-db-size-mib " + std::to_wstring(config.maxDatabaseSizeMiB));
     const monitoring::MonitoringClient client(channel);
     const auto deadline = std::chrono::steady_clock::now() + ANSWER_WAIT;
     while (std::chrono::steady_clock::now() < deadline) {

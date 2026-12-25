@@ -5,10 +5,21 @@
 #include "sentinel/monitoring/history.h"
 #include "sentinel/paths.h"
 
+#include <cstddef>
 #include <filesystem>
+#include <stdexcept>
 #include <thread>
 
 namespace sentinel::monitoring {
+
+MonitoringConfig configWithDatabaseSizeCap(const std::string& mebibytes) {
+    MonitoringConfig config;
+    std::size_t consumed = 0;
+    config.maxDatabaseSizeMiB = std::stoull(mebibytes, &consumed);
+    if (consumed != mebibytes.size()) throw std::invalid_argument("Invalid database size cap");
+    config.validate();
+    return config;
+}
 
 void runOwner(const MonitoringConfig& config, const std::wstring& channel, HANDLE stopRequested) {
     // Before the endpoint exists, so an owner that answers a client has not yet to fail on this.

@@ -74,7 +74,7 @@ public:
 
 void printUsage() {
     std::cerr << "Usage:\n"
-              << "  sentinel start [--max-db-size-mib N]\n"
+              << "  sentinel start [--background] [--max-db-size-mib N]\n"
               << "  sentinel stop\n"
               << "  sentinel status\n"
               << "  sentinel query METHOD [--params JSON]\n"
@@ -196,24 +196,25 @@ void printUsage() {
 }
 
 [[nodiscard]] int startCommand(int argc, char* argv[]) {
-    if (argc == 3 && std::string_view(argv[2]) == "--background") {
-        sentinel::cli::startBackgroundOwner(sentinel::cli::monitoringChannel());
+    bool isBackground = false;
+    std::optional<std::string> databaseSizeCap;
+    for (int index = 2; index < argc; ++index) {
+        const std::string_view option = argv[index];
+        if (option == "--background" && !isBackground) {
+            isBackground = true;
+        } else if (option == "--max-db-size-mib" && !databaseSizeCap && index + 1 < argc) {
+            databaseSizeCap = argv[++index];
+        } else {
+            printUsage(); return 1;
+        }
+    }
+    const sentinel::MonitoringConfig config = databaseSizeCap ?
+        sentinel::monitoring::configWithDatabaseSizeCap(*databaseSizeCap) : sentinel::MonitoringConfig{};
+    if (isBackground) {
+        sentinel::cli::startBackgroundOwner(config, sentinel::cli::monitoringChannel());
         std::cout << "Sentinel monitoring owner started in the background\n";
         return 0;
     }
-    sentinel::MonitoringConfig config;
-    if (argc != 2) {
-        if (argc != 4 || std::string_view(argv[2]) != "--max-db-size-mib") {
-            printUsage(); return 1;
-        }
-        const std::string value = argv[3];
-        std::size_t consumed = 0;
-        config.maxDatabaseSizeMiB = std::stoull(value, &consumed);
-        if (consumed != value.size()) {
-            throw std::invalid_argument("Invalid database size cap");
-        }
-    }
-    config.validate();
     // Reports the stop when it goes, by which time the host has ended the worker and pipe owner.
     const ConsoleStopHandler console;
     sentinel::monitoring::runOwner(config, sentinel::cli::monitoringChannel(), console.stopRequested());
