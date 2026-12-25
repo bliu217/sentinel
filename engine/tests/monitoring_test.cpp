@@ -62,6 +62,9 @@ public:
     ChildProcess(const ChildProcess&) = delete;
     ChildProcess& operator=(const ChildProcess&) = delete;
     [[nodiscard]] DWORD getId() const noexcept { return process_.dwProcessId; }
+    [[nodiscard]] bool hasExited() const { return WaitForSingleObject(process_.hProcess, 0) == WAIT_OBJECT_0; }
+    /** Begin ending the process by force, without waiting for it to exit. */
+    void kill() const { TerminateProcess(process_.hProcess, 99); }
     [[nodiscard]] DWORD wait() const {
         if (WaitForSingleObject(process_.hProcess, 5000) != WAIT_OBJECT_0) throw std::runtime_error("Test child timed out");
         DWORD code{};
@@ -91,6 +94,17 @@ public:
     ~SharedCliDataDirectory() { SetEnvironmentVariableW(L"SENTINEL_TEST_DATA_DIRECTORY", nullptr); }
     SharedCliDataDirectory(const SharedCliDataDirectory&) = delete;
     SharedCliDataDirectory& operator=(const SharedCliDataDirectory&) = delete;
+};
+
+/** Point every `sentinel_test_cli` started while this lives at one owner channel. */
+class CliChannel {
+public:
+    explicit CliChannel(const std::wstring& channel) {
+        SetEnvironmentVariableW(L"SENTINEL_TEST_CHANNEL", channel.c_str());
+    }
+    ~CliChannel() { SetEnvironmentVariableW(L"SENTINEL_TEST_CHANNEL", nullptr); }
+    CliChannel(const CliChannel&) = delete;
+    CliChannel& operator=(const CliChannel&) = delete;
 };
 
 [[nodiscard]] DWORD runCli(const std::wstring& arguments) {
@@ -1312,6 +1326,7 @@ TEST_F(MonitoringTest, ProductionCliEntryPointStopsOnCtrlCAndCanRestart) {
         static_cast<void>(MonitoringClient().read());
         GTEST_SKIP() << "A monitoring owner already exists";
     } catch (const ConnectionError&) {}
+    const CliChannel productionChannel(DEFAULT_CHANNEL);
     for (int restart = 0; restart < 3; ++restart) {
         const bool duringRecovery = restart == 1;
         ChildProcess child(quote(executableDirectory() / "sentinel_test_cli.exe") + L" start", true,
@@ -1356,6 +1371,7 @@ TEST_F(MonitoringTest, ProductionCliEntryPointStopsCleanlyWhenItsConsoleCloses) 
         static_cast<void>(MonitoringClient().read());
         GTEST_SKIP() << "A monitoring owner already exists";
     } catch (const ConnectionError&) {}
+    const CliChannel productionChannel(DEFAULT_CHANNEL);
     for (int restart = 0; restart < 2; ++restart) {
         ChildProcess child(quote(executableDirectory() / "sentinel_test_cli.exe") + L" start", true);
         const std::filesystem::path dataDirectory = std::filesystem::temp_directory_path() /
@@ -1389,6 +1405,7 @@ TEST_F(MonitoringTest, ProductionCliQueryAndStatusPrintTheVersionTwoStatus) {
         static_cast<void>(MonitoringClient().read());
         GTEST_SKIP() << "A monitoring owner already exists";
     } catch (const ConnectionError&) {}
+    const CliChannel productionChannel(DEFAULT_CHANNEL);
     const SharedCliDataDirectory shared(directory);
     const auto cli = [&](const std::wstring& arguments, const std::string& name) {
         const auto output = directory / name;
@@ -1475,6 +1492,7 @@ TEST_F(MonitoringTest, ProductionCliArchiveAddWhileOwnerSavesKeepsOwnerOperating
         static_cast<void>(MonitoringClient().read());
         GTEST_SKIP() << "A monitoring owner already exists";
     } catch (const ConnectionError&) {}
+    const CliChannel productionChannel(DEFAULT_CHANNEL);
     const SharedCliDataDirectory shared(directory);
     ChildProcess owner(quote(executableDirectory() / "sentinel_test_cli.exe") + L" start", true);
     std::optional<MonitoringStatus> status;
@@ -1880,6 +1898,7 @@ TEST_F(MonitoringTest, AnomaliesQueryOnALockedDatabaseTimesOutWithinItsLimitNotT
     startup.cb = sizeof(startup);
     startup.dwFlags = STARTF_USESTDHANDLES;
     startup.hStdOutput = file;
+    startup.hStdError = file;
     std::wstring command = quote(executableDirectory() / "sentinel_test_cli.exe") + L" " + arguments;
     PROCESS_INFORMATION process{};
     const BOOL started = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
@@ -1888,7 +1907,7 @@ TEST_F(MonitoringTest, AnomaliesQueryOnALockedDatabaseTimesOutWithinItsLimitNotT
     if (!started) throw std::runtime_error("Cannot start the CLI");
     CloseHandle(process.hThread);
     DWORD code = 99;
-    if (WaitForSingleObject(process.hProcess, 10'000) == WAIT_OBJECT_0) GetExitCodeProcess(process.hProcess, &code);
+    if (WaitForSingleObject(process.hProcess, 20'000) == WAIT_OBJECT_0) GetExitCodeProcess(process.hProcess, &code);
     else TerminateProcess(process.hProcess, 99);
     CloseHandle(process.hProcess);
     return {code, fileContents(output)};
@@ -1909,6 +1928,7 @@ TEST_F(MonitoringTest, ProductionCliQueryAnomaliesReadsTheRunningOwnersDatabaseF
         static_cast<void>(MonitoringClient().read());
         GTEST_SKIP() << "A monitoring owner already exists";
     } catch (const ConnectionError&) {}
+    const CliChannel productionChannel(DEFAULT_CHANNEL);
     // History the owner saved an hour ago, recent enough to survive its startup retention.
     const int hourAgo = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count()) - 3600;
@@ -1995,6 +2015,7 @@ TEST_F(MonitoringTest, ProductionCliQuerySystemSeriesBucketsTheRunningOwnersSave
         static_cast<void>(MonitoringClient().read());
         GTEST_SKIP() << "A monitoring owner already exists";
     } catch (const ConnectionError&) {}
+    const CliChannel productionChannel(DEFAULT_CHANNEL);
     // Ticks the owner saved an hour ago, recent enough to survive its startup retention.
     const std::int64_t from = (std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count() - 3600) * 1000;
@@ -2049,6 +2070,7 @@ TEST_F(MonitoringTest, ProductionCliQueriesProcessGroupSeriesAndTopProcessGroups
         static_cast<void>(MonitoringClient().read());
         GTEST_SKIP() << "A monitoring owner already exists";
     } catch (const ConnectionError&) {}
+    const CliChannel productionChannel(DEFAULT_CHANNEL);
     // Ticks the owner saved an hour ago, recent enough to survive its startup retention.
     const std::int64_t from = (std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count() - 3600) * 1000;
@@ -3652,6 +3674,7 @@ TEST_F(MonitoringTest, ProductionCliOwnerRestartAfterCtrlCIsAStoppedGapAndAfterB
         static_cast<void>(MonitoringClient().read());
         GTEST_SKIP() << "A monitoring owner already exists";
     } catch (const ConnectionError&) {}
+    const CliChannel productionChannel(DEFAULT_CHANNEL);
     const SharedCliDataDirectory shared(directory);
     const auto startOwner = [&] {
         auto owner = std::make_unique<ChildProcess>(quote(executableDirectory() / "sentinel_test_cli.exe") + L" start",
@@ -3957,6 +3980,315 @@ TEST_F(MonitoringTest, OwnerThatCannotSubscribeToPowerNotificationsKeepsMonitori
     ASSERT_TRUE(status.health.lastFailure);
     EXPECT_EQ(status.health.lastFailure->source, "power");
     EXPECT_EQ(status.health.lastFailure->code, ERROR_ACCESS_DENIED);
+}
+
+/** The production CLI entry point as separate processes, on this test's own channel and data directory. */
+class CliStopTest : public MonitoringTest {
+protected:
+    const CliChannel cliChannel{channel};
+    const SharedCliDataDirectory cliDirectory{directory};
+
+    /** Run a CLI command to its end; its exit code, and everything it printed. */
+    [[nodiscard]] std::pair<DWORD, std::string> cli(const std::wstring& arguments) const {
+        return runCliPrinting(arguments, directory / "output.txt");
+    }
+    /** Start an owner in its own console and wait until its status satisfies `isReady`. */
+    [[nodiscard]] std::unique_ptr<ChildProcess> startOwner(
+        const std::function<bool(const MonitoringStatus&)>& isReady =
+            [](const MonitoringStatus& status) { return status.snapshot.has_value(); },
+        std::chrono::seconds limit = 5s) const {
+        auto owner = std::make_unique<ChildProcess>(
+            quote(executableDirectory() / "sentinel_test_cli.exe") + L" start", true);
+        const auto deadline = std::chrono::steady_clock::now() + limit;
+        while (std::chrono::steady_clock::now() < deadline) {
+            try { if (isReady(MonitoringClient(channel).read())) return owner; }
+            catch (const ConnectionError&) {}
+            std::this_thread::sleep_for(10ms);
+        }
+        ADD_FAILURE() << "The owner never became ready";
+        return owner;
+    }
+    /** Send an owner Ctrl+C, or Ctrl+Break, in its own console. */
+    static void interruptOwner(const ChildProcess& owner, const std::wstring& interruption = L"--interrupt") {
+        const ChildProcess interrupt(quote(executableDirectory() / "sentinel_test_owner.exe") + L" " + interruption +
+            L" " + std::to_wstring(owner.getId()));
+        EXPECT_EQ(interrupt.wait(), 0u);
+    }
+    /** Wait until no owner answers on the channel. */
+    [[nodiscard]] bool waitUntilUnreachable() const {
+        const std::wstring name = L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel;
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (!WaitNamedPipeW(name.c_str(), 1) && GetLastError() == ERROR_FILE_NOT_FOUND) return true;
+            std::this_thread::yield();
+        }
+        return false;
+    }
+    /** The causes of every recorded gap, oldest first, as the running owner answers them. */
+    [[nodiscard]] std::vector<std::string> gapCauses() const {
+        const std::int64_t utcNow = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        const Response response = MonitoringClient(channel).request("gaps",
+            {{"from", utcNow - 3'600'000}, {"to", utcNow + 3'600'000}});
+        EXPECT_TRUE(response.result) << response.raw;
+        std::vector<std::string> causes;
+        if (response.result) for (const auto& gap : response.result->at("gaps")) causes.push_back(gap.at("cause"));
+        return causes;
+    }
+};
+
+TEST_F(CliStopTest, StopReturnsOnceTheOwnerProcessHasExitedAndTheNextOwnerRecordsAnOwnerStoppedGap) {
+    const auto owner = startOwner();
+
+    const auto [code, printed] = cli(L"stop");
+
+    EXPECT_TRUE(owner->hasExited());
+    EXPECT_EQ(code, 0u) << printed;
+    EXPECT_NE(printed.find("stopped"), std::string::npos) << printed;
+    ASSERT_EQ(owner->wait(), 0u);
+    const auto next = startOwner();
+    EXPECT_EQ(gapCauses(), std::vector<std::string>{"OwnerStopped"});
+    EXPECT_EQ(cli(L"stop").first, 0u);
+}
+
+TEST_F(CliStopTest, StopWithNoOwnerRunningSaysSoAndSucceeds) {
+    const auto [code, printed] = cli(L"stop");
+    EXPECT_EQ(code, 0u) << printed;
+    EXPECT_NE(printed.find("No Sentinel monitoring owner is running"), std::string::npos) << printed;
+}
+
+TEST_F(CliStopTest, StopFailsAfterTenSecondsWhenTheOwnerDoesNotExitAndNeverEndsIt) {
+    // This test's own process serves the endpoint and never exits, so ending the owner would end the test.
+    const ScriptedOwner owner(channel, R"({"protocol":2,"result":{}})");
+    const auto started = std::chrono::steady_clock::now();
+
+    const auto [code, printed] = cli(L"stop");
+
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    EXPECT_EQ(code, 1u) << printed;
+    EXPECT_NE(printed.find("has not exited after 10 seconds"), std::string::npos) << printed;
+    // The CLI counts in system ticks, which are up to 16 ms coarse.
+    EXPECT_GE(elapsed, 9900ms);
+    EXPECT_LT(elapsed, 15s);
+}
+
+TEST_F(CliStopTest, StopOfAnOwnerTooOldToUnderstandItSaysToUseCtrlCAndFails) {
+    // What an owner older than `stop` answers to any method it does not know.
+    const ScriptedOwner owner(channel,
+        R"({"protocol":2,"error":{"kind":"UnknownMethod","message":"Unknown method: stop"}})");
+
+    const auto [code, printed] = cli(L"stop");
+
+    EXPECT_EQ(code, 1u) << printed;
+    EXPECT_NE(printed.find("Ctrl+C in its console"), std::string::npos) << printed;
+    EXPECT_EQ(nlohmann::json::parse(owner.request()),
+        nlohmann::json::parse(R"({"protocol":2,"method":"stop","params":{}})"));
+}
+
+TEST_F(CliStopTest, StopWorksWhileTheOwnerIsRecovering) {
+    // A directory where the database belongs makes every attempt to open it fail.
+    std::filesystem::create_directories(directory / "sentinel.db");
+    const auto owner = startOwner([](const MonitoringStatus& status) {
+        return status.health.state == MonitoringState::Recovering;
+    });
+
+    const auto [code, printed] = cli(L"stop");
+
+    EXPECT_TRUE(owner->hasExited());
+    EXPECT_EQ(code, 0u) << printed;
+    EXPECT_EQ(owner->wait(), 0u);
+}
+
+TEST_F(CliStopTest, StopOfAFailedOwnerIsACleanStopSoTheNextOwnerRecordsAnOwnerStoppedGap) {
+    // An earlier owner that ended without a clean stop, so only this owner's stop can make the gap clean.
+    const auto database = directory / "sentinel.db";
+    {
+        const auto minuteAgo = std::chrono::system_clock::now() - 1min;
+        sentinel::storage::SQLiteStore store(database);
+        store.recordOwnerStart(minuteAgo);
+        store.writeTick(minuteAgo + 1s, sentinel::telemetry::SystemSample{.cpuUsagePercent = 42,
+            .memoryUsedBytes = 73, .memoryAvailableBytes = 27, .utcTimestamp = minuteAgo + 1s}, std::nullopt, {});
+    }
+    // A directory where the database belongs exhausts the owner's recovery attempts after seven seconds.
+    std::filesystem::rename(database, directory / "aside.db");
+    std::filesystem::create_directory(database);
+    const auto owner = startOwner([](const MonitoringStatus& status) {
+        return status.health.state == MonitoringState::Failed;
+    }, 20s);
+    std::filesystem::remove(database);
+    std::filesystem::rename(directory / "aside.db", database);
+
+    const auto [code, printed] = cli(L"stop");
+
+    EXPECT_TRUE(owner->hasExited());
+    EXPECT_EQ(code, 0u) << printed;
+    EXPECT_EQ(owner->wait(), 0u);
+    const auto next = startOwner();
+    EXPECT_EQ(gapCauses(), std::vector<std::string>{"OwnerStopped"});
+    EXPECT_EQ(cli(L"stop").first, 0u);
+}
+
+TEST_F(CliStopTest, SeveralStopsAtOnceAllSucceedOnceTheOwnerHasExited) {
+    for (int round = 0; round < 5; ++round) {
+        const auto owner = startOwner();
+        std::vector<std::future<std::pair<DWORD, std::string>>> stops;
+        for (int index = 0; index < 6; ++index) stops.push_back(std::async(std::launch::async, [&, index] {
+            auto result = runCliPrinting(L"stop", directory / ("stop-" + std::to_string(index) + ".txt"));
+            EXPECT_TRUE(owner->hasExited()) << "stop returned first, printing: " << result.second;
+            return result;
+        }));
+        for (auto& stop : stops) {
+            const auto [code, printed] = stop.get();
+            EXPECT_EQ(code, 0u) << printed;
+        }
+        EXPECT_EQ(owner->wait(), 0u);
+    }
+}
+
+/** Owners started while this lives finish closing, but do not exit until it opens. */
+class ExitGate {
+public:
+    explicit ExitGate(const std::wstring& channel)
+        : event_(CreateEventW(nullptr, TRUE, FALSE, (L"Local\\sentinel-exit-gate-" + channel).c_str())) {
+        SetEnvironmentVariableW(L"SENTINEL_TEST_EXIT_GATE", (L"Local\\sentinel-exit-gate-" + channel).c_str());
+    }
+    ~ExitGate() { open(); stopApplying(); CloseHandle(event_); }
+    ExitGate(const ExitGate&) = delete;
+    ExitGate& operator=(const ExitGate&) = delete;
+    void open() const { SetEvent(event_); }
+    /** Leave processes started from now on, such as `sentinel stop`, to exit freely. */
+    void stopApplying() const { SetEnvironmentVariableW(L"SENTINEL_TEST_EXIT_GATE", nullptr); }
+private:
+    HANDLE event_;
+};
+
+TEST_F(CliStopTest, StopWaitsForAnOwnerThatNoLongerAnswersButHasNotExited) {
+    const ExitGate gate(channel);
+    const auto owner = startOwner();
+    gate.stopApplying();
+    interruptOwner(*owner);
+    ASSERT_TRUE(waitUntilUnreachable());
+
+    EXPECT_EQ(MonitoringClient(channel).stopOwner(300ms), StopOutcome::StillRunning);
+    auto stop = std::async(std::launch::async, [&] {
+        auto result = cli(L"stop");
+        EXPECT_TRUE(owner->hasExited());
+        return result;
+    });
+    EXPECT_EQ(stop.wait_for(500ms), std::future_status::timeout);
+    EXPECT_FALSE(owner->hasExited());
+    gate.open();
+
+    const auto [code, printed] = stop.get();
+    EXPECT_EQ(code, 0u) << printed;
+    EXPECT_NE(printed.find("stopped"), std::string::npos) << printed;
+    EXPECT_EQ(MonitoringClient(channel).stopOwner(300ms), StopOutcome::NotRunning);
+}
+
+TEST_F(CliStopTest, StopOfAnOwnerStartedWhileAnEarlierOneClosesWaitsForBoth) {
+    const ExitGate gate(channel);
+    const auto earlier = startOwner();
+    gate.stopApplying();
+    interruptOwner(*earlier);
+    ASSERT_TRUE(waitUntilUnreachable());
+    const auto next = startOwner();
+
+    auto stop = std::async(std::launch::async, [&] {
+        auto result = cli(L"stop");
+        EXPECT_TRUE(earlier->hasExited());
+        EXPECT_TRUE(next->hasExited());
+        return result;
+    });
+    EXPECT_EQ(next->wait(), 0u);
+    EXPECT_EQ(stop.wait_for(300ms), std::future_status::timeout);
+    gate.open();
+
+    const auto [code, printed] = stop.get();
+    EXPECT_EQ(code, 0u) << printed;
+}
+
+TEST_F(CliStopTest, StopWaitsForAProcessWindowsIsEndingAfterItsEndpointHasGone) {
+    // An owner that is killed says nothing first, so only the state of its process shows it is still there.
+    for (int round = 0; round < 10; ++round) {
+        const auto owner = startOwner();
+        owner->kill();
+        ASSERT_TRUE(waitUntilUnreachable());
+        EXPECT_EQ(MonitoringClient(channel).stopOwner(5s), StopOutcome::NotRunning);
+        EXPECT_TRUE(owner->hasExited());
+    }
+}
+
+TEST_F(CliStopTest, OwnerStillStopsOnCtrlCAndCtrlBreakAndRejectsADuplicate) {
+    for (const std::wstring& interruption : {std::wstring(L"--interrupt"), std::wstring(L"--break")}) {
+        const auto owner = startOwner();
+        const auto [code, printed] = cli(L"start");
+        EXPECT_EQ(code, 1u) << printed;
+        EXPECT_NE(printed.find("already running"), std::string::npos) << printed;
+        interruptOwner(*owner, interruption);
+        EXPECT_EQ(owner->wait(), 0u);
+    }
+    const auto next = startOwner();
+    EXPECT_EQ(gapCauses(), (std::vector<std::string>{"OwnerStopped", "OwnerStopped"}));
+    EXPECT_EQ(cli(L"stop").first, 0u);
+}
+
+TEST_F(MonitoringTest, StopGivesUpAtItsDeadlineWhetherTheOwnerIsBusyOrNeverAnswers) {
+    const std::wstring name = L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel;
+    const HANDLE pipe = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1,
+        4096, 4096, 0, nullptr);
+    ASSERT_NE(pipe, INVALID_HANDLE_VALUE);
+    const auto timeStop = [&] {
+        const auto started = std::chrono::steady_clock::now();
+        EXPECT_THROW(static_cast<void>(MonitoringClient(channel).stopOwner(300ms)), ConnectionError);
+        return std::chrono::steady_clock::now() - started;
+    };
+
+    // The endpoint takes the request and never answers it.
+    EXPECT_LT(timeStop(), 1500ms);
+    // Its only instance still belongs to the client that has left.
+    EXPECT_LT(timeStop(), 1500ms);
+    CloseHandle(pipe);
+}
+
+TEST_F(MonitoringTest, OwnerAnswersStopBeforeItBeginsToStop) {
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    std::promise<void> stopRequested;
+    auto stopping = stopRequested.get_future();
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, {}, [&] { stopRequested.set_value(); });
+    const std::wstring name = L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel;
+    const HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    ASSERT_NE(pipe, INVALID_HANDLE_VALUE);
+    std::string request = R"({"protocol":2,"method":"stop"})";
+    std::uint32_t size = static_cast<std::uint32_t>(request.size());
+    DWORD transferred{};
+    ASSERT_TRUE(WriteFile(pipe, &size, sizeof(size), &transferred, nullptr));
+    ASSERT_TRUE(WriteFile(pipe, request.data(), size, &transferred, nullptr));
+
+    // The client holds back its acknowledgement, and the owner does not stop while the answer is unread.
+    EXPECT_EQ(stopping.wait_for(300ms), std::future_status::timeout);
+    ASSERT_TRUE(ReadFile(pipe, &size, sizeof(size), &transferred, nullptr));
+    std::string response(size, '\0');
+    ASSERT_TRUE(ReadFile(pipe, response.data(), size, &transferred, nullptr));
+    EXPECT_EQ(nlohmann::json::parse(response), nlohmann::json::parse(R"({"protocol":2,"result":{}})"));
+    const std::byte acknowledgement{};
+    ASSERT_TRUE(WriteFile(pipe, &acknowledgement, 1, &transferred, nullptr));
+    EXPECT_EQ(stopping.wait_for(5s), std::future_status::ready);
+    CloseHandle(pipe);
+}
+
+TEST_F(MonitoringTest, StopIsRefusedWithParametersAndIsUnknownToAnOwnerThatCannotStop) {
+    std::atomic<int> stops{0};
+    {
+        MonitoringOwner owner([] { return MonitoringStatus{}; }, channel, {}, [&] { ++stops; });
+        const Response refused = MonitoringClient(channel).request("stop", {{"force", true}});
+        ASSERT_TRUE(refused.error) << refused.raw;
+        EXPECT_EQ(refused.error->kind, ErrorKind::InvalidParams);
+    }
+    EXPECT_EQ(stops, 0);
+    MonitoringOwner owner([] { return MonitoringStatus{}; }, channel);
+    const Response unknown = MonitoringClient(channel).request("stop");
+    ASSERT_TRUE(unknown.error) << unknown.raw;
+    EXPECT_EQ(unknown.error->kind, ErrorKind::UnknownMethod);
 }
 
 }  // namespace

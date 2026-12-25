@@ -17,8 +17,9 @@ The MCP adapter's tests are in `integrations/mcp/tests/mcp_test.cpp`, built as `
 | `process_telemetry_test.cpp` | Configuration validation, system process list decoding (idle process, malformed entries), real-Windows collector smoke tests, process CPU math and invalid deltas, first-sample baselines, process source baseline flags, PID reuse, disappearance, Cursor/WSL grouping, partial group CPU with measured-member counts, and top-group selection |
 | `text_encoding_test.cpp` | UTF-8/UTF-16 round trips, empty text, and rejection of invalid UTF-8 and unpaired surrogates |
 | `monitoring_test.cpp` | The monitoring owner and shared client; see below |
-| `monitoring_test_owner.cpp` | `sentinel_test_owner`: a separate-process owner, plus helpers that send Ctrl+C to or close another process's console |
+| `monitoring_test_owner.cpp` | `sentinel_test_owner`: a separate-process owner, plus helpers that send Ctrl+C or Ctrl+Break to, or close, another process's console |
 | `monitoring_cli_paths.cpp` | Data-path substitutes linked into `sentinel_test_cli`, so the production CLI entry point never touches the user's data |
+| `monitoring_cli_channel.cpp` | The owner channel substitute linked into `sentinel_test_cli`, read from `SENTINEL_TEST_CHANNEL` |
 
 `SystemCollector` stays out of unit tests. Its CPU transform logic is tested separately; the Win32 reads are thin wrappers.
 
@@ -62,7 +63,8 @@ pipe access policy, and cooperative shutdown. A separate `sentinel_test_owner`
 fixture proves process independence and cleanup. Real `sentinel status` processes
 and duplicate `sentinel start` rejection are exercised without opening the user's
 telemetry database. Production endpoint tests skip if an owner already exists. A test executable built
-from the unchanged production CLI entrypoint substitutes only data-path functions;
+from the unchanged production CLI entrypoint substitutes only data-path functions
+and the owner channel (`SENTINEL_TEST_CHANNEL`, which these tests set to the production one);
 it receives real Ctrl+C events and real console-window close events in a hidden
 console, records the cooperative stop, releases ownership, and restarts without
 touching the user's database. `sentinel query status` and `sentinel status` print the
@@ -73,6 +75,20 @@ stays Operating with no persistence diagnostics, and `archive` with no owner lea
 database byte-for-byte unchanged. Hourly retention is verified through the production
 SQLite engine with controlled clocks, without restarting the owner.
 The existing process collector smoke check remains enabled.
+
+`sentinel stop` is exercised through the production CLI entry point as separate processes
+(`CliStopTest`), always on the test's own channel and data directory, so these tests are not
+skipped while the user's own owner runs: the command returns only once the owner process has
+exited and the next owner records an `OwnerStopped` gap; it works on a `Recovering` and a
+`Failed` owner; it succeeds with no owner; several at once all succeed; against a scripted
+owner, it fails after 10 seconds without ending a process that does not exit, and names Ctrl+C
+when the owner answers `UnknownMethod`. The same fixture checks Ctrl+C, Ctrl+Break, and a
+duplicate `sentinel start`. Over the pipe, the owner does not begin to stop until its answer has
+been read, and refuses `stop` with parameters. An exit gate (`SENTINEL_TEST_EXIT_GATE`) holds an
+owner between giving up its endpoint and exiting: `stop` waits for that process, also when a new
+owner already runs, and reports it when time runs out. It also waits for a killed owner that
+Windows is still ending. One deadline covers a busy endpoint and one
+that never answers. Sign-out is not driven by a test.
 
 The `anomalies` history query is exercised the same way, against an owner reading a real
 temporary SQLite database: the half-open occurrence range with captured process groups

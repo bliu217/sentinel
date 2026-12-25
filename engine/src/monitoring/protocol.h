@@ -37,12 +37,19 @@ inline constexpr std::size_t HISTORY_MAX_SAVED_GROUP_NAMES = 100;
 
 [[nodiscard]] std::string encodeRequest(const std::string& method, const nlohmann::json& params);
 
+/** One encoded response, and whether it accepts a request to stop, which begins only once it is sent. */
+struct Answer {
+    std::string response;
+    bool isStopAccepted{false};
+};
+
 /**
  * Owner side: answer one encoded request with a result or a typed error. `status` is answered
- * from `readStatus`; any other method from `methods`, when set. Never throws for bad input.
+ * from `readStatus`, and `stop` is accepted when the owner `canStop`; any other method is answered
+ * from `methods`, when set. Never throws for bad input.
  */
-[[nodiscard]] std::string answerRequest(std::string_view request,
-    const std::function<MonitoringStatus()>& readStatus, const MethodHandler& methods = {});
+[[nodiscard]] Answer answerRequest(std::string_view request,
+    const std::function<MonitoringStatus()>& readStatus, bool canStop, const MethodHandler& methods);
 
 /** Owner side: the `TooLarge` refusal of a request longer than MAX_REQUEST_BYTES. */
 [[nodiscard]] std::string refuseOversizedRequest();

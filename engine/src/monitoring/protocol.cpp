@@ -190,27 +190,31 @@ std::string encodeRequest(const std::string& method, const Json& params) {
     return Json{{"protocol", PROTOCOL_VERSION}, {"method", method}, {"params", params}}.dump();
 }
 
-std::string answerRequest(std::string_view text, const std::function<MonitoringStatus()>& readStatus,
-    const MethodHandler& methods) {
+Answer answerRequest(std::string_view text, const std::function<MonitoringStatus()>& readStatus,
+    bool canStop, const MethodHandler& methods) {
     const Json request = Json::parse(text, nullptr, false);
-    if (!request.is_object()) return refuse(ErrorKind::InvalidParams, "The request is not a JSON object");
+    if (!request.is_object()) return {refuse(ErrorKind::InvalidParams, "The request is not a JSON object")};
     const auto protocol = request.find("protocol");
     if (protocol == request.end() || *protocol != PROTOCOL_VERSION) {
-        return refuse(ErrorKind::InvalidParams, "Unsupported protocol; this owner speaks protocol " +
-            std::to_string(PROTOCOL_VERSION));
+        return {refuse(ErrorKind::InvalidParams, "Unsupported protocol; this owner speaks protocol " +
+            std::to_string(PROTOCOL_VERSION))};
     }
     const auto method = request.find("method");
     if (method == request.end() || !method->is_string()) {
-        return refuse(ErrorKind::InvalidParams, "The request has no method name");
+        return {refuse(ErrorKind::InvalidParams, "The request has no method name")};
     }
     const auto params = request.find("params");
     const Json noParams = Json::object();
     const Json& values = params == request.end() || params->is_null() ? noParams : *params;
-    if (!values.is_object()) return refuse(ErrorKind::InvalidParams, "params must be a JSON object");
+    if (!values.is_object()) return {refuse(ErrorKind::InvalidParams, "params must be a JSON object")};
     const std::string& name = method->get_ref<const std::string&>();
-    if (name != "status") return answerMethod(name, values, methods);
-    if (!values.empty()) return refuse(ErrorKind::InvalidParams, "status takes no parameters");
-    return limitResponse(respond(statusToJson(readStatus())));
+    if (name == "stop" && canStop) {
+        if (!values.empty()) return {refuse(ErrorKind::InvalidParams, "stop takes no parameters")};
+        return {respond(Json::object()), true};
+    }
+    if (name != "status") return {answerMethod(name, values, methods)};
+    if (!values.empty()) return {refuse(ErrorKind::InvalidParams, "status takes no parameters")};
+    return {limitResponse(respond(statusToJson(readStatus())))};
 }
 
 std::string refuseOversizedRequest() {

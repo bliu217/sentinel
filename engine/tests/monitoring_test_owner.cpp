@@ -15,12 +15,15 @@ constexpr int ATTACH_FAILURE_BASE = 1000;
 
 /** Separate-process fixture; no test controls are added to the product CLI. */
 int wmain(int argc, wchar_t* argv[]) {
-    if (argc == 3 && std::wstring_view(argv[1]) == L"--interrupt") {
+    if (argc == 3 && (std::wstring_view(argv[1]) == L"--interrupt" || std::wstring_view(argv[1]) == L"--break")) {
+        const DWORD event = std::wstring_view(argv[1]) == L"--break" ? CTRL_BREAK_EVENT : CTRL_C_EVENT;
         const DWORD processId = static_cast<DWORD>(std::stoul(argv[2]));
         FreeConsole();
         if (!AttachConsole(processId)) return ATTACH_FAILURE_BASE + static_cast<int>(GetLastError());
+        // Ctrl+C can simply be ignored here; Ctrl+Break ends this helper too unless a handler takes it.
         SetConsoleCtrlHandler(nullptr, TRUE);
-        const BOOL sent = GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
+        SetConsoleCtrlHandler([](DWORD) -> BOOL { return TRUE; }, TRUE);
+        const BOOL sent = GenerateConsoleCtrlEvent(event, 0);
         Sleep(100);
         FreeConsole();
         return sent ? 0 : INTERRUPT_NOT_SENT;
