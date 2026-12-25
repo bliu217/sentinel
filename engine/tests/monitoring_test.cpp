@@ -19,6 +19,7 @@
 #include <fstream>
 #include <system_error>
 #include <thread>
+#include <utility>
 
 using namespace std::chrono_literals;
 using namespace sentinel::monitoring;
@@ -133,11 +134,16 @@ public:
     return sid;
 }
 
+/** The endpoint of the owner on `channel`, which these tests also reach without the shared client. */
+[[nodiscard]] std::wstring pipeName(const std::wstring& channel) {
+    return L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel;
+}
+
 /** A hand-written owner endpoint that answers one request with a fixed response. */
 class ScriptedOwner {
 public:
     ScriptedOwner(const std::wstring& channel, std::string response)
-        : name_(L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel),
+        : name_(pipeName(channel)),
           pipe_(CreateNamedPipeW(name_.c_str(),
               PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 0, 0, 0, nullptr)),
           server_([this, response = std::move(response)] { serve(response); }) {}
@@ -432,7 +438,7 @@ TEST_F(MonitoringTest, OwnerRefusesAnOversizedRequestAsTooLargeWithoutReadingIt)
     // The shared client refuses oversized params before sending, so announce one by hand.
     EXPECT_THROW(static_cast<void>(MonitoringClient(channel).request("status",
         {{"padding", std::string(70'000, 'x')}})), std::invalid_argument);
-    const std::wstring name = L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel;
+    const std::wstring name = pipeName(channel);
     const HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     ASSERT_NE(pipe, INVALID_HANDLE_VALUE);
     std::uint32_t size = 64 * 1024 + 1;
@@ -1155,10 +1161,7 @@ TEST_F(MonitoringTest, PipeHasProtectedDaclGrantingOnlyCurrentUser) {
     ASSERT_TRUE(GetTokenInformation(token, TokenUser, user.data(), size, &size));
     CloseHandle(token);
     const PSID userSid = reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid;
-    LPWSTR sidText{};
-    ASSERT_TRUE(ConvertSidToStringSidW(userSid, &sidText));
-    const std::wstring name = L"\\\\.\\pipe\\Sentinel-" + std::wstring(sidText) + L"-" + channel;
-    LocalFree(sidText);
+    const std::wstring name = pipeName(channel);
     const HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ | READ_CONTROL, 0, nullptr,
         OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
     ASSERT_NE(pipe, INVALID_HANDLE_VALUE);
@@ -4017,7 +4020,7 @@ protected:
     }
     /** Wait until no owner answers on the channel. */
     [[nodiscard]] bool waitUntilUnreachable() const {
-        const std::wstring name = L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel;
+        const std::wstring name = pipeName(channel);
         const auto deadline = std::chrono::steady_clock::now() + 5s;
         while (std::chrono::steady_clock::now() < deadline) {
             if (!WaitNamedPipeW(name.c_str(), 1) && GetLastError() == ERROR_FILE_NOT_FOUND) return true;
@@ -4146,25 +4149,31 @@ TEST_F(CliStopTest, SeveralStopsAtOnceAllSucceedOnceTheOwnerHasExited) {
     }
 }
 
-/** Owners started while this lives finish closing, but do not exit until it opens. */
-class ExitGate {
+/** Where a test can hold the owners it starts: before their endpoint exists, or once they have closed. */
+constexpr const wchar_t* START_GATE = L"SENTINEL_TEST_START_GATE";
+constexpr const wchar_t* EXIT_GATE = L"SENTINEL_TEST_EXIT_GATE";
+
+/** Owners started while this lives wait at the gate that `variable` names until it opens. */
+class Gate {
 public:
-    explicit ExitGate(const std::wstring& channel)
-        : event_(CreateEventW(nullptr, TRUE, FALSE, (L"Local\\sentinel-exit-gate-" + channel).c_str())) {
-        SetEnvironmentVariableW(L"SENTINEL_TEST_EXIT_GATE", (L"Local\\sentinel-exit-gate-" + channel).c_str());
+    Gate(const wchar_t* variable, const std::wstring& channel) : variable_(variable) {
+        const std::wstring name = L"Local\\" + std::wstring(variable) + L"-" + channel;
+        event_ = CreateEventW(nullptr, TRUE, FALSE, name.c_str());
+        SetEnvironmentVariableW(variable_, name.c_str());
     }
-    ~ExitGate() { open(); stopApplying(); CloseHandle(event_); }
-    ExitGate(const ExitGate&) = delete;
-    ExitGate& operator=(const ExitGate&) = delete;
+    ~Gate() { open(); stopApplying(); CloseHandle(event_); }
+    Gate(const Gate&) = delete;
+    Gate& operator=(const Gate&) = delete;
     void open() const { SetEvent(event_); }
-    /** Leave processes started from now on, such as `sentinel stop`, to exit freely. */
-    void stopApplying() const { SetEnvironmentVariableW(L"SENTINEL_TEST_EXIT_GATE", nullptr); }
+    /** Leave processes started from now on, such as `sentinel stop`, to run freely. */
+    void stopApplying() const { SetEnvironmentVariableW(variable_, nullptr); }
 private:
-    HANDLE event_;
+    const wchar_t* variable_;
+    HANDLE event_{};
 };
 
 TEST_F(CliStopTest, StopWaitsForAnOwnerThatNoLongerAnswersButHasNotExited) {
-    const ExitGate gate(channel);
+    const Gate gate(EXIT_GATE, channel);
     const auto owner = startOwner();
     gate.stopApplying();
     interruptOwner(*owner);
@@ -4187,7 +4196,7 @@ TEST_F(CliStopTest, StopWaitsForAnOwnerThatNoLongerAnswersButHasNotExited) {
 }
 
 TEST_F(CliStopTest, StopOfAnOwnerStartedWhileAnEarlierOneClosesWaitsForBoth) {
-    const ExitGate gate(channel);
+    const Gate gate(EXIT_GATE, channel);
     const auto earlier = startOwner();
     gate.stopApplying();
     interruptOwner(*earlier);
@@ -4240,7 +4249,7 @@ TEST_F(CliStopTest, OwnerStillStopsOnCtrlCAndCtrlBreakAndRejectsADuplicate) {
 class BackgroundOwner {
 public:
     explicit BackgroundOwner(const std::wstring& channel) {
-        const std::wstring name = L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel;
+        const std::wstring name = pipeName(channel);
         const HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
         if (pipe == INVALID_HANDLE_VALUE) throw std::runtime_error("No background owner serves the test's channel");
         GetNamedPipeServerProcessId(pipe, &id_);
@@ -4643,27 +4652,8 @@ TEST_F(BackgroundOwnerTest, StartDoesNotWarnInAJobTheOwnerCannotLeaveButThatEnds
     EXPECT_EQ(printed.find("Warning"), std::string::npos) << printed;
 }
 
-/** Owners started while this lives wait, before their endpoint exists, until it opens. */
-class StartGate {
-public:
-    explicit StartGate(const std::wstring& channel)
-        : event_(CreateEventW(nullptr, TRUE, FALSE, (L"Local\\sentinel-start-gate-" + channel).c_str())) {
-        SetEnvironmentVariableW(L"SENTINEL_TEST_START_GATE", (L"Local\\sentinel-start-gate-" + channel).c_str());
-    }
-    ~StartGate() {
-        open();
-        SetEnvironmentVariableW(L"SENTINEL_TEST_START_GATE", nullptr);
-        CloseHandle(event_);
-    }
-    StartGate(const StartGate&) = delete;
-    StartGate& operator=(const StartGate&) = delete;
-    void open() const { SetEvent(event_); }
-private:
-    HANDLE event_;
-};
-
 TEST_F(BackgroundOwnerTest, StartWaitsForASlowOwnerToAnswer) {
-    const StartGate gate(channel);
+    const Gate gate(START_GATE, channel);
     auto start = std::async(std::launch::async, [&] { return installedCli(L"start --background"); });
     EXPECT_EQ(start.wait_for(1s), std::future_status::timeout);
 
@@ -4675,7 +4665,7 @@ TEST_F(BackgroundOwnerTest, StartWaitsForASlowOwnerToAnswer) {
 }
 
 TEST_F(BackgroundOwnerTest, StartFailsAfterTenSecondsWhenTheOwnerDoesNotAnswer) {
-    const StartGate gate(channel);
+    const Gate gate(START_GATE, channel);
     const auto started = std::chrono::steady_clock::now();
 
     const auto [code, printed] = installedCli(L"start --background");
@@ -4691,7 +4681,7 @@ TEST_F(BackgroundOwnerTest, StartFailsAfterTenSecondsWhenTheOwnerDoesNotAnswer) 
 }
 
 TEST_F(MonitoringTest, StopGivesUpAtItsDeadlineWhetherTheOwnerIsBusyOrNeverAnswers) {
-    const std::wstring name = L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel;
+    const std::wstring name = pipeName(channel);
     const HANDLE pipe = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1,
         4096, 4096, 0, nullptr);
     ASSERT_NE(pipe, INVALID_HANDLE_VALUE);
@@ -4713,7 +4703,7 @@ TEST_F(MonitoringTest, OwnerAnswersStopBeforeItBeginsToStop) {
     std::promise<void> stopRequested;
     auto stopping = stopRequested.get_future();
     MonitoringOwner owner([&] { return monitor.read(); }, channel, {}, [&] { stopRequested.set_value(); });
-    const std::wstring name = L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel;
+    const std::wstring name = pipeName(channel);
     const HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     ASSERT_NE(pipe, INVALID_HANDLE_VALUE);
     std::string request = R"({"protocol":2,"method":"stop"})";
