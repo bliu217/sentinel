@@ -8,6 +8,10 @@ Sentinel records Windows telemetry so resource pressure and incidents can be inv
 The single running Sentinel instance responsible for collecting and retaining telemetry for a Windows user, independently of connected viewers.
 _Avoid_: GUI-owned monitoring, per-client collector
 
+**Autostart**:
+The user's choice to have the **Monitoring owner** start whenever they sign in to Windows. It says nothing about the current session, and nothing is recorded between boot and sign-in.
+_Avoid_: run on boot, startup, service
+
 **Monitoring generation**:
 A continuous run of the monitoring engine between creations, across which collection baselines and anomaly detection state can be maintained. Recovery begins a new generation and interrupts anomaly episode continuity.
 _Avoid_: owner instance, monitoring session
