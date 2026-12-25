@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <charconv>
 #include <map>
+#include <ranges>
 #include <set>
 #include <utility>
 
@@ -293,6 +294,13 @@ void encodeGroupStatistics(Json& encoded, const storage::ProcessGroupStatistics&
     return encoded;
 }
 
+template<std::ranges::input_range Names>
+[[nodiscard]] Json encodeNames(const Names& names) {
+    Json encoded = Json::array();
+    for (const std::wstring& name : names) encoded.push_back(text::toUtf8(name));
+    return encoded;
+}
+
 [[nodiscard]] storage::ProcessGroupMetric requireMetric(const Json& params) {
     const auto value = params.find("metric");
     if (value != params.end() && *value == "Cpu") return storage::ProcessGroupMetric::Cpu;
@@ -382,15 +390,23 @@ struct HistoryQueries::Impl {
         const UtcRange range = requireRange(params, {"bucket", "groups"});
         const storage::BucketedRangeQuery query = requireBuckets(range, params);
         const std::vector<std::wstring> requested = requireGroups(params);
+        const storage::ProcessGroupSeriesResult found = open(deadline)->readProcessGroupSeries(query, requested);
         Json groups = Json::array();
-        for (const storage::ProcessGroupSeries& series : open(deadline)->readProcessGroupSeries(query, requested)) {
+        for (const storage::ProcessGroupSeries& series : found.series) {
             Json buckets = Json::array();
             for (const storage::ProcessGroupBucket& bucket : series.buckets) {
                 buckets.push_back(encodeGroupBucket(bucket, sampleInterval));
             }
             groups.push_back({{"name", text::toUtf8(series.name)}, {"buckets", std::move(buckets)}});
         }
-        return {{"monitoringState", readState()}, {"groups", std::move(groups)}};
+        Json result{{"monitoringState", readState()}, {"groups", std::move(groups)}};
+        if (!found.unsavedGroups.empty()) {
+            result["unsavedGroups"] = encodeNames(found.unsavedGroups);
+            result["savedGroupNames"] = encodeNames(
+                found.savedGroups | std::views::take(detail::HISTORY_MAX_SAVED_GROUP_NAMES));
+            result["savedGroupCount"] = found.savedGroups.size();
+        }
+        return result;
     }
 
     [[nodiscard]] Json topProcessGroups(const Json& params, SteadyClock::time_point deadline) const {

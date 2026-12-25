@@ -2658,6 +2658,160 @@ TEST_F(MonitoringTest, ProcessGroupSeriesAnswersSeveralGroupsFromOneRequestInThe
         nlohmann::json({{"measuredProcessCount", 3}, {"processCount", 4}}));
 }
 
+TEST_F(MonitoringTest, ProcessGroupSeriesListsUnsavedGroupsAndTheSavedGroupNamesWhenARequestedGroupWasNotSaved) {
+    const auto database = directory / "sentinel.db";
+    saveGroupTicks(database, {
+        {0, {{L"chrome.exe", 10, 100, 10, 1, 1}, {L"WSL", 10, 100, 10, 1, 1}}},
+        {1'000, {{L"chrome.exe", 10, 100, 10, 1, 1}, {L"Cursor", 10, 100, 10, 1, 1}}},
+        // Outside the range, so not saved in it.
+        {5'000, {{L"chrom.exe", 10, 100, 10, 1, 1}, {L"late.exe", 10, 100, 10, 1, 1}}}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const MonitoringClient client(channel);
+    const auto query = [&](nlohmann::json groups) {
+        const Response response = client.request("processGroupSeries",
+            {{"from", 0}, {"to", 5'000}, {"bucket", 5'000}, {"groups", std::move(groups)}});
+        EXPECT_TRUE(response.result) << response.raw;
+        return response.result.value_or(nlohmann::json::object());
+    };
+
+    const nlohmann::json mixed = query({"Chrom.exe", "CHROME.exe"});
+    EXPECT_EQ(mixed.at("unsavedGroups"), nlohmann::json::array({"chrom.exe"}));
+    // chrome.exe was saved on the most ticks; Cursor and WSL tie, so by name.
+    EXPECT_EQ(mixed.at("savedGroupNames"), nlohmann::json({"chrome.exe", "Cursor", "WSL"}));
+    EXPECT_EQ(mixed.at("savedGroupCount"), 3);
+    // The unsaved group still has its empty buckets, in its place.
+    EXPECT_EQ(mixed.at("groups"), nlohmann::json::parse(R"([
+        {"name": "chrom.exe", "buckets": [
+            {"startUtcMs": 0, "endUtcMs": 5000, "tickCount": 0, "expectedTickCount": 5, "cpuUsagePercent": null,
+             "workingSetBytes": null, "privateBytes": null, "lowestCoverage": null}]},
+        {"name": "chrome.exe", "buckets": [
+            {"startUtcMs": 0, "endUtcMs": 5000, "tickCount": 2, "expectedTickCount": 5,
+             "cpuUsagePercent": {"min": 10.0, "avg": 10.0, "max": 10.0},
+             "workingSetBytes": {"min": 100, "avg": 100.0, "max": 100},
+             "privateBytes": {"min": 10, "avg": 10.0, "max": 10},
+             "lowestCoverage": {"measuredProcessCount": 1, "processCount": 1}}]}])"));
+
+    // Every requested group was saved, one of them requested by an alias: none of the three fields.
+    const nlohmann::json allSaved = query({"chrome.exe", "cursor.exe"});
+    EXPECT_EQ(allSaved.size(), 2u) << allSaved;
+    EXPECT_TRUE(allSaved.contains("monitoringState"));
+    EXPECT_EQ(allSaved.at("groups").size(), 2u);
+}
+
+TEST_F(MonitoringTest, ProcessGroupSeriesJudgesUnsavedGroupsByGroupNotSpellingAndCountsEachTickOfAGroupOnce) {
+    const auto database = directory / "sentinel.db";
+    saveGroupTicks(database, {
+        // Three aliases of WSL on one tick are one tick of WSL, fewer than chrome.exe's two.
+        {0, {{L"vmmem", 10, 100, 10, 1, 1}, {L"chrome.exe", 10, 100, 10, 1, 1}, {L"vmmemWSL.exe", 10, 100, 10, 1, 1},
+            {L"WSL", 10, 100, 10, 1, 1}}},
+        // Saved, though no member was measured.
+        {1'000, {{L"Chrome.EXE", 10, 100, 10, 1, 1}, {L"idle.exe", std::nullopt, 100, 10, 1, 0},
+            {L"Cursor", 10, 100, 10, 1, 1}}}});
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const HistoryQueries history(database, [&] { return monitor.read().health.state; }, 1s);
+    MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
+    const MonitoringClient client(channel);
+    const auto query = [&](nlohmann::json groups) {
+        const Response response = client.request("processGroupSeries",
+            {{"from", 0}, {"to", 2'000}, {"bucket", 2'000}, {"groups", std::move(groups)}});
+        EXPECT_TRUE(response.result) << response.raw;
+        return response.result.value_or(nlohmann::json::object());
+    };
+
+    // Aliases, letter case, and a group no pass measured are all saved.
+    const nlohmann::json allSaved = query({"CURSOR.exe", "vmmemwsl", "IDLE.exe"});
+    for (const char* field : {"unsavedGroups", "savedGroupNames", "savedGroupCount"}) {
+        EXPECT_FALSE(allSaved.contains(field)) << field << " in " << allSaved;
+    }
+
+    // Unsaved groups come once each, in request order, even in two spellings `groups` answers separately.
+    const nlohmann::json unsaved = query({"zoom.exe", "\xC3\xA9" "diteur.exe", "wsl", "\xC3\x89" "diteur.exe",
+        "ZOOM.exe", "absent.exe"});
+    EXPECT_EQ(unsaved.at("unsavedGroups"), nlohmann::json({"zoom.exe", "\xC3\xA9" "diteur.exe", "absent.exe"}));
+    EXPECT_EQ(unsaved.at("groups").size(), 5u);
+    EXPECT_EQ(unsaved.at("savedGroupNames"), nlohmann::json({"chrome.exe", "Cursor", "idle.exe", "WSL"}));
+    EXPECT_EQ(unsaved.at("savedGroupCount"), 4);
+}
+
+TEST_F(MonitoringTest, ProcessGroupSeriesListsNoSavedGroupsWhenTheRangeSavedNone) {
+    const auto database = directory / "sentinel.db";
+    saveGroupTicks(database, {{0, {}}, {9'000, {{L"Cursor", 10, 100, 10, 1, 1}}}});
+    // A database from before process groups were saved.
+    const auto legacy = directory / "legacy.db";
+    { sentinel::storage::SQLiteStore created(legacy); }
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open16(legacy.c_str(), &db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, "DROP TABLE tick_process_groups", nullptr, nullptr, nullptr), SQLITE_OK);
+    sqlite3_close(db);
+    for (const auto& path : {database, legacy}) {
+        const HistoryQueries history(path, [] { return MonitoringState::Operating; }, 1s);
+        const auto answer = history.answer("processGroupSeries",
+            {{"from", 0}, {"to", 5'000}, {"bucket", 5'000}, {"groups", {"WSL", "cursor.exe"}}});
+        ASSERT_TRUE(answer);
+        ASSERT_TRUE(std::holds_alternative<nlohmann::json>(*answer)) << path;
+        const auto& result = std::get<nlohmann::json>(*answer);
+        EXPECT_EQ(result.at("unsavedGroups"), nlohmann::json({"WSL", "Cursor"})) << path;
+        EXPECT_EQ(result.at("savedGroupNames"), nlohmann::json::array()) << path;
+        EXPECT_EQ(result.at("savedGroupCount"), 0) << path;
+        ASSERT_EQ(result.at("groups").size(), 2u) << path;
+        EXPECT_EQ(result.at("groups").at(1).at("buckets").at(0).at("tickCount"), 0) << path;
+    }
+}
+
+TEST_F(MonitoringTest, ProcessGroupSeriesListsThe100GroupsSavedOnTheMostTicksAndCountsThemAll) {
+    const auto database = directory / "sentinel.db";
+    // app1000.exe to app1119.exe, saved in reverse name order on one tick; the last two by name are on more.
+    const auto name = [](int index) { return "app" + std::to_string(1'000 + index) + ".exe"; };
+    SavedGroupTick everyGroup{0, {}};
+    for (int index = 119; index >= 0; --index) {
+        everyGroup.groups.push_back({sentinel::text::fromUtf8(name(index)), 1, 100, 10, 1, 1});
+    }
+    saveGroupTicks(database, {everyGroup,
+        {1'000, {{L"app1118.exe", 1, 100, 10, 1, 1}, {L"app1119.exe", 1, 100, 10, 1, 1}}},
+        {2'000, {{L"APP1119.exe", 1, 100, 10, 1, 1}}}});
+    const HistoryQueries history(database, [] { return MonitoringState::Operating; }, 1s);
+
+    const auto answer = history.answer("processGroupSeries",
+        {{"from", 0}, {"to", 3'000}, {"bucket", 3'000}, {"groups", {"missing.exe"}}});
+    ASSERT_TRUE(answer);
+    ASSERT_TRUE(std::holds_alternative<nlohmann::json>(*answer));
+    const auto& result = std::get<nlohmann::json>(*answer);
+    std::vector<std::string> expected{"app1119.exe", "app1118.exe"};
+    for (int index = 0; index < 98; ++index) expected.push_back(name(index));
+    EXPECT_EQ(result.at("savedGroupNames").get<std::vector<std::string>>(), expected);
+    EXPECT_EQ(result.at("savedGroupCount"), 120);
+}
+
+TEST_F(MonitoringTest, ProcessGroupSeriesReadsTheRangeOnceWhetherOrNotAGroupWasSaved) {
+    const auto database = directory / "sentinel.db";
+    std::vector<SavedGroupTick> ticks;
+    for (int index = 0; index < 300; ++index) {
+        SavedGroupTick tick{index * 1'000, {}};
+        for (int group = 0; group < 20; ++group) {
+            tick.groups.push_back({L"app" + std::to_wstring(group) + L".exe", 1, 100, 10, 1, 1});
+        }
+        ticks.push_back(std::move(tick));
+    }
+    saveGroupTicks(database, ticks);
+    // SQLite has the query check its clock at a steady rate of work, so the checks measure how much was read.
+    std::int64_t checks = 0;
+    detail::HistoryInputs historyInputs;
+    historyInputs.steadyNow = [&] { ++checks; return std::chrono::steady_clock::time_point{}; };
+    const HistoryQueries history(database, [] { return MonitoringState::Operating; }, 1s, std::move(historyInputs));
+    const auto countChecks = [&](nlohmann::json groups) {
+        checks = 0;
+        const auto answer = history.answer("processGroupSeries",
+            {{"from", 0}, {"to", 300'000}, {"bucket", 300'000}, {"groups", std::move(groups)}});
+        EXPECT_TRUE(answer && std::holds_alternative<nlohmann::json>(*answer));
+        return checks;
+    };
+    const std::int64_t allSaved = countChecks({"app1.exe"});
+    EXPECT_GT(allSaved, 50);
+    EXPECT_EQ(countChecks({"app1.exe", "missing.exe", "absent.exe"}), allSaved);
+}
+
 TEST_F(MonitoringTest, ProcessGroupQueriesTreatNamesThatDifferOnlyInCaseBeyondAsciiAsOneGroup) {
     const auto database = directory / "sentinel.db";
     saveGroupTicks(database, {
@@ -2800,6 +2954,7 @@ TEST_F(MonitoringTest, ProcessGroupQueriesPastTheirTimeLimitGiveUpAndAreUnavaila
     MonitoringOwner owner([&] { return monitor.read(); }, channel, historyMethods(history));
     for (const auto& [method, extra] : {
             std::pair{"processGroupSeries", nlohmann::json{{"bucket", 500'000}, {"groups", {"app1.exe", "app2.exe"}}}},
+            std::pair{"processGroupSeries", nlohmann::json{{"bucket", 500'000}, {"groups", {"missing.exe"}}}},
             std::pair{"topProcessGroups", nlohmann::json{{"metric", "Cpu"}, {"limit", 10}}}}) {
         nlohmann::json params{{"from", 0}, {"to", 5'000}};
         params.update(extra);

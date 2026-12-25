@@ -110,9 +110,11 @@ canonical names, the lowest member coverage of each bucket (such as 11 of 14), p
 without a measured member counted in `tickCount` but left out of CPU, coverage unknown
 (`null`) for rows saved before measured-member counts, including a bucket that mixes
 them with newer rows, no coverage from ticks that saved a group without members, empty
-buckets for a group never saved, one answer for names that mean the same group, rows
-saved under any alias of a group matched by any of its names and ranked as one
-canonical group, several groups and an alias answered from one request in the order
+buckets for a group never saved, listed in `unsavedGroups` beside the at most 100
+`savedGroupNames` and the full `savedGroupCount` of the range, and none of those fields
+when every requested group was saved, one read of the range either way, one answer for
+names that mean the same group, rows saved under any alias of a group matched by any of
+its names and ranked as one canonical group, several groups and an alias answered from one request in the order
 requested, names that differ only in case beyond ASCII taken as one group and ranked
 as its row with the most private bytes spells it, the lowest
 coverage taken by share of members rather than by count, ties ranked by name ignoring
