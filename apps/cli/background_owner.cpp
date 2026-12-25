@@ -39,6 +39,16 @@ using Handle = std::unique_ptr<void, HandleCloser>;
     return std::filesystem::path(path).replace_filename(L"sentinel-background.exe");
 }
 
+/**
+ * Whether Windows ends every process in this process's job once the job's last handle closes. Of nested
+ * jobs Windows describes only the innermost, so one further out that does so goes unnoticed.
+ */
+[[nodiscard]] bool isJobEndedOnClose() {
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    return QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &limits, sizeof(limits), nullptr) &&
+        (limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0;
+}
+
 /** A startup attribute that lets a new process inherit one handle and no other. */
 class InheritOnly {
 public:
@@ -97,7 +107,11 @@ public:
         };
         // Leave a job that would end the owner along with its terminal, unless the job forbids it.
         DWORD error = create(CREATE_BREAKAWAY_FROM_JOB);
-        if (error == ERROR_ACCESS_DENIED) error = create(0);
+        if (error == ERROR_ACCESS_DENIED) {
+            error = create(0);
+            // It is then in the same job as this process.
+            if (isJobEndedOnClose()) lifetime_ = OwnerLifetime::MayEndWithTerminal;
+        }
         if (error != ERROR_SUCCESS) {
             if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
                 throw std::runtime_error("sentinel-background.exe is missing; it must be in the same folder as this executable");
@@ -109,6 +123,7 @@ public:
         id_ = started.dwProcessId;
     }
     [[nodiscard]] DWORD getId() const noexcept { return id_; }
+    [[nodiscard]] OwnerLifetime getLifetime() const noexcept { return lifetime_; }
     [[nodiscard]] bool waitForExit(DWORD milliseconds) const {
         return WaitForSingleObject(process_.get(), milliseconds) == WAIT_OBJECT_0;
     }
@@ -130,18 +145,37 @@ private:
     Handle failure_;
     Handle process_;
     DWORD id_{};
+    OwnerLifetime lifetime_{OwnerLifetime::Independent};
 };
+
+[[nodiscard]] bool isAnyOwnerAnswering(const monitoring::MonitoringClient& client) {
+    try {
+        static_cast<void>(client.request("status"));
+        return true;
+    } catch (const monitoring::ConnectionError&) {
+        return false;
+    }
+}
+
+[[nodiscard]] BackgroundProcess launch(const std::wstring& arguments, const monitoring::MonitoringClient& client) {
+    try {
+        return BackgroundProcess(backgroundExecutable(), arguments);
+    } catch (const std::runtime_error&) {
+        // A new owner reports this itself, but none was launched to do so.
+        if (isAnyOwnerAnswering(client)) throw std::runtime_error("Sentinel monitoring owner is already running");
+        throw;
+    }
+}
 
 }  // namespace
 
-void startBackgroundOwner(const MonitoringConfig& config, const std::wstring& channel) {
-    const BackgroundProcess owner(backgroundExecutable(),
-        L"--max-db-size-mib " + std::to_wstring(config.maxDatabaseSizeMiB));
+OwnerLifetime startBackgroundOwner(std::uint64_t maxDatabaseSizeMiB, const std::wstring& channel) {
     const monitoring::MonitoringClient client(channel);
+    const BackgroundProcess owner = launch(L"--max-db-size-mib " + std::to_wstring(maxDatabaseSizeMiB), client);
     const auto deadline = std::chrono::steady_clock::now() + ANSWER_WAIT;
     while (std::chrono::steady_clock::now() < deadline) {
         // Another owner may be the one answering, while the new one is about to be refused.
-        if (client.isOwnerAnswering(owner.getId())) return;
+        if (client.isOwnerAnswering(owner.getId())) return owner.getLifetime();
         if (owner.waitForExit(POLL_MILLISECONDS)) throw std::runtime_error(owner.readFailure());
     }
     throw std::runtime_error("The background monitoring owner has not answered after " +

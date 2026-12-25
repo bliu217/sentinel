@@ -211,8 +211,13 @@ void printUsage() {
     const sentinel::MonitoringConfig config = databaseSizeCap ?
         sentinel::monitoring::configWithDatabaseSizeCap(*databaseSizeCap) : sentinel::MonitoringConfig{};
     if (isBackground) {
-        sentinel::cli::startBackgroundOwner(config, sentinel::cli::monitoringChannel());
+        const sentinel::cli::OwnerLifetime lifetime =
+            sentinel::cli::startBackgroundOwner(config.maxDatabaseSizeMiB, sentinel::cli::monitoringChannel());
         std::cout << "Sentinel monitoring owner started in the background\n";
+        if (lifetime == sentinel::cli::OwnerLifetime::MayEndWithTerminal) {
+            std::cerr << "Warning: the owner may end with this terminal, which ends everything started from it; "
+                         "start it from another terminal to keep it running\n";
+        }
         return 0;
     }
     // Reports the stop when it goes, by which time the host has ended the worker and pipe owner.

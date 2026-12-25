@@ -4298,6 +4298,34 @@ private:
     HANDLE process_{};
 };
 
+/** A job such as some terminals and editors keep what they start in. */
+class Job {
+public:
+    explicit Job(DWORD limitFlags) : handle_(CreateJobObjectW(nullptr, nullptr)) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = limitFlags;
+        if (!SetInformationJobObject(handle_, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+            close();
+            throw std::runtime_error("Cannot create a job");
+        }
+    }
+    ~Job() { close(); }
+    Job(const Job&) = delete;
+    Job& operator=(const Job&) = delete;
+    void add(DWORD processId) const {
+        const HANDLE process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, processId);
+        const BOOL isAdded = AssignProcessToJobObject(handle_, process);
+        if (process != nullptr) CloseHandle(process);
+        if (!isAdded) throw std::runtime_error("Cannot put a process in the job");
+    }
+    /** Close its only handle, as when the terminal that holds it ends. */
+    void close() {
+        if (handle_ != nullptr) CloseHandle(std::exchange(handle_, nullptr));
+    }
+private:
+    HANDLE handle_;
+};
+
 /**
  * The production CLI and background entry points, installed side by side in a folder of this test's
  * own as `sentinel.exe` and `sentinel-background.exe`, on its own channel and data directory.
@@ -4332,7 +4360,36 @@ protected:
     [[nodiscard]] std::pair<DWORD, std::string> installedCli(const std::wstring& arguments) const {
         return runCliPrinting(arguments, directory / "installed-output.txt", installation / "sentinel.exe");
     }
+    /** Run `sentinel start --background` from a shell held in `job`; its exit code, and everything it printed. */
+    [[nodiscard]] std::pair<DWORD, std::string> startInTerminalWithin(const Job& job) const {
+        const std::filesystem::path output = directory / "job-output.txt";
+        const ChildProcess terminal(L"cmd.exe /d /c \"" + quote(installation / "sentinel.exe") +
+            L" start --background >" + quote(output) + L" 2>&1\"", false, [&job](DWORD id) { job.add(id); });
+        const DWORD code = terminal.wait();
+        return {code, fileContents(output)};
+    }
 };
+
+/** The Windows subsystem that an executable's header names, which decides whether it gets a console. */
+[[nodiscard]] WORD readSubsystem(const std::filesystem::path& executable) {
+    std::ifstream input(executable, std::ios::binary);
+    input.exceptions(std::ios::failbit | std::ios::badbit | std::ios::eofbit);
+    IMAGE_DOS_HEADER start{};
+    input.read(reinterpret_cast<char*>(&start), sizeof(start));
+    input.seekg(start.e_lfanew);
+    IMAGE_NT_HEADERS headers{};
+    input.read(reinterpret_cast<char*>(&headers), sizeof(headers));
+    if (start.e_magic != IMAGE_DOS_SIGNATURE || headers.Signature != IMAGE_NT_SIGNATURE) {
+        throw std::runtime_error("Not a Windows executable");
+    }
+    return headers.OptionalHeader.Subsystem;
+}
+
+TEST(ProductionExecutableTest, BackgroundOwnerIsAWindowsProgramAndTheCliAConsoleOne) {
+    // The other tests run a build of the same entry point with its own flags, so they say nothing of these.
+    EXPECT_EQ(readSubsystem(executableDirectory() / "sentinel-background.exe"), IMAGE_SUBSYSTEM_WINDOWS_GUI);
+    EXPECT_EQ(readSubsystem(executableDirectory() / "sentinel.exe"), IMAGE_SUBSYSTEM_WINDOWS_CUI);
+}
 
 TEST_F(BackgroundOwnerTest, StartReturnsOnceAnOwnerWithNoWindowAnswersAndStopStopsIt) {
     const auto [code, printed] = installedCli(L"start --background");
@@ -4381,6 +4438,23 @@ TEST_F(BackgroundOwnerTest, StartNamesAMissingOrUnusableExecutableAndFails) {
     const auto [unusableCode, unusable] = installedCli(L"start --background");
     EXPECT_EQ(unusableCode, 1u) << unusable;
     EXPECT_NE(unusable.find("Cannot start sentinel-background.exe: "), std::string::npos) << unusable;
+}
+
+TEST_F(BackgroundOwnerTest, StartSaysAnOwnerIsAlreadyRunningAlsoWhenTheExecutableIsMissingOrUnusable) {
+    const auto owner = startOwner();
+
+    std::filesystem::remove(backgroundExecutable);
+    const auto [missingCode, missing] = installedCli(L"start --background");
+    EXPECT_EQ(missingCode, 1u) << missing;
+    EXPECT_NE(missing.find("already running"), std::string::npos) << missing;
+
+    std::ofstream(backgroundExecutable) << "not a program";
+    const auto [unusableCode, unusable] = installedCli(L"start --background");
+    EXPECT_EQ(unusableCode, 1u) << unusable;
+    EXPECT_NE(unusable.find("already running"), std::string::npos) << unusable;
+
+    EXPECT_FALSE(owner->hasExited());
+    EXPECT_EQ(installedCli(L"stop").first, 0u);
 }
 
 TEST_F(BackgroundOwnerTest, StartReportsWhyTheOwnerCouldNotStartAndFails) {
@@ -4534,29 +4608,39 @@ TEST_F(BackgroundOwnerTest, OwnerKeepsRunningAfterItsTerminalCloses) {
     EXPECT_TRUE(owner.hasExited());
 }
 
-TEST_F(BackgroundOwnerTest, OwnerOutlivesATerminalThatEndsEverythingItStarted) {
-    // Some terminals and editors keep what they start in a job that Windows ends along with them.
-    for (const bool canLeave : {true, false}) {
-        const HANDLE job = CreateJobObjectW(nullptr, nullptr);
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-        limits.BasicLimitInformation.LimitFlags =
-            canLeave ? JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK : 0;
-        ASSERT_TRUE(SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)));
-        const ChildProcess start(quote(installation / "sentinel.exe") + L" start --background", false,
-            [job](DWORD id) {
-                const HANDLE process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, id);
-                const BOOL isAssigned = AssignProcessToJobObject(job, process);
-                CloseHandle(process);
-                if (!isAssigned) throw std::runtime_error("Cannot put the CLI in a job");
-            });
-        ASSERT_EQ(start.wait(), 0u) << "canLeave: " << canLeave;
-        const BackgroundOwner owner(channel);
+TEST_F(BackgroundOwnerTest, OwnerLeavesAndOutlivesAJobThatEndsWhatItHolds) {
+    Job job(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK);
+    const auto [code, printed] = startInTerminalWithin(job);
+    ASSERT_EQ(code, 0u) << printed;
+    EXPECT_EQ(printed.find("Warning"), std::string::npos) << printed;
+    const BackgroundOwner owner(channel);
 
-        CloseHandle(job);
+    job.close();
 
-        std::this_thread::sleep_for(500ms);
-        EXPECT_FALSE(owner.hasExited()) << "canLeave: " << canLeave;
-    }
+    std::this_thread::sleep_for(500ms);
+    EXPECT_FALSE(owner.hasExited());
+}
+
+TEST_F(BackgroundOwnerTest, StartWarnsWhenTheOwnerCannotLeaveAJobThatWillEndIt) {
+    Job job(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE);
+    const auto [code, printed] = startInTerminalWithin(job);
+    ASSERT_EQ(code, 0u) << printed;
+    EXPECT_NE(printed.find("started in the background"), std::string::npos) << printed;
+    EXPECT_NE(printed.find("Warning: the owner may end with this terminal"), std::string::npos) << printed;
+    const BackgroundOwner owner(channel);
+    EXPECT_FALSE(owner.hasExited());
+
+    job.close();
+
+    EXPECT_TRUE(owner.waitForExit());
+}
+
+TEST_F(BackgroundOwnerTest, StartDoesNotWarnInAJobTheOwnerCannotLeaveButThatEndsNothing) {
+    const Job job(0);
+    const auto [code, printed] = startInTerminalWithin(job);
+    EXPECT_EQ(code, 0u) << printed;
+    EXPECT_NE(printed.find("started in the background"), std::string::npos) << printed;
+    EXPECT_EQ(printed.find("Warning"), std::string::npos) << printed;
 }
 
 /** Owners started while this lives wait, before their endpoint exists, until it opens. */

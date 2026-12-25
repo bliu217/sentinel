@@ -59,7 +59,7 @@ The database also records **monitoring gaps**: intervals in which the owner save
 | --- | --- | --- |
 | `Recovery` | The first new tick saves after a persistence failure, in the same transaction | From the last tick saved before the failure to that new tick |
 | `Suspension` | The first new tick saves after the machine resumes from sleep or hibernation, in the same transaction | From the last tick saved before the suspension to that new tick |
-| `OwnerStopped` | An owner starts after the previous owner recorded a clean stop (`sentinel stop`; Ctrl+C, Ctrl+Break, or closing the console window of a foreground owner; or signing out, restarting, or shutting down with a background owner) | From the last saved tick to the new owner's start |
+| `OwnerStopped` | An owner starts after the previous owner recorded a clean stop (`sentinel stop`; Ctrl+C, Ctrl+Break, or closing the console window of a foreground owner; or, with a background owner, signing out, restarting, shutting down, or a request to close it) | From the last saved tick to the new owner's start |
 | `OwnerInterrupted` | An owner starts after the previous owner ended without a clean stop | From the last saved tick to the new owner's start |
 
 When the owner was also recovering when the machine slept, that one gap is `Suspension`: recovery accounts for seconds at most. Gaps never overlap: a gap starts no earlier than the end of the latest one, so after an owner that saved no tick, the next owner's gap starts where the previous gap ended, and a gap that would cover no time is not recorded. Sentinel never guesses whether an interruption was a crash, power loss, logoff, or Windows shutdown. Gaps are not backfilled: gap tracking begins when an owner of this version first starts on a database, and that time is reported as `recordedSince`. Gap causes are stored as fixed integers; a stored cause this version does not know makes the `gaps` query `Unavailable` rather than being reported as another cause. The permanent project archive uses compact JSONL, with one anomaly or sample per line and a manifest describing the project.
@@ -150,7 +150,8 @@ window and independent of the terminal. It succeeds only once the new owner answ
 prints the reason and exits with 1 when an owner is already running, `sentinel-background.exe` is
 missing, the owner cannot start, or the owner has not answered after 10 seconds. In that last case
 the owner is left alone and may still start. A few terminals and tools end everything started from
-them and allow no exception; an owner started there ends with them.
+them and allow no exception; an owner started there ends with them. The command still succeeds there,
+and prints a warning when it can tell: Windows does not reveal every such case.
 
 `sentinel start` runs the owner in the terminal instead, until it is stopped or the terminal
 closes. Both accept `--max-db-size-mib`.
@@ -165,6 +166,8 @@ owner that ends without one leaves an `OwnerInterrupted` gap:
 | Ctrl+C or Ctrl+Break in the terminal, or closing it | Keeps running | `OwnerStopped` |
 | Signing out, restarting, or shutting down | `OwnerStopped` | `OwnerInterrupted` |
 | A crash, a power loss, or being ended by force | `OwnerInterrupted` | `OwnerInterrupted` |
+
+A request to close a background owner, such as `taskkill` without `/F`, is also a clean stop.
 
 Windows allows only a few seconds when a session ends or a console window closes. If it ends the
 owner before the stop is saved, the gap is `OwnerInterrupted`. After a console window closes, the

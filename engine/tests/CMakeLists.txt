@@ -26,7 +26,7 @@ add_executable(sentinel_test_background WIN32 "${PROJECT_SOURCE_DIR}/apps/backgr
 target_include_directories(sentinel_test_background PRIVATE "${PROJECT_SOURCE_DIR}/apps/cli")
 target_link_libraries(sentinel_test_background PRIVATE sentinel_owner_host)
 set_target_properties(sentinel_test_background PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
-add_dependencies(sentinel_tests sentinel_test_cli sentinel_test_background sentinel)
+add_dependencies(sentinel_tests sentinel_test_cli sentinel_test_background sentinel sentinel-background)
 include(GoogleTest)
 set(CMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE PRE_TEST)
 gtest_discover_tests(sentinel_tests)
