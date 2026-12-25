@@ -21,7 +21,7 @@ Use the `gh` CLI from this repository.
 - An issue is unblocked when every blocker is closed.
 
 File issues only in the user's intended repository. If `gh` resolves
- a different target, confirm the target before creating issues.
+a different target, confirm the target before creating issues.
 
 ## Pull requests as a triage surface
 
