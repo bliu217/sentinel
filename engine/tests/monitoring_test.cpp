@@ -4141,6 +4141,24 @@ TEST_F(CliStopTest, OwnerStillStopsOnCtrlCAndCtrlBreakAndRejectsADuplicate) {
     EXPECT_EQ(cli(L"stop").first, 0u);
 }
 
+TEST_F(MonitoringTest, StopGivesUpAtItsDeadlineWhetherTheOwnerIsBusyOrNeverAnswers) {
+    const std::wstring name = L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel;
+    const HANDLE pipe = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1,
+        4096, 4096, 0, nullptr);
+    ASSERT_NE(pipe, INVALID_HANDLE_VALUE);
+    const auto timeStop = [&] {
+        const auto started = std::chrono::steady_clock::now();
+        EXPECT_THROW(static_cast<void>(MonitoringClient(channel).stopOwner(300ms)), ConnectionError);
+        return std::chrono::steady_clock::now() - started;
+    };
+
+    // The endpoint takes the request and never answers it.
+    EXPECT_LT(timeStop(), 1500ms);
+    // Its only instance still belongs to the client that has left.
+    EXPECT_LT(timeStop(), 1500ms);
+    CloseHandle(pipe);
+}
+
 TEST_F(MonitoringTest, OwnerAnswersStopBeforeItBeginsToStop) {
     Monitor monitor({}, directory / "diagnostics.log", inputs());
     std::promise<void> stopRequested;
