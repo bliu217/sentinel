@@ -4,6 +4,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <chrono>
 #include <future>
 #include <functional>
 #include <optional>
@@ -63,7 +64,17 @@ struct Response {
     std::string raw;
 };
 
-/** Same-user named-pipe client; neither starts nor stops the owner. One request per connection. */
+/** What became of the owner that `MonitoringClient::stopOwner` asked to stop. */
+enum class StopOutcome {
+    /** No owner was running, so there was nothing to stop. */
+    NotRunning,
+    /** The owner's process has exited, so its executable can be replaced. */
+    Exited,
+    /** The owner accepted the request but its process had not exited within the time allowed. */
+    StillRunning
+};
+
+/** Same-user named-pipe client; it never starts the owner. One request per connection. */
 class MonitoringClient {
 public:
     explicit MonitoringClient(std::wstring channel = DEFAULT_CHANNEL);
@@ -79,6 +90,12 @@ public:
     /** The typed `status` method; throws `RequestError` if the owner refuses it. */
     [[nodiscard]] MonitoringStatus read() const;
     [[nodiscard]] std::future<MonitoringStatus> readAsync() const;
+    /**
+     * Ask the owner to stop cleanly and wait up to `timeout` for its process to exit; it is never
+     * ended by force. Throws `ConnectionError` when an owner is running but cannot be asked, and
+     * `RequestError` when it refuses, such as `UnknownMethod` from an owner older than this method.
+     */
+    [[nodiscard]] StopOutcome stopOwner(std::chrono::milliseconds timeout) const;
 private:
     std::wstring channel_;
 };
@@ -93,11 +110,16 @@ using MethodAnswer = std::variant<nlohmann::json, ProtocolError>;
 using MethodHandler = std::function<std::optional<MethodAnswer>(
     const std::string& method, const nlohmann::json& params)>;
 
-/** Own one user-scoped endpoint until destruction; readers do not own monitoring. */
+/**
+ * Own one user-scoped endpoint until destruction; readers do not own monitoring. `requestStop` is
+ * called on a pipe thread each time a client's `stop` has been answered, and must return without
+ * waiting for the stop; without it, `stop` is refused as `UnknownMethod`.
+ */
 class MonitoringOwner {
 public:
     explicit MonitoringOwner(std::function<MonitoringStatus()> read,
-        std::wstring channel = DEFAULT_CHANNEL, MethodHandler methods = {});
+        std::wstring channel = DEFAULT_CHANNEL, MethodHandler methods = {},
+        std::function<void()> requestStop = {});
     ~MonitoringOwner();
     MonitoringOwner(const MonitoringOwner&) = delete;
     MonitoringOwner& operator=(const MonitoringOwner&) = delete;

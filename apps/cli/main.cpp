@@ -25,6 +25,8 @@ namespace {
 constexpr DWORD CLOSE_STOP_WAIT_MILLISECONDS = 3000;
 // A reachable owner refused a query with a typed error; transport and usage failures exit with 1.
 constexpr int QUERY_REFUSED = 2;
+// How long `stop` waits for the owner process to exit before reporting a failure.
+constexpr std::chrono::seconds STOP_WAIT{10};
 
 // Manual-reset events that are never closed, so a handler thread can wait on them until process exit.
 HANDLE g_stopRequested = nullptr;
@@ -72,6 +74,7 @@ public:
 void printUsage() {
     std::cerr << "Usage:\n"
               << "  sentinel start [--max-db-size-mib N]\n"
+              << "  sentinel stop\n"
               << "  sentinel status\n"
               << "  sentinel query METHOD [--params JSON]\n"
               << "  sentinel archive create SLUG --name NAME\n"
@@ -211,12 +214,38 @@ void printUsage() {
     return 0;
 }
 
+/** Ask the running owner to stop, and succeed only once its process has exited. */
+[[nodiscard]] int stopCommand() {
+    const sentinel::monitoring::MonitoringClient client(sentinel::cli::monitoringChannel());
+    try {
+        switch (client.stopOwner(STOP_WAIT)) {
+        case sentinel::monitoring::StopOutcome::NotRunning:
+            std::cout << "No Sentinel monitoring owner is running\n";
+            return 0;
+        case sentinel::monitoring::StopOutcome::Exited:
+            std::cout << "Sentinel monitoring owner stopped\n";
+            return 0;
+        case sentinel::monitoring::StopOutcome::StillRunning:
+            break;
+        }
+    } catch (const sentinel::monitoring::RequestError& error) {
+        if (error.error().kind != sentinel::monitoring::ErrorKind::UnknownMethod) throw;
+        throw std::runtime_error("The running monitoring owner is too old to understand stop; "
+            "stop it with Ctrl+C in its console");
+    }
+    throw std::runtime_error("The monitoring owner was asked to stop but has not exited after " +
+        std::to_string(STOP_WAIT.count()) + " seconds; it was not ended by force");
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
     try {
         if (argc >= 2 && std::string_view(argv[1]) == "start") {
             return startCommand(argc, argv);
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "stop") {
+            return stopCommand();
         }
         if (argc == 2 && std::string_view(argv[1]) == "status") {
             return queryCommand("status", nlohmann::json::object());

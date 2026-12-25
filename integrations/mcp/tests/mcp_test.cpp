@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <sddl.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -595,6 +596,23 @@ TEST_F(McpServerTest, UnknownToolsAndMalformedArgumentsAreJsonRpcErrorsNotToolRe
     EXPECT_EQ(request(5, "tools/call", {{"arguments", json::object()}}).at("error").at("code"), -32602);
     // Arguments may be left out of a tool that takes none.
     EXPECT_EQ(toolJson(request(6, "tools/call", {{"name", "status"}})).at("health").at("state"), "Operating");
+}
+
+TEST_F(McpServerTest, NoToolStopsTheOwner) {
+    std::atomic<int> stops{0};
+    const sentinel::monitoring::MonitoringOwner owner([] { return sentinel::monitoring::MonitoringStatus{}; }, channel,
+        {}, [&] { ++stops; });
+    static_cast<void>(initialize());
+
+    const json tools = request(2, "tools/list").at("result").at("tools");
+
+    std::vector<std::string> names;
+    for (const json& tool : tools) names.push_back(tool.at("name"));
+    std::ranges::sort(names);
+    EXPECT_EQ(names, (std::vector<std::string>{"anomalies", "gaps", "processGroupSeries", "status", "systemSeries",
+        "topProcessGroups"}));
+    EXPECT_EQ(callTool(3, "stop").at("error").at("code"), -32602);
+    EXPECT_EQ(stops, 0);
 }
 
 TEST_F(McpServerTest, StatusOverFortyThousandCharactersIsReplacedByAdviceOnNarrowingTheRequest) {

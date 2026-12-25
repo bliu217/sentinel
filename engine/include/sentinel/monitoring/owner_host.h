@@ -11,8 +11,9 @@ namespace sentinel::monitoring {
 /**
  * Run this Windows user's monitoring owner on `channel`, saving to Sentinel's data directory, until
  * the event `stopRequested` is set; then stop cooperatively and record the clean stop. Returns once
- * the worker and the pipe endpoint are gone. The caller keeps the event open and decides what sets
- * it, such as a console event. Throws if an owner is already running on the channel.
+ * the worker and the pipe endpoint are gone. A client's `stop` sets the event; the caller keeps it
+ * open and adds its own reasons to set it, such as a console event. Throws if an owner is already
+ * running on the channel.
  */
 void runOwner(const MonitoringConfig& config, const std::wstring& channel, HANDLE stopRequested);
 

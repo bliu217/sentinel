@@ -14,7 +14,8 @@ void runOwner(const MonitoringConfig& config, const std::wstring& channel, HANDL
     // History is answered on its own read-only connections, never the monitor's (ADR 0003).
     const HistoryQueries history(paths::databasePath(), [&monitor] { return monitor.state(); }, config.sampleInterval);
     MonitoringOwner owner([&monitor] { return monitor.read(); }, channel,
-        [&history](const std::string& method, const nlohmann::json& params) { return history.answer(method, params); });
+        [&history](const std::string& method, const nlohmann::json& params) { return history.answer(method, params); },
+        [stopRequested] { SetEvent(stopRequested); });
     std::filesystem::create_directories(paths::localDataDirectory());
     std::jthread worker([&monitor](std::stop_token stop) { monitor.run(stop); });
     WaitForSingleObject(stopRequested, INFINITE);

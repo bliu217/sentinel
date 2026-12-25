@@ -149,18 +149,72 @@ using LocalMemory = std::unique_ptr<void, LocalDeleter>;
     return false;
 }
 
+/** No owner serves the channel, as opposed to one that could not be reached. */
+class NoOwnerError : public ConnectionError {
+public:
+    NoOwnerError() : ConnectionError("Sentinel monitoring owner is unreachable") {}
+};
+
+/** A client's connection to the owner, whose process it has checked runs as this Windows user. */
+struct Connection {
+    Handle pipe;
+    Handle process;
+};
+
+/** Connect to the owner of `channel` and open its process with `processAccess`. */
+[[nodiscard]] Connection connect(const std::wstring& channel, DWORD processAccess) {
+    const std::wstring name = L"\\\\.\\pipe\\" + getEndpoint(channel);
+    const ULONGLONG deadline = GetTickCount64() + IO_TIMEOUT_MS;
+    Handle pipe;
+    ULONG processId{};
+    do {
+        pipe = Handle(CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr));
+        if (pipe.isValid()) {
+            if (GetNamedPipeServerProcessId(pipe.get(), &processId)) break;
+            // The owner closed this connection already, as one that is stopping does; look for it again.
+            pipe = Handle();
+            Sleep(10);
+            continue;
+        }
+        const DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND) throw NoOwnerError();
+        if (error != ERROR_PIPE_BUSY) throw ConnectionError("Sentinel monitoring owner is unreachable");
+        WaitNamedPipeW(name.c_str(), 50);
+    } while (GetTickCount64() < deadline);
+    if (!pipe.isValid()) throw ConnectionError("Sentinel monitoring owner connection timed out");
+    Handle process(OpenProcess(processAccess, FALSE, processId));
+    if (!process.isValid() || getUserSid(process.get()) != getUserSid()) {
+        throw ConnectionError("Monitoring endpoint does not belong to the current Windows user");
+    }
+    return {std::move(pipe), std::move(process)};
+}
+
+/** Send one encoded request and read its answer. */
+[[nodiscard]] Response exchange(HANDLE pipe, const std::string& request) {
+    if (!writeMessage(pipe, request)) throw ConnectionError("Monitoring request timed out or disconnected");
+    std::string response = readAnswer(pipe, detail::MAX_RESPONSE_BYTES);
+    if (response.empty()) throw ConnectionError("Invalid or interrupted monitoring response");
+    std::byte acknowledgement{};
+    static_cast<void>(transfer(pipe, &acknowledgement, 1, true));
+    try { return detail::decodeResponse(std::move(response)); }
+    catch (const std::exception& error) { throw ConnectionError(std::string("Invalid monitoring response: ") + error.what()); }
+}
+
 }  // namespace
 
 struct MonitoringOwner::Impl {
     std::function<MonitoringStatus()> read;
     MethodHandler methods;
+    std::function<void()> requestStop;
     Handle ownership;
     Handle stop{createEvent()};
     std::array<Handle, SERVER_COUNT> pipes;
     std::vector<std::jthread> servers;
 
-    Impl(std::function<MonitoringStatus()> reader, const std::wstring& channel, MethodHandler handler)
-        : read(std::move(reader)), methods(std::move(handler)) {
+    Impl(std::function<MonitoringStatus()> reader, const std::wstring& channel, MethodHandler handler,
+        std::function<void()> stopRequester)
+        : read(std::move(reader)), methods(std::move(handler)), requestStop(std::move(stopRequester)) {
         const std::wstring endpoint = getEndpoint(channel);
         const std::wstring policy = L"D:P(A;;GA;;;" + getUserSid() + L")";
         PSECURITY_DESCRIPTOR rawDescriptor{};
@@ -192,21 +246,23 @@ struct MonitoringOwner::Impl {
 
     void serve(HANDLE pipe) {
         while (WaitForSingleObject(stop.get(), 0) == WAIT_TIMEOUT) {
+            detail::Answer answer;
             try {
                 if (!acceptClient(pipe, stop.get())) {
                     DisconnectNamedPipe(pipe);
                     continue;
                 }
                 const std::uint32_t size = readSize(pipe, stop.get());
-                std::string response;
                 if (size > detail::MAX_REQUEST_BYTES) {
                     // Refused from its length prefix alone; the oversized body is never read.
-                    response = detail::refuseOversizedRequest();
+                    answer.response = detail::refuseOversizedRequest();
                 } else if (size > 0) {
                     const std::string request = readBody(pipe, size, stop.get());
-                    if (!request.empty()) response = detail::answerRequest(request, read, methods);
+                    if (!request.empty()) {
+                        answer = detail::answerRequest(request, read, static_cast<bool>(requestStop), methods);
+                    }
                 }
-                if (!response.empty() && writeMessage(pipe, response, stop.get())) {
+                if (!answer.response.empty() && writeMessage(pipe, answer.response, stop.get())) {
                     // Wait until the client has read everything; disconnecting discards unread data.
                     std::byte acknowledgement{};
                     static_cast<void>(transfer(pipe, &acknowledgement, 1, false, stop.get()));
@@ -215,13 +271,15 @@ struct MonitoringOwner::Impl {
                 // A disconnected/broken reader must not stop collection or other readers.
             }
             DisconnectNamedPipe(pipe);
+            // Only now, with the answer delivered or its client gone, may the owner begin to stop.
+            if (answer.isStopAccepted) requestStop();
         }
     }
 };
 
 MonitoringOwner::MonitoringOwner(std::function<MonitoringStatus()> read, std::wstring channel,
-    MethodHandler methods)
-    : impl_(std::make_unique<Impl>(std::move(read), channel, std::move(methods))) {}
+    MethodHandler methods, std::function<void()> requestStop)
+    : impl_(std::make_unique<Impl>(std::move(read), channel, std::move(methods), std::move(requestStop))) {}
 MonitoringOwner::~MonitoringOwner() = default;
 
 MonitoringClient::MonitoringClient(std::wstring channel) : channel_(std::move(channel)) {}
@@ -232,30 +290,29 @@ RequestError::RequestError(ProtocolError error)
 Response MonitoringClient::request(const std::string& method, const nlohmann::json& params) const {
     const std::string request = detail::encodeRequest(method, params);
     if (request.size() > detail::MAX_REQUEST_BYTES) throw std::invalid_argument("Request parameters are too large");
-    const std::wstring name = L"\\\\.\\pipe\\" + getEndpoint(channel_);
-    const ULONGLONG deadline = GetTickCount64() + IO_TIMEOUT_MS;
-    Handle pipe;
-    do {
-        pipe = Handle(CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr));
-        if (pipe.isValid()) break;
-        if (GetLastError() != ERROR_PIPE_BUSY) throw ConnectionError("Sentinel monitoring owner is unreachable");
-        WaitNamedPipeW(name.c_str(), 50);
-    } while (GetTickCount64() < deadline);
-    if (!pipe.isValid()) throw ConnectionError("Sentinel monitoring owner connection timed out");
-    ULONG processId{};
-    if (!GetNamedPipeServerProcessId(pipe.get(), &processId)) throw ConnectionError("Cannot identify monitoring owner");
-    const Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId));
-    if (!process.isValid() || getUserSid(process.get()) != getUserSid()) {
-        throw ConnectionError("Monitoring endpoint does not belong to the current Windows user");
+    return exchange(connect(channel_, PROCESS_QUERY_LIMITED_INFORMATION).pipe.get(), request);
+}
+
+StopOutcome MonitoringClient::stopOwner(std::chrono::milliseconds timeout) const try {
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeout.count());
+    // The process is opened before it is asked to stop, so the wait is on it even if its id is reused.
+    const Connection owner = connect(channel_, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE);
+    const auto hasExited = [&] {
+        const ULONGLONG now = GetTickCount64();
+        const DWORD remaining = now < deadline ? static_cast<DWORD>(deadline - now) : 0;
+        return WaitForSingleObject(owner.process.get(), remaining) == WAIT_OBJECT_0;
+    };
+    try {
+        Response response = exchange(owner.pipe.get(), detail::encodeRequest("stop", nlohmann::json::object()));
+        if (response.error) throw RequestError(std::move(*response.error));
+    } catch (const ConnectionError&) {
+        // An owner that is already stopping, for Ctrl+C or another client, drops new requests.
+        if (hasExited()) return StopOutcome::Exited;
+        throw;
     }
-    if (!writeMessage(pipe.get(), request)) throw ConnectionError("Monitoring request timed out or disconnected");
-    std::string response = readAnswer(pipe.get(), detail::MAX_RESPONSE_BYTES);
-    if (response.empty()) throw ConnectionError("Invalid or interrupted monitoring response");
-    std::byte acknowledgement{};
-    static_cast<void>(transfer(pipe.get(), &acknowledgement, 1, true));
-    try { return detail::decodeResponse(std::move(response)); }
-    catch (const std::exception& error) { throw ConnectionError(std::string("Invalid monitoring response: ") + error.what()); }
+    return hasExited() ? StopOutcome::Exited : StopOutcome::StillRunning;
+} catch (const NoOwnerError&) {
+    return StopOutcome::NotRunning;
 }
 
 std::future<Response> MonitoringClient::requestAsync(std::string method, nlohmann::json params) const {
