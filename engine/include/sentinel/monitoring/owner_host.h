@@ -9,6 +9,12 @@
 namespace sentinel::monitoring {
 
 /**
+ * The configuration for a `--max-db-size-mib` option's value, the same for each executable that can
+ * be the owner. Throws `std::invalid_argument` when it is not a size Sentinel can keep to.
+ */
+[[nodiscard]] MonitoringConfig configWithDatabaseSizeCap(const std::string& mebibytes);
+
+/**
  * Run this Windows user's monitoring owner on `channel`, saving to Sentinel's data directory, until
  * the event `stopRequested` is set; then stop cooperatively and record the clean stop. Returns once
  * the worker and the pipe endpoint are gone; a client's `stop` still waits for the process, so the

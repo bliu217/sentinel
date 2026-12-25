@@ -1,3 +1,4 @@
+#include "background_owner.h"
 #include "channel.h"
 #include "sentinel/monitoring/client.h"
 #include "sentinel/monitoring/owner_host.h"
@@ -73,7 +74,7 @@ public:
 
 void printUsage() {
     std::cerr << "Usage:\n"
-              << "  sentinel start [--max-db-size-mib N]\n"
+              << "  sentinel start [--background] [--max-db-size-mib N]\n"
               << "  sentinel stop\n"
               << "  sentinel status\n"
               << "  sentinel query METHOD [--params JSON]\n"
@@ -195,19 +196,30 @@ void printUsage() {
 }
 
 [[nodiscard]] int startCommand(int argc, char* argv[]) {
-    sentinel::MonitoringConfig config;
-    if (argc != 2) {
-        if (argc != 4 || std::string_view(argv[2]) != "--max-db-size-mib") {
+    bool isBackground = false;
+    std::optional<std::string> databaseSizeCap;
+    for (int index = 2; index < argc; ++index) {
+        const std::string_view option = argv[index];
+        if (option == "--background" && !isBackground) {
+            isBackground = true;
+        } else if (option == "--max-db-size-mib" && !databaseSizeCap && index + 1 < argc) {
+            databaseSizeCap = argv[++index];
+        } else {
             printUsage(); return 1;
         }
-        const std::string value = argv[3];
-        std::size_t consumed = 0;
-        config.maxDatabaseSizeMiB = std::stoull(value, &consumed);
-        if (consumed != value.size()) {
-            throw std::invalid_argument("Invalid database size cap");
-        }
     }
-    config.validate();
+    const sentinel::MonitoringConfig config = databaseSizeCap ?
+        sentinel::monitoring::configWithDatabaseSizeCap(*databaseSizeCap) : sentinel::MonitoringConfig{};
+    if (isBackground) {
+        const sentinel::cli::OwnerLifetime lifetime =
+            sentinel::cli::startBackgroundOwner(config.maxDatabaseSizeMiB, sentinel::cli::monitoringChannel());
+        std::cout << "Sentinel monitoring owner started in the background\n";
+        if (lifetime == sentinel::cli::OwnerLifetime::MayEndWithTerminal) {
+            std::cerr << "Warning: the owner may end with this terminal, which ends everything started from it; "
+                         "start it from another terminal to keep it running\n";
+        }
+        return 0;
+    }
     // Reports the stop when it goes, by which time the host has ended the worker and pipe owner.
     const ConsoleStopHandler console;
     sentinel::monitoring::runOwner(config, sentinel::cli::monitoringChannel(), console.stopRequested());

@@ -59,7 +59,7 @@ The database also records **monitoring gaps**: intervals in which the owner save
 | --- | --- | --- |
 | `Recovery` | The first new tick saves after a persistence failure, in the same transaction | From the last tick saved before the failure to that new tick |
 | `Suspension` | The first new tick saves after the machine resumes from sleep or hibernation, in the same transaction | From the last tick saved before the suspension to that new tick |
-| `OwnerStopped` | An owner starts after the previous owner recorded a clean stop (`sentinel stop`, Ctrl+C, Ctrl+Break, or closing the console window) | From the last saved tick to the new owner's start |
+| `OwnerStopped` | An owner starts after the previous owner recorded a clean stop (`sentinel stop`; Ctrl+C, Ctrl+Break, or closing the console window of a foreground owner; or, with a background owner, signing out, restarting, shutting down, or a request to close it) | From the last saved tick to the new owner's start |
 | `OwnerInterrupted` | An owner starts after the previous owner ended without a clean stop | From the last saved tick to the new owner's start |
 
 When the owner was also recovering when the machine slept, that one gap is `Suspension`: recovery accounts for seconds at most. Gaps never overlap: a gap starts no earlier than the end of the latest one, so after an owner that saved no tick, the next owner's gap starts where the previous gap ended, and a gap that would cover no time is not recorded. Sentinel never guesses whether an interruption was a crash, power loss, logoff, or Windows shutdown. Gaps are not backfilled: gap tracking begins when an owner of this version first starts on a database, and that time is reported as `recordedSince`. Gap causes are stored as fixed integers; a stored cause this version does not know makes the `gaps` query `Unavailable` rather than being reported as another cause. The permanent project archive uses compact JSONL, with one anomaly or sample per line and a manifest describing the project.
@@ -70,6 +70,7 @@ When the owner was also recovering when the machine slept, that one gap is `Susp
 - `engine/src/`: telemetry collectors, detection, attribution, storage, and Windows data paths.
 - `engine/tests/`: engine unit and integration tests.
 - `apps/cli/`: the `sentinel` command-line executable.
+- `apps/background/`: `sentinel-background`, the monitoring owner without a console or a visible window.
 - `integrations/mcp/`: the `sentinel-mcp` MCP adapter (the `sentinel_mcp` server library and a thin
   `main`) and its tests.
 - `docs/`: architecture decisions (`docs/adr/`), specs, and agent guidance.
@@ -78,7 +79,7 @@ The root CMake project coordinates the engine, the CLI, and the MCP adapter. The
 `sentinel_engine`; `sentinel_telemetry` remains a CMake alias. The shared client
 builds as `sentinel_client` without SQLite or collector dependencies. Both use
 `sentinel_text` (`sentinel/text_encoding.h`) for UTF-8/UTF-16 conversion. `sentinel_owner_host`
-(`sentinel/monitoring/owner_host.h`) runs the owner over both; the CLI links it. The MCP adapter
+(`sentinel/monitoring/owner_host.h`) runs the owner over both; the CLI and `sentinel-background` link it. The MCP adapter
 links only `sentinel_client` (ADR 0005).
 Executables are written to the root of the build directory. The planned desktop GUI will live
 in `apps/desktop/` when implemented.
@@ -94,7 +95,7 @@ cmake --preset windows-msvc-ninja-release
 cmake --build --preset windows-msvc-ninja-release
 ```
 
-Binaries: `build-release/sentinel.exe` and the MCP adapter `build-release/sentinel-mcp.exe`.
+Binaries: `build-release/sentinel.exe`, `build-release/sentinel-background.exe`, which must stay in the same folder as it, and the MCP adapter `build-release/sentinel-mcp.exe`.
 
 For development, build Debug, which goes to `build/`:
 
@@ -109,22 +110,31 @@ The build fetches pinned SQLite 3.46.1 and nlohmann/json 3.11.3 sources. Network
 
 ## Use
 
+Start monitoring, check it, and stop it:
+
+```bat
+build-release\sentinel.exe start --background
+build-release\sentinel.exe status
+build-release\sentinel.exe stop
+```
+
+`start --background` runs the owner with no window, so the terminal can be closed. `start` alone runs
+it in the terminal, until that is closed. Other commands:
+
 ```bat
 build-release\sentinel.exe start
-build-release\sentinel.exe stop
-build-release\sentinel.exe status
 build-release\sentinel.exe query status
 build-release\sentinel.exe query anomalies --params "{\"from\":1790000000000,\"to\":1790003600000,\"types\":[\"HighCpu\"],\"groups\":[\"cursor.exe\"],\"limit\":5}"
 build-release\sentinel.exe query systemSeries --params "{\"from\":1790000000000,\"to\":1790086400000,\"bucket\":300000}"
 build-release\sentinel.exe query processGroupSeries --params "{\"from\":1790000000000,\"to\":1790003600000,\"bucket\":60000,\"groups\":[\"cursor.exe\",\"wsl\"]}"
 build-release\sentinel.exe query topProcessGroups --params "{\"from\":1790000000000,\"to\":1790003600000,\"metric\":\"Cpu\",\"limit\":10}"
 build-release\sentinel.exe query gaps --params "{\"from\":1790000000000,\"to\":1790086400000}"
-build-release\sentinel.exe start --max-db-size-mib 4096
+build-release\sentinel.exe start --background --max-db-size-mib 4096
 build-release\sentinel.exe archive create cursor-investigation --name "Cursor lag investigation"
 build-release\sentinel.exe archive add cursor-investigation --from 2026-09-24T18:00:00Z --to 2026-09-24T19:00:00Z --app cursor.exe --events cpu,memory,collection-lag --include-samples
 ```
 
-Sentinel stores runtime data under `%LOCALAPPDATA%\Sentinel\`, using Windows known folders rather than an environment variable lookup. `sentinel.db` holds system samples, selected process groups, and anomaly events, and `diagnostics.log` holds monitoring diagnostics. Existing per-PID rows from older versions remain readable. Records older than 30 days are removed at startup and then hourly while the owner runs; a 2 GiB default database cap may remove older records sooner. Monitoring gaps go with the ticks around them: a gap that ended before the oldest kept record is removed, one spanning it keeps only its later part, and `recordedSince` advances to that point. The cap covers `sentinel.db` itself; its write-ahead log, `sentinel.db-wal`, is kept to about 4 MiB beyond it. A retention failure while operating is reported as a diagnostic and retried an hour later without interrupting monitoring. The `--max-db-size-mib` option changes that cap for a monitoring run. Persistence failures pause collection and trigger up to three engine recovery attempts after 1, 2, and 4 seconds. The budget replenishes after 60 seconds of successful persistence. Exhaustion leaves the owner reachable in `Failed` until it is stopped, with `sentinel stop` or Ctrl+C, and started again.
+Sentinel stores runtime data under `%LOCALAPPDATA%\Sentinel\`, using Windows known folders rather than an environment variable lookup. `sentinel.db` holds system samples, selected process groups, and anomaly events, and `diagnostics.log` holds monitoring diagnostics. Existing per-PID rows from older versions remain readable. Records older than 30 days are removed at startup and then hourly while the owner runs; a 2 GiB default database cap may remove older records sooner. Monitoring gaps go with the ticks around them: a gap that ended before the oldest kept record is removed, one spanning it keeps only its later part, and `recordedSince` advances to that point. The cap covers `sentinel.db` itself; its write-ahead log, `sentinel.db-wal`, is kept to about 4 MiB beyond it. A retention failure while operating is reported as a diagnostic and retried an hour later without interrupting monitoring. The `--max-db-size-mib` option changes that cap for a monitoring run. Persistence failures pause collection and trigger up to three engine recovery attempts after 1, 2, and 4 seconds. The budget replenishes after 60 seconds of successful persistence. Exhaustion leaves the owner reachable in `Failed` until it is stopped, with `sentinel stop`, or Ctrl+C for a foreground owner, and started again.
 
 `archive create` makes a permanent project folder under the Windows Documents known folder at `Sentinel\investigations\`. `archive add` copies records from the half-open UTC range `[from, to)` into `anomalies.jsonl` and, when requested, `samples.jsonl`. Repeating the same selection does not duplicate records. Application names match case-insensitively. An anomaly record contains its captured process groups, while a sample record contains the selected process groups for that tick. An application filter selects matching groups; known executable names such as `cursor.exe` also match their group names. System samples remain in the chosen range. The manifest records project metadata, contents, and committed file lengths so an interrupted append can be repaired on the next add. `archive add` opens the database read-only, without migrating, vacuuming, or writing it, so it works with or without a running owner and never delays the owner's saves. It may leave SQLite's empty `sentinel.db-wal` and `sentinel.db-shm` side files, which the next owner reuses. If an older version of Sentinel was interrupted mid-save, `archive add` asks you to start Sentinel once so the owner can roll that save back. Archives are not pruned with SQLite. Automatic archive rules and generated project READMEs are future work.
 
@@ -132,14 +142,37 @@ See [engine/tests/README.md](engine/tests/README.md) for how tests are organized
 
 ## Shared monitoring owner and client
 
-`sentinel start` owns monitoring for the current Windows user. A second owner is
-rejected, and closing a status client does not stop monitoring. `sentinel stop`, Ctrl+C,
-Ctrl+Break, or closing the console window stops the owner cooperatively, including during
-recovery backoff, and records the stop in diagnostics and, as a clean stop, in the
-database, so the next owner reports the downtime as an `OwnerStopped` gap. When the console window
-closes, Windows allows only a few seconds, so the owner waits at most 3 seconds for
-the monitoring worker to stop. Logoff and shutdown end the owner without a
-cooperative stop, so the next owner reports that downtime as `OwnerInterrupted`.
+One owner monitors for the current Windows user, in the background or in a terminal. A second
+owner is rejected, and closing a status client does not stop monitoring.
+
+`sentinel start --background` runs the `sentinel-background.exe` beside `sentinel.exe`, with no
+window and independent of the terminal. It succeeds only once the new owner answers `status`. It
+prints the reason and exits with 1 when an owner is already running, `sentinel-background.exe` is
+missing, the owner cannot start, or the owner has not answered after 10 seconds. In that last case
+the owner is left alone and may still start. A few terminals and tools end everything started from
+them and allow no exception; an owner started there ends with them. The command still succeeds there,
+and prints a warning when it can tell: Windows does not reveal every such case.
+
+`sentinel start` runs the owner in the terminal instead, until it is stopped or the terminal
+closes. Both accept `--max-db-size-mib`.
+
+A cooperative stop also works during recovery backoff. It is recorded in diagnostics and, as a
+clean stop, in the database, so the next owner reports the downtime as an `OwnerStopped` gap. An
+owner that ends without one leaves an `OwnerInterrupted` gap:
+
+| What happens | Background owner | `sentinel start` in a terminal |
+| --- | --- | --- |
+| `sentinel stop` | `OwnerStopped` | `OwnerStopped` |
+| Ctrl+C or Ctrl+Break in the terminal, or closing it | Keeps running | `OwnerStopped` |
+| Signing out, restarting, or shutting down | `OwnerStopped` | `OwnerInterrupted` |
+| A crash, a power loss, or being ended by force | `OwnerInterrupted` | `OwnerInterrupted` |
+
+A request to close a background owner, such as `taskkill` without `/F`, is also a clean stop.
+
+Windows allows only a few seconds when a session ends or a console window closes. If it ends the
+owner before the stop is saved, the gap is `OwnerInterrupted`. After a console window closes, the
+owner waits at most 3 seconds for the monitoring worker to stop. Nothing starts the owner again at
+the next sign-in; run `sentinel start --background` again.
 
 `sentinel stop`, from any terminal of the same user, stops the running owner wherever it was
 started and whatever its state, including `Recovering` and `Failed`. It returns once the owner
@@ -371,8 +404,8 @@ Sentinel's evidence. It is an MCP server over stdio that the client launches. It
 MCP 2025-11-25 handshake (and 2025-06-18 when a client asks for it) and answers the stateless
 `server/discover` probe with "method not found", so clients fall back to the handshake. It links
 only `sentinel_client`, so it keeps the client's same-user pipe security and can never open
-`sentinel.db` (ADR 0005). It never starts, stops, or restarts the owner: `sentinel start` must be
-running for its tools to answer, and when it is not, each tool says so. Starting the owner later
+`sentinel.db` (ADR 0005). It never starts, stops, or restarts the owner: one must be
+running, such as from `sentinel start --background`, for its tools to answer, and when it is not, each tool says so. Starting the owner later
 needs no re-registration or client restart.
 
 Its tools are `status`, `anomalies`, `gaps`, `systemSeries`, `processGroupSeries`, and
@@ -411,4 +444,5 @@ For Claude Desktop, add it to `%APPDATA%\Claude\claude_desktop_config.json`:
 }
 ```
 
-In either client, keep the Release build's `sentinel start` running in its own console.
+In either client, start monitoring with the Release build's `sentinel start --background`; no console
+needs to stay open.

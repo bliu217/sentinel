@@ -439,7 +439,7 @@ TEST_F(McpServerTest, ToolsListHasTheReadOnlyAnomaliesAndGapsToolsWithTheirEvide
             {"half-open", "Started", "Stopped", "Occurred", "case-insensitively", "cursor.exe", "canonical",
              "`processContext` is null", "nextCursor", "RFC 3339"}},
         {"gaps", {"from", "to"}, {"cursor", "from", "limit", "to"},
-            {"any part", "Recovery", "Suspension", "OwnerStopped", "OwnerInterrupted", "never lag",
+            {"any part", "Recovery", "Suspension", "OwnerStopped", "OwnerInterrupted", "sign-out", "never lag",
              "recordedSince", "unexplained", "nextCursor", "RFC 3339"}},
     };
     for (const auto& tool : expected) {

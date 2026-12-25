@@ -211,7 +211,10 @@ enum class GapCause {
     Recovery = 0,
     /** No owner ran after the previous owner stopped cleanly. */
     OwnerStopped = 1,
-    /** No owner ran after the previous owner ended without a clean stop: a crash, power loss, or shutdown. */
+    /**
+     * No owner ran after the previous owner ended without a clean stop: a crash, a power loss, or being
+     * ended by force, which includes a sign-out or shutdown that Windows did not let it stop for.
+     */
     OwnerInterrupted = 2,
     /** The machine was asleep or hibernating. */
     Suspension = 3,

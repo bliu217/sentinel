@@ -1,4 +1,5 @@
 #include "channel.h"
+#include "monitoring_cli_gate.h"
 
 #include <windows.h>
 
@@ -9,15 +10,7 @@ namespace {
  * SENTINEL_TEST_EXIT_GATE is unset, so a test can observe an owner that is still closing.
  */
 struct ExitGate {
-    ~ExitGate() {
-        wchar_t name[128]{};
-        const DWORD length = GetEnvironmentVariableW(L"SENTINEL_TEST_EXIT_GATE", name, ARRAYSIZE(name));
-        if (length == 0 || length >= ARRAYSIZE(name)) return;
-        const HANDLE gate = OpenEventW(SYNCHRONIZE, FALSE, name);
-        if (gate == nullptr) return;
-        WaitForSingleObject(gate, 30'000);
-        CloseHandle(gate);
-    }
+    ~ExitGate() { waitForTestGate(L"SENTINEL_TEST_EXIT_GATE"); }
 };
 const ExitGate exitGate;
 

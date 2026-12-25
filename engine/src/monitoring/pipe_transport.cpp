@@ -425,6 +425,17 @@ Response MonitoringClient::request(const std::string& method, const nlohmann::js
         Deadline(std::chrono::milliseconds(IO_TIMEOUT_MS))).pipe.get(), request);
 }
 
+bool MonitoringClient::isOwnerAnswering(unsigned long processId) const {
+    try {
+        const Connection owner = connect(channel_, PROCESS_QUERY_LIMITED_INFORMATION,
+            Deadline(std::chrono::milliseconds(IO_TIMEOUT_MS)));
+        return GetProcessId(owner.process.get()) == processId &&
+            exchange(owner.pipe.get(), detail::encodeRequest("status", nlohmann::json::object())).result.has_value();
+    } catch (const ConnectionError&) {
+        return false;
+    }
+}
+
 StopOutcome MonitoringClient::stopOwner(std::chrono::milliseconds timeout) const {
     const Deadline deadline(timeout);
     std::optional<Connection> owner = connectToStop(channel_, deadline);

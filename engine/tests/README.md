@@ -2,7 +2,7 @@
 
 Tests cover the pure telemetry math, storage, anomaly detection, process grouping, text encoding, and the monitoring owner and client. Real-Windows smoke tests check that the process collector samples its own process with the same creation time as `GetProcessTimes`, reads substantially every running process without elevation, and reports the WSL virtual machine host as the WSL group when it runs (skipped otherwise).
 
-Framework: **GoogleTest** (v1.15.2 via CMake FetchContent) plus **CTest**. The test binary is `sentinel_tests`; it starts the helper executables `sentinel_test_owner`, `sentinel_test_cli`, and `sentinel` from the same build directory.
+Framework: **GoogleTest** (v1.15.2 via CMake FetchContent) plus **CTest**. The test binary is `sentinel_tests`; it starts the helper executables `sentinel_test_owner`, `sentinel_test_cli`, `sentinel_test_background`, and `sentinel` from the same build directory.
 
 The MCP adapter's tests are in `integrations/mcp/tests/mcp_test.cpp`, built as `sentinel_mcp_tests`. They feed JSON-RPC lines to the `sentinel_mcp` server in-process against a real owner on a unique pipe channel with a temporary SQLite database (for the history tools, an owner answering history from saved ticks, anomalies and gaps, whose passes, save failures, and power notifications the test drives), use a scripted pipe endpoint for each owner error kind, and spawn `sentinel_test_mcp`, the production adapter entry point whose owner channel comes from `SENTINEL_TEST_CHANNEL` (`mcp_test_channel.cpp`), over real stdio. CTest runs both test binaries.
 
@@ -18,8 +18,9 @@ The MCP adapter's tests are in `integrations/mcp/tests/mcp_test.cpp`, built as `
 | `text_encoding_test.cpp` | UTF-8/UTF-16 round trips, empty text, and rejection of invalid UTF-8 and unpaired surrogates |
 | `monitoring_test.cpp` | The monitoring owner and shared client; see below |
 | `monitoring_test_owner.cpp` | `sentinel_test_owner`: a separate-process owner, plus helpers that send Ctrl+C or Ctrl+Break to, or close, another process's console |
-| `monitoring_cli_paths.cpp` | Data-path substitutes linked into `sentinel_test_cli`, so the production CLI entry point never touches the user's data |
-| `monitoring_cli_channel.cpp` | The owner channel substitute linked into `sentinel_test_cli`, read from `SENTINEL_TEST_CHANNEL` |
+| `monitoring_cli_paths.cpp` | Data-path substitutes linked into `sentinel_test_cli` and `sentinel_test_background`, so the production entry points never touch the user's data |
+| `monitoring_cli_channel.cpp` | The owner channel substitute linked into both, read from `SENTINEL_TEST_CHANNEL` |
+| `monitoring_cli_gate.h` | How both hold a process at a gate while a test looks at it |
 
 `SystemCollector` stays out of unit tests. Its CPU transform logic is tested separately; the Win32 reads are thin wrappers.
 
@@ -88,7 +89,25 @@ been read, and refuses `stop` with parameters. An exit gate (`SENTINEL_TEST_EXIT
 owner between giving up its endpoint and exiting: `stop` waits for that process, also when a new
 owner already runs, and reports it when time runs out. It also waits for a killed owner that
 Windows is still ending. One deadline covers a busy endpoint and one
-that never answers. Sign-out is not driven by a test.
+that never answers. What a sign-out does to a foreground owner is not driven by a test.
+
+`sentinel start --background` is exercised by `BackgroundOwnerTest`, which installs the production
+CLI and background entry points (`sentinel_test_cli` and `sentinel_test_background`, with the channel and data
+directory substituted) side by side in a folder of its own: the new owner answers when the command
+returns, has no visible window, does not keep the caller's output file open, and stops with `sentinel stop`;
+an owner already running, a missing or unusable executable, a data directory that cannot be
+created, and no answer within 10 seconds each fail with their reason, and a running owner is named
+also when the executable is missing or unusable; a start gate
+(`SENTINEL_TEST_START_GATE`) holds an owner before its endpoint exists, to show that the command
+waits for the answer; the size cap reaches the owner, and an invalid one is refused alike by
+`start`, `start --background`, and `sentinel-background` itself; and the owner outlives its console
+window and, where Windows lets it leave, a job that ends what the terminal started. In such a job that
+it cannot leave, it ends with the job, and the command warned of that; in one that ends nothing, there is no
+warning. The production `sentinel-background.exe` is only read, never run, to check that it is a Windows
+program, which gets no console. The session-end messages Windows sends are
+sent to the owner's window: the clean stop is saved before the message is answered, so killing the
+owner right after still gives `OwnerStopped`; a cancelled session end leaves it running; and an owner killed
+before being told gives `OwnerInterrupted`. A real sign-out, restart, and shutdown are checked by hand.
 
 The `anomalies` history query is exercised the same way, against an owner reading a real
 temporary SQLite database: the half-open occurrence range with captured process groups
