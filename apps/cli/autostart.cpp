@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <filesystem>
+#include <memory>
 #include <stdexcept>
 #include <system_error>
 
@@ -18,6 +19,10 @@ namespace {
 constexpr const wchar_t* VALUE_NAME = L"Sentinel";
 // The longest command line Windows documents for a `Run` value.
 constexpr std::size_t MAX_COMMAND_CHARACTERS = 260;
+
+struct LocalMemoryFreer {
+    void operator()(void* memory) const noexcept { LocalFree(memory); }
+};
 
 void requireSuccess(LSTATUS result, const std::string& action) {
     if (result != ERROR_SUCCESS) {
@@ -53,12 +58,10 @@ void requireSuccess(LSTATUS result, const std::string& action) {
     // Of an empty command line Windows makes the path of the calling program.
     if (command.empty()) return false;
     int count{};
-    wchar_t** const arguments = CommandLineToArgvW(command.c_str(), &count);
-    if (arguments == nullptr) return false;
-    const std::filesystem::path executable = arguments[0];
-    LocalFree(arguments);
+    const std::unique_ptr<wchar_t*, LocalMemoryFreer> arguments(CommandLineToArgvW(command.c_str(), &count));
+    if (!arguments) return false;
     std::error_code ignored;
-    return std::filesystem::is_regular_file(executable, ignored);
+    return std::filesystem::is_regular_file(*arguments, ignored);
 }
 
 /**

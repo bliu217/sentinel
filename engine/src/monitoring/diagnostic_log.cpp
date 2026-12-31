@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <fstream>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -18,6 +19,15 @@ namespace {
 
 constexpr std::uintmax_t LOG_BYTES = 64 * 1024;
 
+struct HandleCloser {
+    void operator()(HANDLE handle) const noexcept { CloseHandle(handle); }
+};
+using Handle = std::unique_ptr<void, HandleCloser>;
+
+[[nodiscard]] std::system_error readError(DWORD error) {
+    return {static_cast<int>(error), std::system_category(), "Cannot read the diagnostic log"};
+}
+
 [[nodiscard]] std::filesystem::path rotatedPath(std::filesystem::path path, const char* suffix) {
     path += suffix;
     return path;
@@ -26,24 +36,23 @@ constexpr std::uintmax_t LOG_BYTES = 64 * 1024;
 /** The file's contents, or nothing when there is no such file. */
 [[nodiscard]] std::string readFile(const std::filesystem::path& path) {
     // Sharing deletion lets the owner rotate the file meanwhile, which standard streams would prevent.
-    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+    const HANDLE opened = CreateFileW(path.c_str(), GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    DWORD error = file == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
-    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return {};
+    if (opened == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return {};
+        throw readError(error);
+    }
+    const Handle file(opened);
     std::string contents;
-    if (error == ERROR_SUCCESS) {
-        std::array<char, 4096> chunk;
-        DWORD size{};
-        BOOL isRead{};
-        while ((isRead = ReadFile(file, chunk.data(), static_cast<DWORD>(chunk.size()), &size, nullptr)) && size > 0) {
-            contents.append(chunk.data(), size);
+    std::array<char, 4096> chunk;
+    DWORD size{};
+    do {
+        if (!ReadFile(file.get(), chunk.data(), static_cast<DWORD>(chunk.size()), &size, nullptr)) {
+            throw readError(GetLastError());
         }
-        if (!isRead) error = GetLastError();
-        CloseHandle(file);
-    }
-    if (error != ERROR_SUCCESS) {
-        throw std::system_error(static_cast<int>(error), std::system_category(), "Cannot read the diagnostic log");
-    }
+        contents.append(chunk.data(), size);
+    } while (size > 0);
     return contents;
 }
 

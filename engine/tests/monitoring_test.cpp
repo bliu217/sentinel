@@ -4754,10 +4754,11 @@ TEST_F(AutostartTest, EnableRegistersTheBackgroundExecutableAndDisableRemovesItL
     EXPECT_EQ(code, 0u) << printed;
     EXPECT_EQ(registeredCommand(), quote(backgroundExecutable));
     DWORD values{};
-    HKEY run{};
-    ASSERT_EQ(RegOpenKeyExW(HKEY_CURRENT_USER, runKey.c_str(), 0, KEY_QUERY_VALUE, &run), ERROR_SUCCESS);
-    RegQueryInfoKeyW(run, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &values, nullptr, nullptr, nullptr, nullptr);
-    RegCloseKey(run);
+    HKEY opened{};
+    ASSERT_EQ(RegOpenKeyExW(HKEY_CURRENT_USER, runKey.c_str(), 0, KEY_QUERY_VALUE, &opened), ERROR_SUCCESS);
+    const std::unique_ptr<HKEY__, decltype(&RegCloseKey)> run(opened, &RegCloseKey);
+    RegQueryInfoKeyW(run.get(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &values, nullptr, nullptr, nullptr,
+        nullptr);
     EXPECT_EQ(values, 1u);
     EXPECT_THROW(static_cast<void>(MonitoringClient(channel).read()), ConnectionError);
 
