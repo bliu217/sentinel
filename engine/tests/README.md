@@ -4,7 +4,13 @@ Tests cover the pure telemetry math, storage, anomaly detection, process groupin
 
 Framework: **GoogleTest** (v1.15.2 via CMake FetchContent) plus **CTest**. The test binary is `sentinel_tests`; it starts the helper executables `sentinel_test_owner`, `sentinel_test_cli`, `sentinel_test_background`, and `sentinel` from the same build directory.
 
-The MCP adapter's tests are in `integrations/mcp/tests/mcp_test.cpp`, built as `sentinel_mcp_tests`. They feed JSON-RPC lines to the `sentinel_mcp` server in-process against a real owner on a unique pipe channel with a temporary SQLite database (for the history tools, an owner answering history from saved ticks, anomalies and gaps, whose passes, save failures, and power notifications the test drives), use a scripted pipe endpoint for each owner error kind, and spawn `sentinel_test_mcp`, the production adapter entry point whose owner channel comes from `SENTINEL_TEST_CHANNEL` (`mcp_test_channel.cpp`), over real stdio. CTest runs both test binaries.
+`install_test.cpp` is built as `sentinel_install_tests`. It runs this build's install rules, the script
+that `cmake --install` runs, into temporary folders only. The test CLI stands in for the production one that
+says whether an owner is running (`SENTINEL_INSTALL_CLI`, a variable of the script), so a test asks about its
+own channel and none depends on, or reaches, the user's owner. That the rules ask the production CLI when
+nothing is substituted, and `cmake --install --prefix` itself, are checked by hand.
+
+The MCP adapter's tests are in `integrations/mcp/tests/mcp_test.cpp`, built as `sentinel_mcp_tests`. They feed JSON-RPC lines to the `sentinel_mcp` server in-process against a real owner on a unique pipe channel with a temporary SQLite database (for the history tools, an owner answering history from saved ticks, anomalies and gaps, whose passes, save failures, and power notifications the test drives), use a scripted pipe endpoint for each owner error kind, and spawn `sentinel_test_mcp`, the production adapter entry point whose owner channel comes from `SENTINEL_TEST_CHANNEL` (`mcp_test_channel.cpp`), over real stdio. CTest runs every test binary.
 
 ## Layout
 
@@ -17,6 +23,7 @@ The MCP adapter's tests are in `integrations/mcp/tests/mcp_test.cpp`, built as `
 | `process_telemetry_test.cpp` | Configuration validation, system process list decoding (idle process, malformed entries), real-Windows collector smoke tests, process CPU math and invalid deltas, first-sample baselines, process source baseline flags, PID reuse, disappearance, Cursor/WSL grouping, partial group CPU with measured-member counts, and top-group selection |
 | `text_encoding_test.cpp` | UTF-8/UTF-16 round trips, empty text, and rejection of invalid UTF-8 and unpaired surrogates |
 | `monitoring_test.cpp` | The monitoring owner and shared client; see below |
+| `install_test.cpp` | Installing exactly the three executables, the default folder of the person installing and prefixes given instead, refusal without any change while an owner runs or cannot be asked, replacing an adapter that a client is running, later deletion of its old copies, and putting everything back after a failure halfway |
 | `monitoring_test_owner.cpp` | `sentinel_test_owner`: a separate-process owner, plus helpers that send Ctrl+C or Ctrl+Break to, or close, another process's console |
 | `monitoring_cli_paths.cpp` | Data-path substitutes linked into `sentinel_test_cli` and `sentinel_test_background`, so the production entry points never touch the user's data |
 | `monitoring_cli_channel.cpp` | The owner channel substitute linked into both, read from `SENTINEL_TEST_CHANNEL` |

@@ -1,0 +1,425 @@
+#include "sentinel/monitoring/client.h"
+
+#include <gtest/gtest.h>
+#include <windows.h>
+#include <sddl.h>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace sentinel::monitoring;
+
+namespace {
+
+constexpr std::array EXECUTABLES{L"sentinel.exe", L"sentinel-background.exe", L"sentinel-mcp.exe"};
+
+struct HandleCloser {
+    void operator()(HANDLE handle) const noexcept { CloseHandle(handle); }
+};
+using Handle = std::unique_ptr<void, HandleCloser>;
+
+const std::filesystem::path BUILD_DIRECTORY(SENTINEL_BUILD_DIRECTORY);
+
+[[nodiscard]] std::wstring quote(const std::filesystem::path& path) { return L"\"" + path.wstring() + L"\""; }
+
+/** Set an environment variable for the processes a test starts, restoring it afterwards. */
+class EnvironmentVariable {
+public:
+    EnvironmentVariable(const wchar_t* name, const std::wstring& value) : name_(name) {
+        std::wstring previous(32767, L'\0');
+        previous.resize(GetEnvironmentVariableW(name, previous.data(), static_cast<DWORD>(previous.size())));
+        if (!previous.empty()) previous_ = std::move(previous);
+        SetEnvironmentVariableW(name, value.c_str());
+    }
+    ~EnvironmentVariable() { SetEnvironmentVariableW(name_, previous_ ? previous_->c_str() : nullptr); }
+    EnvironmentVariable(const EnvironmentVariable&) = delete;
+    EnvironmentVariable& operator=(const EnvironmentVariable&) = delete;
+private:
+    const wchar_t* name_;
+    std::optional<std::wstring> previous_;
+};
+
+struct Result {
+    DWORD code{};
+    std::string printed;
+};
+
+[[nodiscard]] std::string readFile(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::runtime_error("Cannot read " + path.string());
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+void writeFile(const std::filesystem::path& path, const std::string& contents) {
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream(path, std::ios::binary) << contents;
+}
+
+[[nodiscard]] std::wstring currentUserSid() {
+    HANDLE token{};
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) throw std::runtime_error("No token");
+    DWORD size{};
+    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+    std::vector<std::byte> user(size);
+    const BOOL hasUser = GetTokenInformation(token, TokenUser, user.data(), size, &size);
+    CloseHandle(token);
+    LPWSTR text{};
+    if (!hasUser || !ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid, &text)) {
+        throw std::runtime_error("No user SID");
+    }
+    std::wstring sid(text);
+    LocalFree(text);
+    return sid;
+}
+
+/** The value of `name` in the CMake cache of `build`, or nothing. */
+[[nodiscard]] std::string readCacheEntry(const std::filesystem::path& build, const std::string& name) {
+    std::ifstream input(build / "CMakeCache.txt");
+    for (std::string line; std::getline(input, line);) {
+        if (line.starts_with(name + ":")) return line.substr(line.find('=') + 1);
+    }
+    return {};
+}
+
+/** An MCP adapter running from an install folder, as one that a client keeps connected. */
+class ConnectedAdapter {
+public:
+    explicit ConnectedAdapter(const std::filesystem::path& executable) {
+        SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+        HANDLE childInput{};
+        HANDLE childOutput{};
+        HANDLE input{};
+        HANDLE output{};
+        if (!CreatePipe(&childInput, &input, &inheritable, 0) || !CreatePipe(&output, &childOutput, &inheritable, 0)) {
+            throw std::runtime_error("Cannot create the adapter's pipes");
+        }
+        input_ = Handle(input);
+        output_ = Handle(output);
+        const Handle closeInput(childInput);
+        const Handle closeOutput(childOutput);
+        SetHandleInformation(input, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(output, HANDLE_FLAG_INHERIT, 0);
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.hStdInput = childInput;
+        startup.hStdOutput = childOutput;
+        PROCESS_INFORMATION started{};
+        if (!CreateProcessW(executable.c_str(), nullptr, nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr,
+                &startup, &started)) throw std::runtime_error("Cannot start the adapter");
+        CloseHandle(started.hThread);
+        process_ = Handle(started.hProcess);
+    }
+    ~ConnectedAdapter() { disconnect(); }
+    ConnectedAdapter(const ConnectedAdapter&) = delete;
+    ConnectedAdapter& operator=(const ConnectedAdapter&) = delete;
+    /** Whether the adapter still answers its client. */
+    [[nodiscard]] bool answers() const {
+        const std::string request = R"({"jsonrpc":"2.0","id":1,"method":"ping"})" "\n";
+        DWORD transferred{};
+        if (!WriteFile(input_.get(), request.data(), static_cast<DWORD>(request.size()), &transferred, nullptr)) return false;
+        std::string answer;
+        char character{};
+        while (ReadFile(output_.get(), &character, 1, &transferred, nullptr) && transferred == 1 && character != '\n') {
+            answer += character;
+        }
+        return answer.find("\"id\":1") != std::string::npos;
+    }
+    /** Close its input, on which it exits, as when its client ends. */
+    void disconnect() {
+        input_.reset();
+        if (WaitForSingleObject(process_.get(), 5000) != WAIT_OBJECT_0) {
+            TerminateProcess(process_.get(), 99);
+            WaitForSingleObject(process_.get(), 5000);
+        }
+    }
+private:
+    Handle input_;
+    Handle output_;
+    Handle process_;
+};
+
+/** The production install rules, run into a folder of this test's own and against its own owner channel. */
+class InstallTest : public testing::Test {
+protected:
+    const std::wstring channel = L"install-test-" + std::to_wstring(GetCurrentProcessId());
+    const std::filesystem::path directory = std::filesystem::temp_directory_path() / (L"sentinel-" + channel);
+    // A space, a letter beyond ASCII, and a bracket, all of which a user's folder can have.
+    const std::filesystem::path prefix = directory / L"Sentinel \u00e9 [1]" / L"bin";
+    const EnvironmentVariable cliChannel{L"SENTINEL_TEST_CHANNEL", channel};
+
+    void SetUp() override {
+        std::filesystem::remove_all(directory);
+        std::filesystem::create_directories(directory);
+    }
+    void TearDown() override { std::filesystem::remove_all(directory); }
+
+    /** Run CMake to its end; its exit code, and everything it printed. */
+    [[nodiscard]] Result cmake(const std::wstring& arguments) const {
+        const std::filesystem::path output = directory / "output.txt";
+        SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+        HANDLE file = CreateFileW(output.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inheritable, CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot create the output file");
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.hStdOutput = file;
+        startup.hStdError = file;
+        std::wstring command = quote(SENTINEL_CMAKE_COMMAND) + L" " + arguments;
+        PROCESS_INFORMATION started{};
+        const BOOL isStarted = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+            nullptr, directory.c_str(), &startup, &started);
+        CloseHandle(file);
+        if (!isStarted) throw std::runtime_error("Cannot start CMake");
+        const Handle thread(started.hThread);
+        const Handle process(started.hProcess);
+        if (WaitForSingleObject(process.get(), 60'000) != WAIT_OBJECT_0) {
+            TerminateProcess(process.get(), 99);
+            throw std::runtime_error("CMake timed out");
+        }
+        Result result;
+        GetExitCodeProcess(process.get(), &result.code);
+        result.printed = readFile(output);
+        return result;
+    }
+    /**
+     * Install this build as `cmake --install` does, which runs the same script but takes no `-D`. Only the
+     * CLI that says whether an owner is running is substituted. Without `target` the default folder is used.
+     */
+    [[nodiscard]] Result install(const std::optional<std::filesystem::path>& target) const {
+        return cmake((target ? L"-DCMAKE_INSTALL_PREFIX=" + quote(*target) + L" " : std::wstring()) +
+            L"-DCMAKE_INSTALL_CONFIG_NAME=" SENTINEL_CONFIGURATION
+            L" -DSENTINEL_INSTALL_CLI=" + quote(BUILD_DIRECTORY / "sentinel_test_cli.exe") +
+            L" -P " + quote(BUILD_DIRECTORY / "cmake_install.cmake"));
+    }
+    /** Every file and folder below `root`, by relative path. */
+    [[nodiscard]] static std::vector<std::wstring> listTree(const std::filesystem::path& root) {
+        std::vector<std::wstring> found;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+            found.push_back(std::filesystem::relative(entry.path(), root).generic_wstring());
+        }
+        std::sort(found.begin(), found.end());
+        return found;
+    }
+    /** The renamed copies of `sentinel-mcp.exe` in the install folder. */
+    [[nodiscard]] std::vector<std::filesystem::path> listOldAdapters() const {
+        std::vector<std::filesystem::path> found;
+        for (const auto& entry : std::filesystem::directory_iterator(prefix)) {
+            if (entry.path().filename().wstring().starts_with(L"sentinel-mcp.exe.old-")) found.push_back(entry.path());
+        }
+        return found;
+    }
+    /** Whether `target` holds the three executables of this build and nothing else. */
+    static void expectOnlyThisBuildIn(const std::filesystem::path& target) {
+        EXPECT_EQ(listTree(target),
+            (std::vector<std::wstring>{L"sentinel-background.exe", L"sentinel-mcp.exe", L"sentinel.exe"}));
+        for (const wchar_t* name : EXECUTABLES) {
+            EXPECT_TRUE(readFile(target / name) == readFile(BUILD_DIRECTORY / name)) << std::filesystem::path(name);
+        }
+    }
+};
+
+TEST_F(InstallTest, InstallsTheThreeExecutablesAndNothingElseIntoTheGivenPrefix) {
+    const Result result = install(prefix);
+
+    ASSERT_EQ(result.code, 0u) << result.printed;
+    expectOnlyThisBuildIn(prefix);
+}
+
+TEST_F(InstallTest, WhileAnOwnerIsRunningItChangesNothingAndNamesSentinelStop) {
+    const MonitoringOwner owner([] { return MonitoringStatus{}; }, channel);
+
+    const Result fresh = install(prefix);
+
+    EXPECT_NE(fresh.code, 0u) << fresh.printed;
+    EXPECT_NE(fresh.printed.find("sentinel stop"), std::string::npos) << fresh.printed;
+    EXPECT_FALSE(std::filesystem::exists(prefix.parent_path()));
+
+    // An earlier version, with a copy left over from an upgrade that this one must not clean up either.
+    for (const wchar_t* name : EXECUTABLES) writeFile(prefix / name, "earlier version");
+    writeFile(prefix / "sentinel-mcp.exe.old-20260101T000000Z", "even earlier version");
+    const std::vector<std::wstring> before = listTree(prefix);
+
+    const Result upgrade = install(prefix);
+
+    EXPECT_NE(upgrade.code, 0u) << upgrade.printed;
+    EXPECT_NE(upgrade.printed.find("sentinel stop"), std::string::npos) << upgrade.printed;
+    EXPECT_EQ(listTree(prefix), before);
+    for (const wchar_t* name : EXECUTABLES) EXPECT_TRUE(readFile(prefix / name) == "earlier version");
+}
+
+TEST_F(InstallTest, WhenItCannotTellWhetherAnOwnerIsRunningItChangesNothingAndSaysSo) {
+    // An endpoint that refuses everyone: something serves the channel, but it cannot be asked.
+    PSECURITY_DESCRIPTOR refuseEveryone{};
+    ASSERT_TRUE(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P", SDDL_REVISION_1, &refuseEveryone, nullptr));
+    SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), refuseEveryone, FALSE};
+    const Handle endpoint(CreateNamedPipeW((L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel).c_str(),
+        PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 0, 0, 0, &attributes));
+    LocalFree(refuseEveryone);
+    ASSERT_NE(endpoint.get(), INVALID_HANDLE_VALUE);
+
+    const Result result = install(prefix);
+
+    EXPECT_NE(result.code, 0u) << result.printed;
+    EXPECT_NE(result.printed.find("Cannot tell whether a Sentinel monitoring owner is running"), std::string::npos)
+        << result.printed;
+    EXPECT_FALSE(std::filesystem::exists(prefix.parent_path()));
+}
+
+TEST_F(InstallTest, UpgradeReplacesTheEarlierExecutablesAndLeavesOtherFilesAlone) {
+    for (const wchar_t* name : EXECUTABLES) writeFile(prefix / name, "earlier version");
+    writeFile(prefix / "notes.txt", "mine");
+    writeFile(prefix / "sentinel.exe.config", "mine");
+
+    const Result result = install(prefix);
+
+    ASSERT_EQ(result.code, 0u) << result.printed;
+    EXPECT_EQ(readFile(prefix / "notes.txt"), "mine");
+    EXPECT_EQ(readFile(prefix / "sentinel.exe.config"), "mine");
+    std::filesystem::remove(prefix / "notes.txt");
+    std::filesystem::remove(prefix / "sentinel.exe.config");
+    expectOnlyThisBuildIn(prefix);
+}
+
+TEST_F(InstallTest, AdapterInUseIsRenamedAndKeepsRunningAndIsDeletedByALaterInstallOnceUnused) {
+    // Another build of the adapter stands in for the earlier version.
+    const std::string earlier = readFile(BUILD_DIRECTORY / "sentinel_test_mcp.exe");
+    const std::string current = readFile(BUILD_DIRECTORY / "sentinel-mcp.exe");
+    ASSERT_FALSE(earlier == current);
+    writeFile(prefix / "sentinel-mcp.exe", earlier);
+    ConnectedAdapter first(prefix / "sentinel-mcp.exe");
+    ASSERT_TRUE(first.answers());
+
+    const Result upgrade = install(prefix);
+
+    ASSERT_EQ(upgrade.code, 0u) << upgrade.printed;
+    EXPECT_TRUE(readFile(prefix / "sentinel-mcp.exe") == current);
+    ASSERT_EQ(listOldAdapters().size(), 1u);
+    EXPECT_TRUE(readFile(listOldAdapters().front()) == earlier);
+    EXPECT_TRUE(first.answers());
+
+    ConnectedAdapter second(prefix / "sentinel-mcp.exe");
+    ASSERT_TRUE(second.answers());
+    const Result next = install(prefix);
+
+    ASSERT_EQ(next.code, 0u) << next.printed;
+    EXPECT_EQ(listOldAdapters().size(), 2u);
+    EXPECT_TRUE(first.answers());
+    EXPECT_TRUE(second.answers());
+
+    first.disconnect();
+    second.disconnect();
+    const Result last = install(prefix);
+    ASSERT_EQ(last.code, 0u) << last.printed;
+    expectOnlyThisBuildIn(prefix);
+}
+
+TEST_F(InstallTest, FailureHalfwayPutsEveryEarlierExecutableBack) {
+    for (const wchar_t* name : EXECUTABLES) writeFile(prefix / name, "earlier version");
+    const std::vector<std::wstring> before = listTree(prefix);
+    {
+        // Held without permission to rename it, unlike a running program. It is the last to be replaced.
+        const Handle held(CreateFileW((prefix / "sentinel-mcp.exe").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING, 0, nullptr));
+        ASSERT_NE(held.get(), INVALID_HANDLE_VALUE);
+
+        const Result result = install(prefix);
+
+        EXPECT_NE(result.code, 0u) << result.printed;
+        EXPECT_NE(result.printed.find("sentinel-mcp.exe"), std::string::npos) << result.printed;
+        EXPECT_EQ(listTree(prefix), before);
+        for (const wchar_t* name : EXECUTABLES) EXPECT_TRUE(readFile(prefix / name) == "earlier version");
+    }
+    const Result retry = install(prefix);
+    ASSERT_EQ(retry.code, 0u) << retry.printed;
+    expectOnlyThisBuildIn(prefix);
+}
+
+TEST_F(InstallTest, DefaultFolderIsProgramsSentinelOfThePersonInstalling) {
+    if (readCacheEntry(BUILD_DIRECTORY, "CMAKE_INSTALL_PREFIX") !=
+            readCacheEntry(BUILD_DIRECTORY, "SENTINEL_DEFAULT_INSTALL_PREFIX")) {
+        GTEST_SKIP() << "This build was configured with an install prefix of its own";
+    }
+    // Not the person who configured this build, whose real install folder must stay untouched.
+    const std::filesystem::path localAppData = directory / "Local App Data";
+    const EnvironmentVariable person(L"LOCALAPPDATA", localAppData);
+    {
+        // Refused while it says where it would install, so a wrong folder shows before anything is written.
+        const MonitoringOwner owner([] { return MonitoringStatus{}; }, channel);
+        const Result refused = install(std::nullopt);
+        ASSERT_NE(refused.code, 0u) << refused.printed;
+        ASSERT_NE(refused.printed.find((localAppData / "Programs/Sentinel").generic_string()), std::string::npos)
+            << refused.printed;
+    }
+
+    const Result result = install(std::nullopt);
+
+    ASSERT_EQ(result.code, 0u) << result.printed;
+    expectOnlyThisBuildIn(localAppData / "Programs" / "Sentinel");
+}
+
+/** Configures a project that has only Sentinel's name and default install folder, and never installs it. */
+class InstallPrefixTest : public InstallTest {
+protected:
+    const std::filesystem::path source = directory / "source";
+    const std::filesystem::path build = directory / "build";
+    const EnvironmentVariable person{L"LOCALAPPDATA", L"C:\\Users\\someone\\AppData\\Local"};
+    const EnvironmentVariable programFiles{L"ProgramFiles", L"C:\\Program Files"};
+    const EnvironmentVariable programFilesX86{L"ProgramFiles(x86)", L"C:\\Program Files (x86)"};
+
+    void writeProject(const std::string& beforeProject) const {
+        writeFile(source / "CMakeLists.txt",
+            "cmake_minimum_required(VERSION 3.21)\n" + beforeProject + "\nproject(sentinel LANGUAGES NONE)\n");
+    }
+    void SetUp() override {
+        InstallTest::SetUp();
+        writeProject(INCLUDE_DEFAULT);
+    }
+    /** Configure the project and return the install prefix it then has. */
+    [[nodiscard]] std::string configure(const std::wstring& arguments = {}) const {
+        const Result result = cmake(L"-S " + quote(source) + L" -B " + quote(build) +
+            L" -G " + quote(readCacheEntry(BUILD_DIRECTORY, "CMAKE_GENERATOR")) +
+            L" -DCMAKE_MAKE_PROGRAM=" + quote(readCacheEntry(BUILD_DIRECTORY, "CMAKE_MAKE_PROGRAM")) + L" " + arguments);
+        EXPECT_EQ(result.code, 0u) << result.printed;
+        return readCacheEntry(build, "CMAKE_INSTALL_PREFIX");
+    }
+
+    const std::string INCLUDE_DEFAULT = "include(\"" + readCacheEntry(BUILD_DIRECTORY, "sentinel_SOURCE_DIR") +
+        "/cmake/DefaultInstallPrefix.cmake\")";
+    static constexpr const char* DEFAULT_PREFIX = "C:/Users/someone/AppData/Local/Programs/Sentinel";
+};
+
+TEST_F(InstallPrefixTest, IsTheUsersProgramsFolderUnlessOneIsGiven) {
+    EXPECT_EQ(configure(), DEFAULT_PREFIX);
+    EXPECT_EQ(configure(), DEFAULT_PREFIX);
+    EXPECT_EQ(configure(L"-DCMAKE_INSTALL_PREFIX=D:/Tools/Sentinel"), "D:/Tools/Sentinel");
+    EXPECT_EQ(configure(), "D:/Tools/Sentinel");
+}
+
+TEST_F(InstallPrefixTest, GivenPrefixIsKeptEvenWhenItIsTheFolderCMakeWouldChoose) {
+    EXPECT_EQ(configure(L"\"-DCMAKE_INSTALL_PREFIX=C:/Program Files/sentinel\""), "C:/Program Files/sentinel");
+    EXPECT_EQ(configure(), "C:/Program Files/sentinel");
+}
+
+TEST_F(InstallPrefixTest, BuildDirectoryFromBeforeSentinelHadADefaultGetsIt) {
+    // CMake then chose a folder below Program Files, which only an administrator can write.
+    writeProject("");
+    const std::string chosenByCMake = configure();
+    ASSERT_TRUE(chosenByCMake.starts_with("C:/Program Files")) << chosenByCMake;
+
+    writeProject(INCLUDE_DEFAULT);
+    EXPECT_EQ(configure(), DEFAULT_PREFIX);
+}
+
+}  // namespace

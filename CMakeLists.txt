@@ -1,4 +1,5 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
+include(cmake/DefaultInstallPrefix.cmake)
 project(sentinel VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -22,6 +23,7 @@ FetchContent_Declare(nlohmann_json
     URL https://github.com/nlohmann/json/archive/refs/tags/v3.11.3.zip
     URL_HASH SHA256=04022b05d806eb5ff73023c280b68697d12b93e1b7267a0b22a1a39ec7578069
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+set(JSON_Install OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(nlohmann_json)
 
 option(SENTINEL_BUILD_TESTS "Build unit tests" ON)
@@ -32,6 +34,7 @@ if(SENTINEL_BUILD_TESTS)
         GIT_TAG v1.15.2
     )
     set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
     FetchContent_MakeAvailable(googletest)
     enable_testing()
 endif()
@@ -40,3 +43,12 @@ add_subdirectory(engine)
 add_subdirectory(apps/background)
 add_subdirectory(apps/cli)
 add_subdirectory(integrations/mcp)
+
+# Not install(TARGETS), which cannot replace an executable that is running.
+install(CODE "set(default_prefix [[${SENTINEL_DEFAULT_INSTALL_PREFIX}]])
+set(executables
+    [[$<TARGET_FILE:sentinel>]] [[$<TARGET_FILE:sentinel-background>]] [[$<TARGET_FILE:sentinel-mcp>]])
+if(NOT DEFINED SENTINEL_INSTALL_CLI)
+    set(SENTINEL_INSTALL_CLI [[$<TARGET_FILE:sentinel>]])
+endif()")
+install(SCRIPT cmake/InstallExecutables.cmake)
