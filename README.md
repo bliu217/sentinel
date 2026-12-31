@@ -73,6 +73,7 @@ When the owner was also recovering when the machine slept, that one gap is `Susp
 - `apps/background/`: `sentinel-background`, the monitoring owner without a console or a visible window.
 - `integrations/mcp/`: the `sentinel-mcp` MCP adapter (the `sentinel_mcp` server library and a thin
   `main`) and its tests.
+- `cmake/`: the default install folder and the script that `cmake --install` runs.
 - `docs/`: architecture decisions (`docs/adr/`), specs, and agent guidance.
 
 The root CMake project coordinates the engine, the CLI, and the MCP adapter. The engine builds as
@@ -108,7 +109,38 @@ Run the monitoring owner from the Release build: a Debug owner answers history q
 
 The build fetches pinned SQLite 3.46.1 and nlohmann/json 3.11.3 sources. Network access is needed for the first configure unless CMake's dependency cache is populated.
 
+## Install and upgrade
+
+Install the Release build into a permanent folder, so that rebuilding or deleting a build directory never
+affects monitoring:
+
+```bat
+cmake --install build-release
+```
+
+This puts `sentinel.exe`, `sentinel-background.exe`, and `sentinel-mcp.exe`, and nothing else, in
+`%LOCALAPPDATA%\Programs\Sentinel`, without administrator rights. For another folder, add
+`--prefix "D:\Tools\Sentinel"`, or configure with `-DCMAKE_INSTALL_PREFIX="D:/Tools/Sentinel"` to make it
+that build directory's own default.
+
+To upgrade, build Release again, then:
+
+```bat
+%LOCALAPPDATA%\Programs\Sentinel\sentinel.exe stop
+cmake --install build-release
+%LOCALAPPDATA%\Programs\Sentinel\sentinel.exe start --background
+```
+
+While a monitoring owner is running, or when that cannot be determined, the install fails without changing
+anything. Start one again only after the install has finished. MCP clients can stay connected: an executable
+that is in use is renamed to `<name>.old-<timestamp>` and the new one takes its place. Connected clients keep
+the old adapter until they reconnect. A later install deletes the old copies that are no longer in use. If an
+install fails partway, the earlier executables are put back.
+
 ## Use
+
+These commands use the Release build; with an installed Sentinel, run
+`%LOCALAPPDATA%\Programs\Sentinel\sentinel.exe` instead of `build-release\sentinel.exe`.
 
 Start monitoring, check it, and stop it:
 
@@ -462,21 +494,24 @@ range; for the series tools, larger buckets, a smaller range, or fewer groups; f
 `topProcessGroups`, a smaller `limit`), and each owner error is explained with what to do next.
 The adapter exits as soon as its client closes stdin.
 
-Register it once for every Claude Code session, using the absolute path of your Release build:
+Install Sentinel first, and register the adapter from the install folder, not from a build directory:
+building over an adapter that a client is running fails. Register it once for every Claude Code session:
 
 ```bat
-claude mcp add --scope user sentinel -- C:\path\to\sentinel\build-release\sentinel-mcp.exe
+claude mcp add --scope user sentinel -- "%LOCALAPPDATA%\Programs\Sentinel\sentinel-mcp.exe"
 ```
 
-For Claude Desktop, add it to `%APPDATA%\Claude\claude_desktop_config.json`:
+If it is already registered from a build directory, run `claude mcp remove --scope user sentinel` first.
+
+For Claude Desktop, add it to `%APPDATA%\Claude\claude_desktop_config.json`, with your own user name:
 
 ```json
 {
   "mcpServers": {
-    "sentinel": { "command": "C:\\path\\to\\sentinel\\build-release\\sentinel-mcp.exe" }
+    "sentinel": { "command": "C:\\Users\\you\\AppData\\Local\\Programs\\Sentinel\\sentinel-mcp.exe" }
   }
 }
 ```
 
-In either client, start monitoring with the Release build's `sentinel start --background`; no console
+In either client, start monitoring with `sentinel start --background`; no console
 needs to stay open.

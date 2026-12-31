@@ -1,12 +1,12 @@
 #include "sentinel/monitoring/client.h"
 #include "sentinel/monitoring/history.h"
 #include "monitoring/runtime_inputs.h"
+#include "current_user_sid.h"
 #include "sentinel/text_encoding.h"
 
 #include <gtest/gtest.h>
 #include <windows.h>
 #include <aclapi.h>
-#include <sddl.h>
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
 
@@ -115,23 +115,6 @@ public:
 [[nodiscard]] std::string fileContents(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-}
-
-[[nodiscard]] std::wstring currentUserSid() {
-    HANDLE token{};
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) throw std::runtime_error("No token");
-    DWORD size{};
-    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
-    std::vector<std::byte> user(size);
-    const BOOL hasUser = GetTokenInformation(token, TokenUser, user.data(), size, &size);
-    CloseHandle(token);
-    LPWSTR text{};
-    if (!hasUser || !ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid, &text)) {
-        throw std::runtime_error("No user SID");
-    }
-    std::wstring sid(text);
-    LocalFree(text);
-    return sid;
 }
 
 /** The endpoint of the owner on `channel`, which these tests also reach without the shared client. */

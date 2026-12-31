@@ -31,3 +31,14 @@ add_dependencies(sentinel_tests sentinel_test_cli sentinel_test_background senti
 include(GoogleTest)
 set(CMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE PRE_TEST)
 gtest_discover_tests(sentinel_tests)
+# Runs the install rules of this build into temporary folders, asking the test CLI about a running owner.
+add_executable(sentinel_install_tests install_test.cpp)
+set_target_properties(sentinel_install_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+target_link_libraries(sentinel_install_tests PRIVATE sentinel_client GTest::gtest_main)
+target_compile_definitions(sentinel_install_tests PRIVATE
+    SENTINEL_BUILD_DIRECTORY=L"${PROJECT_BINARY_DIR}"
+    SENTINEL_CMAKE_COMMAND=L"${CMAKE_COMMAND}"
+    SENTINEL_CONFIGURATION=L"$<CONFIG>")
+add_dependencies(sentinel_install_tests sentinel sentinel-background sentinel-mcp sentinel_test_cli sentinel_test_mcp)
+# Each install writes the same manifest in the build directory.
+gtest_discover_tests(sentinel_install_tests PROPERTIES RESOURCE_LOCK sentinel_install)

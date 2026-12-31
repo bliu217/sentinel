@@ -4,7 +4,14 @@ Tests cover the pure telemetry math, storage, anomaly detection, process groupin
 
 Framework: **GoogleTest** (v1.15.2 via CMake FetchContent) plus **CTest**. The test binary is `sentinel_tests`; it starts the helper executables `sentinel_test_owner`, `sentinel_test_cli`, `sentinel_test_background`, and `sentinel` from the same build directory.
 
-The MCP adapter's tests are in `integrations/mcp/tests/mcp_test.cpp`, built as `sentinel_mcp_tests`. They feed JSON-RPC lines to the `sentinel_mcp` server in-process against a real owner on a unique pipe channel with a temporary SQLite database (for the history tools, an owner answering history from saved ticks, anomalies and gaps, whose passes, save failures, and power notifications the test drives), use a scripted pipe endpoint for each owner error kind, and spawn `sentinel_test_mcp`, the production adapter entry point whose owner channel comes from `SENTINEL_TEST_CHANNEL` (`mcp_test_channel.cpp`), over real stdio. CTest runs both test binaries.
+`install_test.cpp` is built as `sentinel_install_tests`. It runs `cmake --install`, with and without
+`--prefix`, into temporary folders only. The command is given a build directory of the test's own, which sets
+the test CLI as the one that says whether an owner is running (`SENTINEL_INSTALL_CLI`, a variable of the
+script) and then runs this build's install rules. So a test asks about its own channel and none depends on, or
+reaches, the user's owner. To let an owner start in the middle of an install, that CLI is wrapped in a batch
+file that waits for the test. That the rules ask the production CLI when nothing is substituted is checked by hand.
+
+The MCP adapter's tests are in `integrations/mcp/tests/mcp_test.cpp`, built as `sentinel_mcp_tests`. They feed JSON-RPC lines to the `sentinel_mcp` server in-process against a real owner on a unique pipe channel with a temporary SQLite database (for the history tools, an owner answering history from saved ticks, anomalies and gaps, whose passes, save failures, and power notifications the test drives), use a scripted pipe endpoint for each owner error kind, and spawn `sentinel_test_mcp`, the production adapter entry point whose owner channel comes from `SENTINEL_TEST_CHANNEL` (`mcp_test_channel.cpp`), over real stdio. CTest runs every test binary.
 
 ## Layout
 
@@ -17,12 +24,14 @@ The MCP adapter's tests are in `integrations/mcp/tests/mcp_test.cpp`, built as `
 | `process_telemetry_test.cpp` | Configuration validation, system process list decoding (idle process, malformed entries), real-Windows collector smoke tests, process CPU math and invalid deltas, first-sample baselines, process source baseline flags, PID reuse, disappearance, Cursor/WSL grouping, partial group CPU with measured-member counts, and top-group selection |
 | `text_encoding_test.cpp` | UTF-8/UTF-16 round trips, empty text, and rejection of invalid UTF-8 and unpaired surrogates |
 | `monitoring_test.cpp` | The monitoring owner and shared client; see below |
+| `install_test.cpp` | Installing exactly the three executables, the default folder of the person installing and prefixes given instead, a prefix relative to the folder the command runs in, refusal without any change while an owner runs, starts during the install, or cannot be asked, replacing an adapter that a client is running, later deletion of its old copies, and putting everything back after a failure halfway, also when the new adapter is already running |
 | `monitoring_test_owner.cpp` | `sentinel_test_owner`: a separate-process owner, plus helpers that send Ctrl+C or Ctrl+Break to, or close, another process's console |
 | `monitoring_cli_paths.cpp` | Data-path substitutes linked into `sentinel_test_cli` and `sentinel_test_background`, so the production entry points never touch the user's data |
 | `monitoring_cli_channel.cpp` | The owner channel substitute linked into both, read from `SENTINEL_TEST_CHANNEL` |
 | `autostart_test_location.cpp` | The registry location substitute linked into `sentinel_test_cli`, read from `SENTINEL_TEST_REGISTRY_KEY`, so no test touches the user's sign-in entries |
 | `test_environment.h` | How the substitutes above read their environment variables |
 | `monitoring_cli_gate.h` | How both hold a process at a gate while a test looks at it |
+| `current_user_sid.h` | The current user's SID, for tests that open an owner endpoint themselves |
 
 `SystemCollector` stays out of unit tests. Its CPU transform logic is tested separately; the Win32 reads are thin wrappers.
 

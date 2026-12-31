@@ -1,11 +1,11 @@
 #include "sentinel/mcp/server.h"
 #include "sentinel/monitoring/history.h"
 #include "monitoring/runtime_inputs.h"
+#include "current_user_sid.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <windows.h>
-#include <sddl.h>
 
 #include <algorithm>
 #include <array>
@@ -119,23 +119,6 @@ private:
     sentinel::monitoring::Monitor monitor_;
     sentinel::monitoring::MonitoringOwner owner_;
 };
-
-[[nodiscard]] std::wstring currentUserSid() {
-    HANDLE token{};
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) throw std::runtime_error("No token");
-    DWORD size{};
-    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
-    std::vector<std::byte> user(size);
-    const BOOL hasUser = GetTokenInformation(token, TokenUser, user.data(), size, &size);
-    CloseHandle(token);
-    LPWSTR text{};
-    if (!hasUser || !ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid, &text)) {
-        throw std::runtime_error("No user SID");
-    }
-    std::wstring sid(text);
-    LocalFree(text);
-    return sid;
-}
 
 /** A hand-written owner endpoint on `channel` that answers one request with a fixed response. */
 class ScriptedOwner {

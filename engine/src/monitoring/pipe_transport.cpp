@@ -175,7 +175,7 @@ using LocalMemory = std::unique_ptr<void, LocalDeleter>;
     return false;
 }
 
-/** No owner serves the channel, as opposed to one that could not be reached. */
+/** No owner serves the channel, as opposed to one that could not be reached. `cmake --install` looks for this message. */
 class NoOwnerError : public ConnectionError {
 public:
     NoOwnerError() : ConnectionError("Sentinel monitoring owner is unreachable") {}
@@ -208,7 +208,7 @@ struct Connection {
         if (pipe.isValid()) break;
         const DWORD error = GetLastError();
         if (error == ERROR_FILE_NOT_FOUND) throw NoOwnerError();
-        if (error != ERROR_PIPE_BUSY) throw ConnectionError("Sentinel monitoring owner is unreachable");
+        if (error != ERROR_PIPE_BUSY) throw ConnectionError("Cannot connect to the Sentinel monitoring owner");
         WaitNamedPipeW(name.c_str(), 50);
     } while (deadline.within(1) > 0);
     if (!pipe.isValid()) throw ConnectionError("Sentinel monitoring owner connection timed out");
