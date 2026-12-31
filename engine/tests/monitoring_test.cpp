@@ -1212,21 +1212,20 @@ TEST_F(MonitoringTest, SeparateOwnerServesMultipleClientsAndReleasesOwnershipOnS
 }
 
 TEST_F(MonitoringTest, RealStatusCommandsReadOwnerAndDuplicateStartIsRejected) {
-    // Use the production endpoint without touching the user's telemetry database.
-    std::unique_ptr<MonitoringOwner> owner;
+    const CliChannel cliChannel(channel);
+    const SharedCliDataDirectory shared(directory);
     Monitor monitor({}, directory / "diagnostics.log", inputs());
-    try { owner = std::make_unique<MonitoringOwner>([&] { return monitor.read(); }); }
-    catch (const std::runtime_error&) { GTEST_SKIP() << "A monitoring owner already exists"; }
+    MonitoringOwner owner([&] { return monitor.read(); }, channel);
     monitor.poll();
     std::vector<std::unique_ptr<ChildProcess>> clients;
     for (int index = 0; index < 4; ++index) clients.push_back(std::make_unique<ChildProcess>(
-        quote(executableDirectory() / "sentinel.exe") + L" status"));
+        quote(executableDirectory() / "sentinel_test_cli.exe") + L" status"));
     for (const auto& client : clients) EXPECT_EQ(client->wait(), 0u);
-    ChildProcess duplicate(quote(executableDirectory() / "sentinel.exe") + L" start");
+    ChildProcess duplicate(quote(executableDirectory() / "sentinel_test_cli.exe") + L" start");
     EXPECT_EQ(duplicate.wait(), 1u);
     now += 1s;
     monitor.poll();
-    EXPECT_EQ(MonitoringClient().read().snapshot->sequence, 2u);
+    EXPECT_EQ(MonitoringClient(channel).read().snapshot->sequence, 2u);
 }
 
 TEST_F(MonitoringTest, StatusReportsMeasuredMembersOfEachProcessGroup) {
@@ -1235,13 +1234,12 @@ TEST_F(MonitoringTest, StatusReportsMeasuredMembersOfEachProcessGroup) {
     pass.processes.sample->processes = {
         {.identity = {42, 100}, .imageName = L"Cursor.exe", .cpuUsagePercent = 10, .workingSetBytes = 1000},
         {.identity = {43, 200}, .imageName = L"Cursor.exe", .cpuUsagePercent = std::nullopt, .workingSetBytes = 500}};
-    std::unique_ptr<MonitoringOwner> owner;
+    const CliChannel cliChannel(channel);
     Monitor monitor({}, directory / "diagnostics.log", inputs());
-    try { owner = std::make_unique<MonitoringOwner>([&] { return monitor.read(); }); }
-    catch (const std::runtime_error&) { GTEST_SKIP() << "A monitoring owner already exists"; }
+    MonitoringOwner owner([&] { return monitor.read(); }, channel);
     monitor.poll();
 
-    const auto status = MonitoringClient().read();
+    const auto status = MonitoringClient(channel).read();
     ASSERT_TRUE(status.snapshot);
     ASSERT_TRUE(status.snapshot->processes);
     ASSERT_EQ(status.snapshot->processes->groups.size(), 1u);
@@ -1253,7 +1251,7 @@ TEST_F(MonitoringTest, StatusReportsMeasuredMembersOfEachProcessGroup) {
     EXPECT_EQ(cursor.measuredProcessCount, 1u);
 
     const auto output = directory / "status.json";
-    ChildProcess command(L"cmd.exe /d /c \"" + quote(executableDirectory() / "sentinel.exe") +
+    ChildProcess command(L"cmd.exe /d /c \"" + quote(executableDirectory() / "sentinel_test_cli.exe") +
         L" status > " + quote(output) + L"\"");
     ASSERT_EQ(command.wait(), 0u);
     std::ifstream printed(output);
@@ -1266,17 +1264,16 @@ TEST_F(MonitoringTest, StatusReportsMeasuredMembersOfEachProcessGroup) {
 }
 
 TEST_F(MonitoringTest, RealStatusCommandsReadDuringRecoveryAndAfterBudgetExhaustion) {
-    std::unique_ptr<MonitoringOwner> owner;
+    const CliChannel cliChannel(channel);
     Monitor monitor({}, directory / "diagnostics.log", inputs());
-    try { owner = std::make_unique<MonitoringOwner>([&] { return monitor.read(); }); }
-    catch (const std::runtime_error&) { GTEST_SKIP() << "A monitoring owner already exists"; }
-    MonitoringClient client;
+    MonitoringOwner owner([&] { return monitor.read(); }, channel);
+    MonitoringClient client(channel);
     monitor.poll();
     const auto original = client.read();
     const auto readWithStatusProcesses = [&] {
         std::vector<std::unique_ptr<ChildProcess>> clients;
         for (int index = 0; index < 4; ++index) clients.push_back(std::make_unique<ChildProcess>(
-            quote(executableDirectory() / "sentinel.exe") + L" status"));
+            quote(executableDirectory() / "sentinel_test_cli.exe") + L" status"));
         std::vector<std::future<MonitoringStatus>> reads;
         for (int index = 0; index < 4; ++index) reads.push_back(client.readAsync());
         for (const auto& process : clients) EXPECT_EQ(process->wait(), 0u);
@@ -1308,11 +1305,7 @@ TEST_F(MonitoringTest, RealStatusCommandsReadDuringRecoveryAndAfterBudgetExhaust
 }
 
 TEST_F(MonitoringTest, ProductionCliEntryPointStopsOnCtrlCAndCanRestart) {
-    try {
-        static_cast<void>(MonitoringClient().read());
-        GTEST_SKIP() << "A monitoring owner already exists";
-    } catch (const ConnectionError&) {}
-    const CliChannel productionChannel(DEFAULT_CHANNEL);
+    const CliChannel cliChannel(channel);
     for (int restart = 0; restart < 3; ++restart) {
         const bool duringRecovery = restart == 1;
         ChildProcess child(quote(executableDirectory() / "sentinel_test_cli.exe") + L" start", true,
@@ -1326,7 +1319,7 @@ TEST_F(MonitoringTest, ProductionCliEntryPointStopsOnCtrlCAndCanRestart) {
         const auto deadline = std::chrono::steady_clock::now() + 5s;
         while (std::chrono::steady_clock::now() < deadline) {
             try {
-                status = MonitoringClient().read();
+                status = MonitoringClient(channel).read();
                 if (duringRecovery ? status->health.state == MonitoringState::Recovering :
                         status->snapshot.has_value()) break;
             }
@@ -1340,24 +1333,20 @@ TEST_F(MonitoringTest, ProductionCliEntryPointStopsOnCtrlCAndCanRestart) {
         } else {
             ASSERT_TRUE(status->snapshot);
         }
-        ChildProcess reader(quote(executableDirectory() / "sentinel.exe") + L" status");
+        ChildProcess reader(quote(executableDirectory() / "sentinel_test_cli.exe") + L" status");
         EXPECT_EQ(reader.wait(), 0u);
         ChildProcess interrupt(quote(executableDirectory() / "sentinel_test_owner.exe") + L" --interrupt " +
             std::to_wstring(child.getId()));
         EXPECT_EQ(interrupt.wait(), 0u);
         EXPECT_EQ(child.wait(), 0u);
-        EXPECT_THROW(static_cast<void>(MonitoringClient().read()), ConnectionError);
+        EXPECT_THROW(static_cast<void>(MonitoringClient(channel).read()), ConnectionError);
         std::filesystem::remove_all(std::filesystem::temp_directory_path() /
             (L"sentinel-cli-test-" + std::to_wstring(child.getId())));
     }
 }
 
 TEST_F(MonitoringTest, ProductionCliEntryPointStopsCleanlyWhenItsConsoleCloses) {
-    try {
-        static_cast<void>(MonitoringClient().read());
-        GTEST_SKIP() << "A monitoring owner already exists";
-    } catch (const ConnectionError&) {}
-    const CliChannel productionChannel(DEFAULT_CHANNEL);
+    const CliChannel cliChannel(channel);
     for (int restart = 0; restart < 2; ++restart) {
         ChildProcess child(quote(executableDirectory() / "sentinel_test_cli.exe") + L" start", true);
         const std::filesystem::path dataDirectory = std::filesystem::temp_directory_path() /
@@ -1365,7 +1354,7 @@ TEST_F(MonitoringTest, ProductionCliEntryPointStopsCleanlyWhenItsConsoleCloses) 
         std::optional<MonitoringStatus> status;
         const auto deadline = std::chrono::steady_clock::now() + 5s;
         while (std::chrono::steady_clock::now() < deadline) {
-            try { status = MonitoringClient().read(); if (status->snapshot) break; }
+            try { status = MonitoringClient(channel).read(); if (status->snapshot) break; }
             catch (const ConnectionError&) {}
             std::this_thread::sleep_for(10ms);
         }
@@ -1376,7 +1365,7 @@ TEST_F(MonitoringTest, ProductionCliEntryPointStopsCleanlyWhenItsConsoleCloses) 
         EXPECT_EQ(close.wait(), 0u);
         // Windows ends the process itself after a close event, so only the evidence is asserted.
         static_cast<void>(child.wait());
-        EXPECT_THROW(static_cast<void>(MonitoringClient().read()), ConnectionError);
+        EXPECT_THROW(static_cast<void>(MonitoringClient(channel).read()), ConnectionError);
         std::ifstream log(dataDirectory / "diagnostics.log");
         const std::string contents{std::istreambuf_iterator<char>(log), std::istreambuf_iterator<char>()};
         log.close();
@@ -1387,11 +1376,7 @@ TEST_F(MonitoringTest, ProductionCliEntryPointStopsCleanlyWhenItsConsoleCloses) 
 }
 
 TEST_F(MonitoringTest, ProductionCliQueryAndStatusPrintTheVersionTwoStatus) {
-    try {
-        static_cast<void>(MonitoringClient().read());
-        GTEST_SKIP() << "A monitoring owner already exists";
-    } catch (const ConnectionError&) {}
-    const CliChannel productionChannel(DEFAULT_CHANNEL);
+    const CliChannel cliChannel(channel);
     const SharedCliDataDirectory shared(directory);
     const auto cli = [&](const std::wstring& arguments, const std::string& name) {
         const auto output = directory / name;
@@ -1408,7 +1393,7 @@ TEST_F(MonitoringTest, ProductionCliQueryAndStatusPrintTheVersionTwoStatus) {
         std::optional<MonitoringStatus> status;
         const auto deadline = std::chrono::steady_clock::now() + 5s;
         while (std::chrono::steady_clock::now() < deadline) {
-            try { status = MonitoringClient().read(); if (status->snapshot) break; }
+            try { status = MonitoringClient(channel).read(); if (status->snapshot) break; }
             catch (const ConnectionError&) {}
             std::this_thread::sleep_for(10ms);
         }
@@ -1474,17 +1459,13 @@ TEST_F(MonitoringTest, ProductionCliArchiveWorksWithNoOwnerAndLeavesTheDatabaseU
 }
 
 TEST_F(MonitoringTest, ProductionCliArchiveAddWhileOwnerSavesKeepsOwnerOperating) {
-    try {
-        static_cast<void>(MonitoringClient().read());
-        GTEST_SKIP() << "A monitoring owner already exists";
-    } catch (const ConnectionError&) {}
-    const CliChannel productionChannel(DEFAULT_CHANNEL);
+    const CliChannel cliChannel(channel);
     const SharedCliDataDirectory shared(directory);
     ChildProcess owner(quote(executableDirectory() / "sentinel_test_cli.exe") + L" start", true);
     std::optional<MonitoringStatus> status;
     const auto deadline = std::chrono::steady_clock::now() + 5s;
     while (std::chrono::steady_clock::now() < deadline) {
-        try { status = MonitoringClient().read(); if (status->snapshot) break; }
+        try { status = MonitoringClient(channel).read(); if (status->snapshot) break; }
         catch (const ConnectionError&) {}
         std::this_thread::sleep_for(10ms);
     }
@@ -1500,7 +1481,7 @@ TEST_F(MonitoringTest, ProductionCliArchiveAddWhileOwnerSavesKeepsOwnerOperating
             L"--include-samples"), 0u);
     }
 
-    const MonitoringStatus after = MonitoringClient().read();
+    const MonitoringStatus after = MonitoringClient(channel).read();
     EXPECT_EQ(after.health.state, MonitoringState::Operating);
     EXPECT_EQ(after.generation, status->generation);
     ASSERT_TRUE(after.snapshot);
@@ -1911,11 +1892,7 @@ TEST_F(MonitoringTest, AnomaliesQueryOnALockedDatabaseTimesOutWithinItsLimitNotT
 }
 
 TEST_F(MonitoringTest, ProductionCliQueryAnomaliesReadsTheRunningOwnersDatabaseFilteredByTypeAndGroupAlias) {
-    try {
-        static_cast<void>(MonitoringClient().read());
-        GTEST_SKIP() << "A monitoring owner already exists";
-    } catch (const ConnectionError&) {}
-    const CliChannel productionChannel(DEFAULT_CHANNEL);
+    const CliChannel cliChannel(channel);
     // History the owner saved an hour ago, recent enough to survive its startup retention.
     const int hourAgo = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count()) - 3600;
@@ -1931,7 +1908,7 @@ TEST_F(MonitoringTest, ProductionCliQueryAnomaliesReadsTheRunningOwnersDatabaseF
     std::optional<MonitoringStatus> status;
     const auto deadline = std::chrono::steady_clock::now() + 5s;
     while (std::chrono::steady_clock::now() < deadline) {
-        try { status = MonitoringClient().read(); if (status->snapshot) break; }
+        try { status = MonitoringClient(channel).read(); if (status->snapshot) break; }
         catch (const ConnectionError&) {}
         std::this_thread::sleep_for(10ms);
     }
@@ -1998,11 +1975,7 @@ TEST_F(MonitoringTest, ProductionCliQueryAnomaliesReadsTheRunningOwnersDatabaseF
 }
 
 TEST_F(MonitoringTest, ProductionCliQuerySystemSeriesBucketsTheRunningOwnersSavedTicks) {
-    try {
-        static_cast<void>(MonitoringClient().read());
-        GTEST_SKIP() << "A monitoring owner already exists";
-    } catch (const ConnectionError&) {}
-    const CliChannel productionChannel(DEFAULT_CHANNEL);
+    const CliChannel cliChannel(channel);
     // Ticks the owner saved an hour ago, recent enough to survive its startup retention.
     const std::int64_t from = (std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count() - 3600) * 1000;
@@ -2013,7 +1986,7 @@ TEST_F(MonitoringTest, ProductionCliQuerySystemSeriesBucketsTheRunningOwnersSave
     std::optional<MonitoringStatus> status;
     const auto deadline = std::chrono::steady_clock::now() + 5s;
     while (std::chrono::steady_clock::now() < deadline) {
-        try { status = MonitoringClient().read(); if (status->snapshot) break; }
+        try { status = MonitoringClient(channel).read(); if (status->snapshot) break; }
         catch (const ConnectionError&) {}
         std::this_thread::sleep_for(10ms);
     }
@@ -2053,11 +2026,7 @@ TEST_F(MonitoringTest, ProductionCliQuerySystemSeriesBucketsTheRunningOwnersSave
 }
 
 TEST_F(MonitoringTest, ProductionCliQueriesProcessGroupSeriesAndTopProcessGroupsFromTheRunningOwnersSavedTicks) {
-    try {
-        static_cast<void>(MonitoringClient().read());
-        GTEST_SKIP() << "A monitoring owner already exists";
-    } catch (const ConnectionError&) {}
-    const CliChannel productionChannel(DEFAULT_CHANNEL);
+    const CliChannel cliChannel(channel);
     // Ticks the owner saved an hour ago, recent enough to survive its startup retention.
     const std::int64_t from = (std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count() - 3600) * 1000;
@@ -2069,7 +2038,7 @@ TEST_F(MonitoringTest, ProductionCliQueriesProcessGroupSeriesAndTopProcessGroups
     std::optional<MonitoringStatus> status;
     const auto deadline = std::chrono::steady_clock::now() + 5s;
     while (std::chrono::steady_clock::now() < deadline) {
-        try { status = MonitoringClient().read(); if (status->snapshot) break; }
+        try { status = MonitoringClient(channel).read(); if (status->snapshot) break; }
         catch (const ConnectionError&) {}
         std::this_thread::sleep_for(10ms);
     }
@@ -3657,11 +3626,7 @@ TEST_F(MonitoringTest, GapsOfADatabaseCreatedBeforeGapTrackingAreRecordedSinceTh
 }
 
 TEST_F(MonitoringTest, ProductionCliOwnerRestartAfterCtrlCIsAStoppedGapAndAfterBeingKilledAnInterruptedGap) {
-    try {
-        static_cast<void>(MonitoringClient().read());
-        GTEST_SKIP() << "A monitoring owner already exists";
-    } catch (const ConnectionError&) {}
-    const CliChannel productionChannel(DEFAULT_CHANNEL);
+    const CliChannel cliChannel(channel);
     const SharedCliDataDirectory shared(directory);
     const auto startOwner = [&] {
         auto owner = std::make_unique<ChildProcess>(quote(executableDirectory() / "sentinel_test_cli.exe") + L" start",
@@ -3669,7 +3634,7 @@ TEST_F(MonitoringTest, ProductionCliOwnerRestartAfterCtrlCIsAStoppedGapAndAfterB
         std::optional<MonitoringStatus> status;
         const auto deadline = std::chrono::steady_clock::now() + 5s;
         while (std::chrono::steady_clock::now() < deadline) {
-            try { status = MonitoringClient().read(); if (status->snapshot) break; }
+            try { status = MonitoringClient(channel).read(); if (status->snapshot) break; }
             catch (const ConnectionError&) {}
             std::this_thread::sleep_for(10ms);
         }
