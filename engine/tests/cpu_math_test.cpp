@@ -49,3 +49,5 @@ TEST(CpuUsagePercent, IdleExceedingTotalClampsToZero) {
     const RawCpuSample current{200, 10, 0};
     EXPECT_DOUBLE_EQ(cpuUsagePercent(previous, current), 0.0);
 }
+
+this does not compile
