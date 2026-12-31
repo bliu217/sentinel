@@ -4710,6 +4710,25 @@ protected:
         EXPECT_EQ(result, ERROR_SUCCESS);
         return value;
     }
+    /** Store the entry's Startup apps switch as Windows does: a state, then when it was turned off. */
+    void setStartupAppsSwitch(const std::vector<BYTE>& value) const {
+        ASSERT_EQ(RegSetKeyValueW(HKEY_CURRENT_USER, startupAppsKey.c_str(), L"Sentinel", REG_BINARY,
+            value.data(), static_cast<DWORD>(value.size())), ERROR_SUCCESS);
+    }
+    [[nodiscard]] std::vector<BYTE> startupAppsSwitch() const {
+        std::vector<BYTE> value(64);
+        DWORD size = static_cast<DWORD>(value.size());
+        if (RegGetValueW(HKEY_CURRENT_USER, startupAppsKey.c_str(), L"Sentinel", RRF_RT_REG_BINARY, nullptr,
+                value.data(), &size) != ERROR_SUCCESS) return {};
+        value.resize(size);
+        return value;
+    }
+    /** What `sentinel autostart status` prints; it always succeeds. */
+    [[nodiscard]] std::string status() const {
+        const auto [code, printed] = installedCli(L"autostart status");
+        EXPECT_EQ(code, 0u) << printed;
+        return printed;
+    }
     void registerCommand(const std::wstring& command) const {
         ASSERT_EQ(RegSetKeyValueW(HKEY_CURRENT_USER, runKey.c_str(), L"Sentinel", REG_SZ, command.c_str(),
             static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))), ERROR_SUCCESS);
@@ -4801,6 +4820,77 @@ TEST_F(AutostartTest, EnableRefusesACommandLongerThanTheTwoHundredSixtyCharacter
     EXPECT_EQ(longCode, 1u) << refused;
     EXPECT_NE(refused.find("260"), std::string::npos) << refused;
     EXPECT_EQ(registeredCommand(), quote(fits / "sentinel-background.exe") + cap);
+}
+
+TEST_F(AutostartTest, StatusSaysWhetherAutostartIsOnWithItsCommandAndWhetherTheExecutableExists) {
+    EXPECT_EQ(status(), "Autostart: off\r\n");
+
+    ASSERT_EQ(installedCli(L"autostart enable --max-db-size-mib 512").first, 0u);
+    const std::string command = "\"" + sentinel::text::toUtf8(backgroundExecutable.wstring()) + "\" --max-db-size-mib 512";
+    EXPECT_EQ(status(), "Autostart: on\r\nCommand: " + command + "\r\nExecutable: found\r\nStartup apps: on\r\n");
+
+    std::filesystem::remove(backgroundExecutable);
+    const std::string missing = status();
+    EXPECT_NE(missing.find("Autostart: on, but monitoring will not start at sign-in"), std::string::npos) << missing;
+    EXPECT_NE(missing.find("Command: " + command), std::string::npos) << missing;
+    EXPECT_NE(missing.find("Executable: missing"), std::string::npos) << missing;
+
+    ASSERT_EQ(installedCli(L"autostart disable").first, 0u);
+    EXPECT_EQ(status(), "Autostart: off\r\n");
+}
+
+TEST_F(AutostartTest, StatusReportsAnEntryWithNoCommand) {
+    registerCommand(L"");
+    const std::string printed = status();
+    EXPECT_NE(printed.find("Executable: missing"), std::string::npos) << printed;
+}
+
+TEST_F(AutostartTest, StatusAndEnableSayWhenStartupAppsHasTheEntryOffAndNeverChangeThatSwitch) {
+    ASSERT_EQ(installedCli(L"autostart enable").first, 0u);
+    // As Task Manager stores an entry turned off, with the time it was.
+    const std::vector<BYTE> off{3, 0, 0, 0, 0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0x01};
+    setStartupAppsSwitch(off);
+
+    const std::string printed = status();
+    EXPECT_NE(printed.find("Autostart: on, but monitoring will not start at sign-in"), std::string::npos) << printed;
+    EXPECT_NE(printed.find("Startup apps: off"), std::string::npos) << printed;
+    EXPECT_NE(printed.find("Task Manager"), std::string::npos) << printed;
+
+    const auto [code, enabled] = installedCli(L"autostart enable --max-db-size-mib 64");
+    EXPECT_EQ(code, 0u) << enabled;
+    EXPECT_EQ(registeredCommand(), quote(backgroundExecutable) + L" --max-db-size-mib 64");
+    EXPECT_NE(enabled.find("turn it back on in Task Manager"), std::string::npos) << enabled;
+    EXPECT_EQ(enabled.find("Autostart is on"), std::string::npos) << enabled;
+
+    EXPECT_EQ(installedCli(L"autostart disable").first, 0u);
+    EXPECT_EQ(startupAppsSwitch(), off);
+}
+
+TEST_F(AutostartTest, StatusReportsAStartupAppsValueItDoesNotRecogniseAsUnknown) {
+    ASSERT_EQ(installedCli(L"autostart enable").first, 0u);
+    // As Windows stores an entry turned back on.
+    for (const BYTE state : {BYTE{2}, BYTE{6}}) {
+        setStartupAppsSwitch({state, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+        const std::string printed = status();
+        EXPECT_NE(printed.find("Startup apps: on"), std::string::npos) << printed;
+    }
+
+    const std::vector<std::vector<BYTE>> unknowns{{}, {3}, {8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, {2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}};
+    for (const std::vector<BYTE>& value : unknowns) {
+        setStartupAppsSwitch(value);
+        const std::string printed = status();
+        EXPECT_NE(printed.find("Autostart: on, but monitoring may not start at sign-in"), std::string::npos) << printed;
+        EXPECT_NE(printed.find("Startup apps: unknown"), std::string::npos) << printed;
+        const auto [code, enabled] = installedCli(L"autostart enable");
+        EXPECT_EQ(code, 0u) << enabled;
+        EXPECT_NE(enabled.find("check Startup apps in Task Manager"), std::string::npos) << enabled;
+        EXPECT_EQ(startupAppsSwitch(), value);
+    }
+    const DWORD number = 3;
+    ASSERT_EQ(RegSetKeyValueW(HKEY_CURRENT_USER, startupAppsKey.c_str(), L"Sentinel", REG_DWORD, &number,
+        sizeof(number)), ERROR_SUCCESS);
+    EXPECT_NE(status().find("Startup apps: unknown"), std::string::npos);
 }
 
 TEST_F(MonitoringTest, StopGivesUpAtItsDeadlineWhetherTheOwnerIsBusyOrNeverAnswers) {
