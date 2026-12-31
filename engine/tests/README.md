@@ -65,11 +65,12 @@ runner. It builds the development preset and runs every CTest test, including th
   WSL host test, and only because WSL is not running. The run's log shows the output of each failed test and the
   reason for each refused skip.
 - `.github/ci/Invoke-TestSuite.Tests.ps1` checks that script against small CTest projects of its own. It needs only
-  `ctest` on `PATH`, and also runs locally:
+  `ctest` on `PATH`, and also runs locally, from a prompt that is not elevated:
   `powershell -ExecutionPolicy Bypass -File .github\ci\Invoke-TestSuite.Tests.ps1`.
 - `.github/ci/Test-ProductionOwner.ps1` starts the real `sentinel.exe` owner on the production channel, reads its
-  status, and stops it. It is not a CTest test, because locally it would reach your own monitoring owner. It refuses
-  to run as any account but the one CI creates.
+  status, and stops it, then starts another to check that the first one's clean stop was saved. It is not a CTest
+  test, because locally it would reach your own monitoring owner. It refuses to run as any account but the one CI
+  creates.
 
 These stay manual:
 
@@ -80,6 +81,9 @@ These stay manual:
 | Sleep | Hosted runners cannot sleep and resume |
 | The Startup apps switch | It is set by hand in Windows 11 Settings or Task Manager, which store its state in their own way |
 | The live WSL host test | WSL does not run on the runner. The test runs locally, in a non-elevated suite, while WSL is running |
+| The install rules asking the production CLI | The install tests always substitute that CLI, so that none reaches the user's owner, and CI runs no other install |
+| The production registry location of the sign-in entry | The autostart tests always substitute it, so that none touches the user's entries, and CI runs no `autostart` command of the production CLI |
+| How long the history queries take | It is measured in a Release build, while CI builds Debug, and a time limit would fail on a busy runner |
 
 ## Cases (`cpu_math_test.cpp`)
 

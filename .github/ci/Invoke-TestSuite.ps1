@@ -1,6 +1,7 @@
 <#
-Runs every CTest test of a build and fails unless each one ran and passed. CTest alone also succeeds when tests
-skip, so this reads CTest's own report. Fails when elevated, which would skip what only a standard user can check.
+Runs every CTest test of a build and fails unless each one ran and passed, except that the live WSL host test may
+skip when WSL is not running. CTest alone also succeeds when tests skip, so this reads CTest's own report. Fails when
+elevated, which would skip what only a standard user can check.
 #>
 param([Parameter(Mandatory)][string]$BuildDirectory)
 $ErrorActionPreference = 'Stop'
@@ -18,7 +19,7 @@ if ($isElevated) { Write-Host 'The suite must run without elevation'; exit 1 }
 
 $listed = @((ctest --test-dir $BuildDirectory --show-only=json-v1 | Out-String | ConvertFrom-Json).tests.name)
 if ($LASTEXITCODE -ne 0) { Write-Host 'CTest cannot list the tests'; exit 1 }
-Write-Host "ctest -N lists $($listed.Count) tests"
+Write-Host "CTest lists $($listed.Count) tests"
 
 $report = Join-Path ([IO.Path]::GetTempPath()) "sentinel-tests-$([guid]::NewGuid()).xml"
 # A test that hangs is ended while there is still time to show its output.
