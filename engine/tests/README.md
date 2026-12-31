@@ -106,10 +106,10 @@ budget replenishment, bounded diagnostics, log rotation/failure, concurrent read
 pipe access policy, and cooperative shutdown. A separate `sentinel_test_owner`
 fixture proves process independence and cleanup. Every test uses a channel of its own, so
 the suite gives the same result while your own owner runs, and never reaches it. The CLI
-tests run `sentinel_test_cli`, built from the unchanged production CLI entrypoint, which
-substitutes only the data-path functions, the owner channel (`SENTINEL_TEST_CHANNEL`), and the
-registry location. Its `status` processes read a running owner, and its duplicate `start` is
-rejected. It receives real Ctrl+C events and real console-window close events in a hidden
+tests run `sentinel_test_cli`, built from the unchanged production CLI entrypoint, linked with
+substitutes for the data-path functions, the owner channel (`SENTINEL_TEST_CHANNEL`), and the
+registry location, and with the start and exit gates described below. Its `status` processes
+read a running owner, and its duplicate `start` is rejected. It receives real Ctrl+C events and real console-window close events in a hidden
 console, records the cooperative stop, releases ownership, and restarts without
 touching the user's database. `sentinel query status` and `sentinel status` print the
 protocol 2 status from a real CLI owner, and typed errors and an unreachable owner

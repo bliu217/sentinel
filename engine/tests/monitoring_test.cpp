@@ -1221,8 +1221,7 @@ TEST_F(MonitoringTest, RealStatusCommandsReadOwnerAndDuplicateStartIsRejected) {
     for (int index = 0; index < 4; ++index) clients.push_back(std::make_unique<ChildProcess>(
         quote(executableDirectory() / "sentinel_test_cli.exe") + L" status"));
     for (const auto& client : clients) EXPECT_EQ(client->wait(), 0u);
-    ChildProcess duplicate(quote(executableDirectory() / "sentinel_test_cli.exe") + L" start");
-    EXPECT_EQ(duplicate.wait(), 1u);
+    EXPECT_EQ(runCli(L"start"), 1u);
     now += 1s;
     monitor.poll();
     EXPECT_EQ(MonitoringClient(channel).read().snapshot->sequence, 2u);
@@ -1333,8 +1332,7 @@ TEST_F(MonitoringTest, ProductionCliEntryPointStopsOnCtrlCAndCanRestart) {
         } else {
             ASSERT_TRUE(status->snapshot);
         }
-        ChildProcess reader(quote(executableDirectory() / "sentinel_test_cli.exe") + L" status");
-        EXPECT_EQ(reader.wait(), 0u);
+        EXPECT_EQ(runCli(L"status"), 0u);
         ChildProcess interrupt(quote(executableDirectory() / "sentinel_test_owner.exe") + L" --interrupt " +
             std::to_wstring(child.getId()));
         EXPECT_EQ(interrupt.wait(), 0u);
