@@ -77,9 +77,11 @@ void requireSuccess(LSTATUS result, const std::string& action) {
     if (result == ERROR_FILE_NOT_FOUND) return StartupAppsSwitch::On;
     if (result != ERROR_SUCCESS || bytes != sizeof(value)) return StartupAppsSwitch::Unknown;
     switch (value[0]) {
+    case 0:
     case 2:
     case 6:
         return StartupAppsSwitch::On;
+    case 1:
     case 3:
     case 7:
         return StartupAppsSwitch::Off;
