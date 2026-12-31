@@ -132,10 +132,10 @@ cmake --install build-release
 ```
 
 While a monitoring owner is running, or when that cannot be determined, the install fails without changing
-anything. MCP clients can stay connected: an executable that is in use is renamed to
-`<name>.old-<timestamp>` and the new one takes its place. Connected clients keep the old adapter until they
-reconnect. A later install deletes the old copies that are no longer in use. If an install fails partway,
-the earlier executables are put back.
+anything. Start one again only after the install has finished. MCP clients can stay connected: an executable
+that is in use is renamed to `<name>.old-<timestamp>` and the new one takes its place. Connected clients keep
+the old adapter until they reconnect. A later install deletes the old copies that are no longer in use. If an
+install fails partway, the earlier executables are put back.
 
 ## Use
 

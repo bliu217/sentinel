@@ -3,7 +3,8 @@
 #
 # SENTINEL_DEFAULT_INSTALL_PREFIX records the default this build directory was given, or is empty when it
 # was given a prefix. InstallExecutables.cmake compares the two to resolve the default again when installing.
-set(default_prefix "$ENV{LOCALAPPDATA}/Programs/Sentinel")
+set(SENTINEL_DEFAULT_INSTALL_FOLDER "Programs/Sentinel")  # Below %LOCALAPPDATA%, also when installing.
+set(default_prefix "$ENV{LOCALAPPDATA}/${SENTINEL_DEFAULT_INSTALL_FOLDER}")
 file(TO_CMAKE_PATH "${default_prefix}" default_prefix)
 
 if(NOT DEFINED CMAKE_INSTALL_PREFIX AND NOT DEFINED ENV{CMAKE_INSTALL_PREFIX})

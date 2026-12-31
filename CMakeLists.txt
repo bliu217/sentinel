@@ -46,6 +46,7 @@ add_subdirectory(integrations/mcp)
 
 # Not install(TARGETS), which cannot replace an executable that is running.
 install(CODE "set(default_prefix [[${SENTINEL_DEFAULT_INSTALL_PREFIX}]])
+set(default_folder [[${SENTINEL_DEFAULT_INSTALL_FOLDER}]])
 set(executables
     [[$<TARGET_FILE:sentinel>]] [[$<TARGET_FILE:sentinel-background>]] [[$<TARGET_FILE:sentinel-mcp>]])
 if(NOT DEFINED SENTINEL_INSTALL_CLI)

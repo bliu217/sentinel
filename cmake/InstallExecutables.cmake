@@ -1,6 +1,7 @@
 # Run by `cmake --install`. The root CMakeLists.txt sets `executables`, the files to install,
-# `default_prefix`, the default folder when the build was configured, and SENTINEL_INSTALL_CLI, the
-# `sentinel.exe` that says whether a monitoring owner is running. Only tests set another CLI.
+# `default_prefix`, the default folder when the build was configured, `default_folder`, that folder below
+# %LOCALAPPDATA%, and SENTINEL_INSTALL_CLI, the `sentinel.exe` that says whether a monitoring owner is
+# running. Only tests set another CLI.
 
 # Like CMake, take a relative prefix from the folder the command runs in. file(GLOB) finds nothing below one.
 file(TO_CMAKE_PATH "${CMAKE_INSTALL_PREFIX}" CMAKE_INSTALL_PREFIX)
@@ -11,7 +12,7 @@ if(CMAKE_INSTALL_PREFIX STREQUAL default_prefix)
     if("$ENV{LOCALAPPDATA}" STREQUAL "")
         message(FATAL_ERROR " LOCALAPPDATA is not set, so there is no default folder; give one with --prefix.")
     endif()
-    file(TO_CMAKE_PATH "$ENV{LOCALAPPDATA}/Programs/Sentinel" CMAKE_INSTALL_PREFIX)
+    file(TO_CMAKE_PATH "$ENV{LOCALAPPDATA}/${default_folder}" CMAKE_INSTALL_PREFIX)
 endif()
 
 # Set `refusal` to why the install must not go on, or to nothing if the CLI says that no owner is running.
