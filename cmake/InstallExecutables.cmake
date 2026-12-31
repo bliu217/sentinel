@@ -2,7 +2,10 @@
 # `default_prefix`, the default folder when the build was configured, and SENTINEL_INSTALL_CLI, the
 # `sentinel.exe` that says whether a monitoring owner is running. Only tests set another CLI.
 
+# Like CMake, take a relative prefix from the folder the command runs in. file(GLOB) finds nothing below one.
 file(TO_CMAKE_PATH "${CMAKE_INSTALL_PREFIX}" CMAKE_INSTALL_PREFIX)
+cmake_path(ABSOLUTE_PATH CMAKE_INSTALL_PREFIX BASE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}" NORMALIZE)
+string(REGEX REPLACE "/$" "" CMAKE_INSTALL_PREFIX "${CMAKE_INSTALL_PREFIX}")
 if(CMAKE_INSTALL_PREFIX STREQUAL default_prefix)
     # The folder of whoever installs, who may not be the user who configured the build.
     if("$ENV{LOCALAPPDATA}" STREQUAL "")

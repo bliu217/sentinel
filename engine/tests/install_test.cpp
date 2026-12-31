@@ -290,6 +290,17 @@ TEST_F(InstallTest, UpgradeReplacesTheEarlierExecutablesAndLeavesOtherFilesAlone
     expectOnlyThisBuildIn(prefix);
 }
 
+TEST_F(InstallTest, RelativePrefixIsBelowTheFolderTheCommandRunsInAndItsOldCopiesAreDeleted) {
+    const std::filesystem::path relative = std::filesystem::path(L"Tools [1]") / "Sentinel";
+    writeFile(directory / relative / "sentinel.exe", "earlier version");
+    writeFile(directory / relative / "sentinel-mcp.exe.old-20260101T000000Z", "even earlier version");
+
+    const Result result = install(relative);
+
+    ASSERT_EQ(result.code, 0u) << result.printed;
+    expectOnlyThisBuildIn(directory / relative);
+}
+
 TEST_F(InstallTest, AdapterInUseIsRenamedAndKeepsRunningAndIsDeletedByALaterInstallOnceUnused) {
     // Another build of the adapter stands in for the earlier version.
     const std::string earlier = readFile(BUILD_DIRECTORY / "sentinel_test_mcp.exe");
