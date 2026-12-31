@@ -1,13 +1,11 @@
 #include "sentinel/monitoring/monitor.h"
 
+#include "diagnostic_log.h"
 #include "runtime_inputs.h"
 #include "sentinel/detection/anomaly_detector.h"
 #include "sentinel/telemetry/process_collector.h"
 
-#include <nlohmann/json.hpp>
-
 #include <condition_variable>
-#include <fstream>
 #include <mutex>
 #include <random>
 #include <system_error>
@@ -19,7 +17,6 @@ namespace {
 using SteadyClock = std::chrono::steady_clock;
 using UtcClock = std::chrono::system_clock;
 constexpr std::size_t DIAGNOSTIC_LIMIT = 64;
-constexpr std::uintmax_t LOG_BYTES = 64 * 1024;
 constexpr std::size_t MESSAGE_LIMIT = 2048;
 constexpr std::chrono::seconds STABLE_INTERVAL{60};
 constexpr std::chrono::seconds COVERAGE_INTERVAL{60};
@@ -75,28 +72,6 @@ private:
     telemetry::SystemCollector system_;
     telemetry::ProcessCollector processes_;
 };
-
-/** Keep three finite files; logging is deliberately independent of SQLite. */
-void appendLog(const std::filesystem::path& path, const Diagnostic& diagnostic) {
-    if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path());
-    const std::string line = nlohmann::json{{"utcMs", diagnostic.utcMs}, {"source", diagnostic.source},
-        {"operation", diagnostic.operation}, {"generation", diagnostic.generation},
-        {"code", diagnostic.code ? nlohmann::json(*diagnostic.code) : nlohmann::json(nullptr)},
-        {"message", diagnostic.message}}.dump() + "\n";
-    if (std::filesystem::exists(path) && std::filesystem::file_size(path) + line.size() > LOG_BYTES) {
-        std::filesystem::path first = path;
-        first += ".1";
-        std::filesystem::path second = path;
-        second += ".2";
-        std::filesystem::remove(second);
-        if (std::filesystem::exists(first)) std::filesystem::rename(first, second);
-        std::filesystem::rename(path, first);
-    }
-    std::ofstream output(path, std::ios::app | std::ios::binary);
-    output.exceptions(std::ios::failbit | std::ios::badbit);
-    output << line;
-    output.flush();
-}
 
 void retainDiagnostic(MonitoringStatus& status, Diagnostic diagnostic) {
     if (status.diagnostics.size() == DIAGNOSTIC_LIMIT) status.diagnostics.erase(status.diagnostics.begin());
@@ -241,7 +216,7 @@ struct Monitor::Impl {
             retainDiagnostic(status, diagnostic);
         }
         try {
-            appendLog(logPath, diagnostic);
+            detail::appendDiagnostic(logPath, diagnostic);
         } catch (const std::exception& error) {
             const std::lock_guard lock(statusMutex);
             if (!status.health.hasLoggingFailure) {
@@ -457,7 +432,7 @@ struct Monitor::Impl {
                     report("recovery", "recreate", "New monitoring generation; CPU baselines reset; anomaly episode continuity interrupted");
                 } else {
                     hasStarted = true;
-                    report("owner", "start", "Monitoring started");
+                    report(detail::OWNER_SOURCE, detail::START_OPERATION, "Monitoring started");
                 }
                 engine = inputs.createEngine();
                 if (!hasRecordedOwnerStart) {

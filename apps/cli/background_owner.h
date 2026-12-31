@@ -13,6 +13,12 @@ inline constexpr const char* MISSING_BACKGROUND_EXECUTABLE =
 /** The absolute path of the `sentinel-background.exe` beside this executable, whether or not it exists. */
 [[nodiscard]] std::filesystem::path backgroundExecutable();
 
+/**
+ * First option of a `sentinel-background` that `startBackgroundOwner` launches: someone is reading why
+ * it fails. Without it, the start is one at sign-in.
+ */
+inline constexpr const wchar_t* LAUNCHED_BY_CLI = L"--launched-by-cli";
+
 /** What the life of a background owner depends on. */
 enum class OwnerLifetime {
     /** Nothing here is known to end it with the terminal. */

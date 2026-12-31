@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <iostream>
 #include <filesystem>
+#include <format>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -287,7 +288,12 @@ void printText(const std::string& text) {
 
 [[nodiscard]] int autostartStatusCommand() {
     const std::optional<sentinel::cli::AutostartEntry> entry = sentinel::cli::readAutostart();
-    printText(entry ? describe(*entry) : "Autostart: off\n");
+    std::string text = entry ? describe(*entry) : "Autostart: off\n";
+    if (const std::optional<sentinel::monitoring::Diagnostic> failure = sentinel::monitoring::findAutostartFailure()) {
+        const std::chrono::sys_time<std::chrono::milliseconds> time{std::chrono::milliseconds(failure->utcMs)};
+        text += std::format("Latest autostart failure: {:%FT%TZ} {}\n", time, failure->message);
+    }
+    printText(text);
     return 0;
 }
 

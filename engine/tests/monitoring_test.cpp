@@ -4729,6 +4729,19 @@ protected:
         EXPECT_EQ(code, 0u) << printed;
         return printed;
     }
+    /** Run the registered command as Windows does at sign-in, with nothing to print to. */
+    [[nodiscard]] std::unique_ptr<ChildProcess> signIn() const {
+        const std::optional<std::wstring> command = registeredCommand();
+        if (!command) throw std::runtime_error("Autostart is off");
+        return std::make_unique<ChildProcess>(*command);
+    }
+    /** The diagnostics recorded in the data directory's current log. */
+    [[nodiscard]] std::vector<nlohmann::json> diagnostics() const {
+        std::ifstream log(directory / "diagnostics.log");
+        std::vector<nlohmann::json> found;
+        for (std::string line; std::getline(log, line);) found.push_back(nlohmann::json::parse(line));
+        return found;
+    }
     void registerCommand(const std::wstring& command) const {
         ASSERT_EQ(RegSetKeyValueW(HKEY_CURRENT_USER, runKey.c_str(), L"Sentinel", REG_SZ, command.c_str(),
             static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))), ERROR_SUCCESS);
@@ -4891,6 +4904,107 @@ TEST_F(AutostartTest, StatusReportsAStartupAppsValueItDoesNotRecogniseAsUnknown)
     ASSERT_EQ(RegSetKeyValueW(HKEY_CURRENT_USER, startupAppsKey.c_str(), L"Sentinel", REG_DWORD, &number,
         sizeof(number)), ERROR_SUCCESS);
     EXPECT_NE(status().find("Startup apps: unknown"), std::string::npos);
+}
+
+/** Takes the channel's endpoint without being an owner, so that a real owner cannot create its own. */
+class OccupiedEndpoint {
+public:
+    explicit OccupiedEndpoint(const std::wstring& channel)
+        : pipe_(CreateNamedPipeW(pipeName(channel).c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+              PIPE_TYPE_BYTE | PIPE_WAIT, 1, 0, 0, 0, nullptr)) {
+        if (pipe_ == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot take the endpoint");
+    }
+    ~OccupiedEndpoint() { CloseHandle(pipe_); }
+    OccupiedEndpoint(const OccupiedEndpoint&) = delete;
+    OccupiedEndpoint& operator=(const OccupiedEndpoint&) = delete;
+private:
+    HANDLE pipe_;
+};
+
+TEST_F(AutostartTest, TheRegisteredCommandStartsAnOwnerThatStopsWithSentinelStop) {
+    ASSERT_EQ(installedCli(L"autostart enable --max-db-size-mib 512").first, 0u);
+
+    const auto started = signIn();
+
+    ASSERT_TRUE(waitUntilOperating());
+    const BackgroundOwner owner(channel);
+    EXPECT_EQ(owner.getId(), started->getId());
+    for (const HWND window : owner.windows()) EXPECT_FALSE(IsWindowVisible(window));
+    EXPECT_EQ(installedCli(L"stop").first, 0u);
+    EXPECT_EQ(started->wait(), 0u);
+}
+
+TEST_F(AutostartTest, AFailedStartAtSignInIsLoggedAndReportedUntilAnOwnerStarts) {
+    ASSERT_EQ(installedCli(L"autostart enable").first, 0u);
+    EXPECT_EQ(status().find("Latest autostart failure"), std::string::npos);
+    {
+        const OccupiedEndpoint occupied(channel);
+        // It ends by itself, so it shows nothing that waits for the user.
+        EXPECT_EQ(signIn()->wait(), 1u);
+    }
+    ASSERT_EQ(diagnostics().size(), 1u);
+    const nlohmann::json failure = diagnostics().front();
+    EXPECT_EQ(failure.at("source"), "autostart");
+    EXPECT_EQ(failure.at("operation"), "start");
+    const std::string reason = failure.at("message");
+    EXPECT_NE(reason.find("monitoring pipe"), std::string::npos) << reason;
+    const std::string printed = status();
+    EXPECT_NE(printed.find("Latest autostart failure: 20"), std::string::npos) << printed;
+    EXPECT_NE(printed.find(reason), std::string::npos) << printed;
+
+    // A later one takes its place, and turning autostart off does not hide it.
+    registerCommand(quote(backgroundExecutable) + L" --max-db-size-mib 0");
+    EXPECT_EQ(signIn()->wait(), 1u);
+    ASSERT_EQ(installedCli(L"autostart disable").first, 0u);
+    const std::string latest = status();
+    EXPECT_NE(latest.find("Autostart: off"), std::string::npos) << latest;
+    EXPECT_NE(latest.find("Invalid database size cap"), std::string::npos) << latest;
+    EXPECT_EQ(latest.find(reason), std::string::npos) << latest;
+
+    ASSERT_EQ(installedCli(L"start --background").first, 0u);
+    ASSERT_TRUE(waitUntilOperating());
+    EXPECT_EQ(status(), "Autostart: off\r\n");
+    ASSERT_EQ(installedCli(L"stop").first, 0u);
+    EXPECT_EQ(status(), "Autostart: off\r\n");
+}
+
+TEST_F(AutostartTest, FindingAnOwnerRunningAtSignInIsNotAFailure) {
+    ASSERT_EQ(installedCli(L"autostart enable").first, 0u);
+    const auto owner = startOwner();
+
+    EXPECT_EQ(signIn()->wait(), 0u);
+    const auto [code, printed] = runCliPrinting(L"", directory / "direct-output.txt", backgroundExecutable);
+
+    EXPECT_EQ(code, 0u);
+    EXPECT_EQ(printed, "");
+    EXPECT_FALSE(owner->hasExited());
+    for (const nlohmann::json& diagnostic : diagnostics()) EXPECT_NE(diagnostic.at("source"), "autostart");
+    EXPECT_EQ(status().find("Latest autostart failure"), std::string::npos);
+    EXPECT_EQ(installedCli(L"stop").first, 0u);
+}
+
+TEST_F(AutostartTest, AFailedStartByCommandIsReportedThereAndIsNotAnAutostartFailure) {
+    const OccupiedEndpoint occupied(channel);
+    const auto [code, printed] = installedCli(L"start --background");
+    EXPECT_EQ(code, 1u) << printed;
+    EXPECT_NE(printed.find("monitoring pipe"), std::string::npos) << printed;
+    EXPECT_EQ(status(), "Autostart: off\r\n");
+}
+
+TEST_F(AutostartTest, StatusFindsAFailureInARotatedLogAndSkipsLinesItCannotRead) {
+    const auto line = [](const char* source, const char* message) {
+        return nlohmann::json{{"utcMs", 1'790'000'000'000}, {"source", source}, {"operation", "start"},
+            {"generation", 0}, {"code", nullptr}, {"message", message}}.dump() + "\n";
+    };
+    std::ofstream(directory / "diagnostics.log.2") << line("autostart", "an old failure") << line("owner", "started");
+    EXPECT_EQ(status(), "Autostart: off\r\n");
+
+    std::ofstream(directory / "diagnostics.log.1") << line("autostart", "the latest failure");
+    std::ofstream(directory / "diagnostics.log") << line("power", "unrelated") << "{\"utcMs\":1\n[]\n{}\n";
+    EXPECT_EQ(status(), "Autostart: off\r\nLatest autostart failure: 2026-09-21T14:13:20.000Z the latest failure\r\n");
+
+    std::ofstream(directory / "diagnostics.log", std::ios::app) << line("owner", "started");
+    EXPECT_EQ(status(), "Autostart: off\r\n");
 }
 
 TEST_F(MonitoringTest, StopGivesUpAtItsDeadlineWhetherTheOwnerIsBusyOrNeverAnswers) {

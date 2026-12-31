@@ -105,6 +105,12 @@ private:
     std::wstring channel_;
 };
 
+/** An owner could not be created because this Windows user already has one on the channel. */
+class OwnerAlreadyRunningError : public std::runtime_error {
+public:
+    OwnerAlreadyRunningError() : std::runtime_error("Sentinel monitoring owner is already running") {}
+};
+
 /** The owner's answer to one method: a result, or a typed refusal. */
 using MethodAnswer = std::variant<nlohmann::json, ProtocolError>;
 
@@ -118,7 +124,8 @@ using MethodHandler = std::function<std::optional<MethodAnswer>(
 /**
  * Own one user-scoped endpoint until destruction; readers do not own monitoring. `requestStop` is
  * called on a pipe thread each time a client's `stop` has been answered, and must return without
- * waiting for the stop; without it, `stop` is refused as `UnknownMethod`.
+ * waiting for the stop; without it, `stop` is refused as `UnknownMethod`. The constructor throws
+ * `OwnerAlreadyRunningError` when the channel already has an owner.
  */
 class MonitoringOwner {
 public:

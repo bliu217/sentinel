@@ -154,7 +154,7 @@ private:
         return BackgroundProcess(backgroundExecutable(), arguments);
     } catch (const std::runtime_error&) {
         // A new owner reports this itself, but none was launched to do so.
-        if (isAnyOwnerAnswering(client)) throw std::runtime_error("Sentinel monitoring owner is already running");
+        if (isAnyOwnerAnswering(client)) throw monitoring::OwnerAlreadyRunningError();
         throw;
     }
 }
@@ -171,7 +171,8 @@ std::filesystem::path backgroundExecutable() {
 
 OwnerLifetime startBackgroundOwner(std::uint64_t maxDatabaseSizeMiB, const std::wstring& channel) {
     const monitoring::MonitoringClient client(channel);
-    const BackgroundProcess owner = launch(L"--max-db-size-mib " + std::to_wstring(maxDatabaseSizeMiB), client);
+    const BackgroundProcess owner = launch(std::wstring(LAUNCHED_BY_CLI) + L" --max-db-size-mib " +
+        std::to_wstring(maxDatabaseSizeMiB), client);
     const auto deadline = std::chrono::steady_clock::now() + ANSWER_WAIT;
     while (std::chrono::steady_clock::now() < deadline) {
         // Another owner may be the one answering, while the new one is about to be refused.
