@@ -119,10 +119,12 @@ build-release\sentinel.exe stop
 ```
 
 `start --background` runs the owner with no window, so the terminal can be closed. `start` alone runs
-it in the terminal, until that is closed. Other commands:
+it in the terminal, until that is closed. To have monitoring start whenever you sign in to Windows, see
+[Autostart](#autostart). Other commands:
 
 ```bat
 build-release\sentinel.exe start
+build-release\sentinel.exe autostart status
 build-release\sentinel.exe query status
 build-release\sentinel.exe query anomalies --params "{\"from\":1790000000000,\"to\":1790003600000,\"types\":[\"HighCpu\"],\"groups\":[\"cursor.exe\"],\"limit\":5}"
 build-release\sentinel.exe query systemSeries --params "{\"from\":1790000000000,\"to\":1790086400000,\"bucket\":300000}"
@@ -171,8 +173,9 @@ A request to close a background owner, such as `taskkill` without `/F`, is also 
 
 Windows allows only a few seconds when a session ends or a console window closes. If it ends the
 owner before the stop is saved, the gap is `OwnerInterrupted`. After a console window closes, the
-owner waits at most 3 seconds for the monitoring worker to stop. Nothing starts the owner again at
-the next sign-in; run `sentinel start --background` again.
+owner waits at most 3 seconds for the monitoring worker to stop. Unless
+[autostart](#autostart) is on, nothing starts the owner again at the next sign-in; run
+`sentinel start --background` again.
 
 `sentinel stop`, from any terminal of the same user, stops the running owner wherever it was
 started and whatever its state, including `Recovering` and `Failed`. It returns once the owner
@@ -396,6 +399,37 @@ Current process coverage counts remain available on every pass; routine exclusio
 diagnostics are summarized at most once per minute. Recovery permits one
 baseline-only warmup pass per recreated engine, then requires a newly saved pass
 or advances through the remaining retry budget.
+
+### Autostart
+
+Autostart is off until you enable it. It starts the background owner whenever you sign in to Windows.
+These commands affect only future sign-ins: none starts or stops an owner now, and none needs
+administrator rights.
+
+```bat
+sentinel autostart enable
+sentinel autostart enable --max-db-size-mib 4096
+sentinel autostart status
+sentinel autostart disable
+```
+
+- **Enable:** `enable` registers the `sentinel-background.exe` beside the `sentinel.exe` you run, as the
+  value `Sentinel` in your user's `Run` registry key. It fails and changes nothing when that executable is
+  missing, the size cap is invalid, or the command line would exceed the 260 characters Windows allows.
+- **Change:** run `enable` again. It replaces the whole entry, so a size cap you no longer give is dropped.
+  Also run it again from the new folder after moving Sentinel; the entry keeps pointing to the old one.
+- **Remove:** `disable` removes the entry, and succeeds when there is none.
+- **Check:** `status` prints whether autostart is on, the registered command, whether its executable
+  exists, and whether Windows has Sentinel off in Startup apps. It exits with 0 whenever it could read all
+  of this, also when autostart is off or will not work.
+
+You can also turn Sentinel off under Startup apps in Task Manager. Sentinel never changes that switch: if
+it is off, `enable` still registers the entry and asks you to turn it back on there. Windows does not
+document how it stores the switch, so `status` calls a value it does not recognise unknown.
+
+At sign-in an owner that cannot start shows nothing. The reason goes to `diagnostics.log`, and `status`
+prints the latest such failure until an owner has started. It cannot be recorded when the data directory
+itself is unusable. Finding an owner already running is not a failure.
 
 ## MCP adapter
 

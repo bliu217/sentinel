@@ -553,7 +553,8 @@ TEST_F(McpServerTest, WithNoOwnerTheServerStillInitializesAndStatusSaysSentinelI
     EXPECT_EQ(initialize().at("result").at("protocolVersion"), "2025-11-25");
     EXPECT_TRUE(findTool(request(2, "tools/list").at("result").at("tools"), "status").is_object());
     const std::string down = toolError(callTool(3, "status"));
-    EXPECT_NE(down.find("Sentinel isn't running; the user should run `sentinel start`"), std::string::npos) << down;
+    EXPECT_NE(down.find("Sentinel isn't running; the user should run `sentinel start --background`"), std::string::npos) << down;
+    EXPECT_NE(down.find("`sentinel autostart enable`"), std::string::npos) << down;
 
     const TestOwner owner(channel, directory, typicalPass());
     EXPECT_EQ(toolJson(callTool(4, "status")).at("health").at("state"), "Operating");

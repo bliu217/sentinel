@@ -20,6 +20,8 @@ The MCP adapter's tests are in `integrations/mcp/tests/mcp_test.cpp`, built as `
 | `monitoring_test_owner.cpp` | `sentinel_test_owner`: a separate-process owner, plus helpers that send Ctrl+C or Ctrl+Break to, or close, another process's console |
 | `monitoring_cli_paths.cpp` | Data-path substitutes linked into `sentinel_test_cli` and `sentinel_test_background`, so the production entry points never touch the user's data |
 | `monitoring_cli_channel.cpp` | The owner channel substitute linked into both, read from `SENTINEL_TEST_CHANNEL` |
+| `autostart_test_location.cpp` | The registry location substitute linked into `sentinel_test_cli`, read from `SENTINEL_TEST_REGISTRY_KEY`, so no test touches the user's sign-in entries |
+| `test_environment.h` | How the substitutes above read their environment variables |
 | `monitoring_cli_gate.h` | How both hold a process at a gate while a test looks at it |
 
 `SystemCollector` stays out of unit tests. Its CPU transform logic is tested separately; the Win32 reads are thin wrappers.
@@ -108,6 +110,16 @@ program, which gets no console. The session-end messages Windows sends are
 sent to the owner's window: the clean stop is saved before the message is answered, so killing the
 owner right after still gives `OwnerStopped`; a cancelled session end leaves it running; and an owner killed
 before being told gives `OwnerInterrupted`. A real sign-out, restart, and shutdown are checked by hand.
+
+`sentinel autostart` is exercised by `AutostartTest`, on the same installed entry points with a registry
+key of each test's own, deleted afterwards: the exact command `enable` registers, its replacement, and the
+refusals that change nothing, up to the 260-character limit; `disable` with and without an entry; `status` for a
+missing executable, for each kind of Startup apps value, which is never written, and, with a failing exit code, beside
+a diagnostic log that cannot be read; and neither command
+starting or stopping an owner. Signing in is simulated by running the registered command as it stands: it starts an owner, with the registered size cap in effect,
+a failure is logged and reported until an owner starts, and an owner already running is neither.
+A failed `start --background` is not reported as an autostart failure. Real sign-ins, and the production
+registry location, are checked by hand.
 
 The `anomalies` history query is exercised the same way, against an owner reading a real
 temporary SQLite database: the half-open occurrence range with captured process groups

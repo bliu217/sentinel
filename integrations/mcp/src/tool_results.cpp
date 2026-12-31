@@ -73,7 +73,8 @@ Json runTool(const monitoring::MonitoringClient& client, const Tool& tool, const
         }
         return textResult(std::move(text), false);
     } catch (const monitoring::ConnectionError&) {
-        return textResult("Sentinel isn't running; the user should run `sentinel start`. "
+        return textResult("Sentinel isn't running; the user should run `sentinel start --background`, and "
+            "`sentinel autostart enable` to have it start at every sign-in from then on. "
             "This says nothing about the machine's history.", true);
     } catch (const TimeOutOfRange& error) {
         return textResult(std::string("Sentinel answered with a time that can't be written in RFC 3339 (") +

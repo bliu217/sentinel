@@ -344,7 +344,7 @@ struct MonitoringOwner::Impl {
         ownership = Handle(CreateMutexW(security.get(), FALSE, (L"Global\\" + endpoint).c_str()));
         const DWORD ownershipError = GetLastError();
         if (!ownership.isValid()) throw ConnectionError("Cannot acquire monitoring ownership");
-        if (ownershipError == ERROR_ALREADY_EXISTS) throw std::runtime_error("Sentinel monitoring owner is already running");
+        if (ownershipError == ERROR_ALREADY_EXISTS) throw OwnerAlreadyRunningError();
         for (DWORD index = 0; index < SERVER_COUNT; ++index) {
             pipes[index] = Handle(CreateNamedPipeW((L"\\\\.\\pipe\\" + endpoint).c_str(),
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (index == 0 ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),

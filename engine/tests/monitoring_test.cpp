@@ -4345,6 +4345,8 @@ protected:
     // A space and a letter beyond ASCII, as an install folder under a user's name can have.
     const std::filesystem::path installation = directory / L"Sentinel \u00e9";
     const std::filesystem::path backgroundExecutable = installation / "sentinel-background.exe";
+    const std::int64_t hourAgo = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count() - 3'600'000;
 
     void SetUp() override {
         CliStopTest::SetUp();
@@ -4369,6 +4371,26 @@ protected:
     }
     [[nodiscard]] std::pair<DWORD, std::string> installedCli(const std::wstring& arguments) const {
         return runCliPrinting(arguments, directory / "installed-output.txt", installation / "sentinel.exe");
+    }
+    /** Save 150 ticks from the last hour, about 3 MiB, which only a size cap can remove. */
+    void saveHistoryBeyondACap() const {
+        std::vector<SavedGroupTick> ticks;
+        for (int tick = 0; tick < 150; ++tick) {
+            SavedGroupTick history{.utcMs = hourAgo + tick * 1000};
+            for (int group = 0; group < 200; ++group) {
+                history.groups.push_back({.name = L"group-with-a-long-name-to-fill-the-database-" + std::to_wstring(group),
+                    .cpuUsagePercent = 1.0, .workingSetBytes = 1000, .privateBytes = 500, .processCount = 1, .measured = 1});
+            }
+            ticks.push_back(std::move(history));
+        }
+        saveGroupTicks(directory / "sentinel.db", ticks);
+    }
+    /** How many ticks of that history the running owner still has. */
+    [[nodiscard]] int countSavedTicks() const {
+        const Response response = MonitoringClient(channel).request("systemSeries",
+            {{"from", hourAgo}, {"to", hourAgo + 150'000}, {"bucket", 150'000}});
+        EXPECT_TRUE(response.result) << response.raw;
+        return response.result ? response.result->at("buckets").at(0).at("tickCount").get<int>() : -1;
     }
     /** Run `sentinel start --background` from a shell held in `job`; its exit code, and everything it printed. */
     [[nodiscard]] std::pair<DWORD, std::string> startInTerminalWithin(const Job& job) const {
@@ -4480,25 +4502,7 @@ TEST_F(BackgroundOwnerTest, StartReportsWhyTheOwnerCouldNotStartAndFails) {
 }
 
 TEST_F(BackgroundOwnerTest, DatabaseSizeCapReachesTheBackgroundOwner) {
-    // About 3 MiB of history from the last hour, which only a cap can remove.
-    const std::int64_t hourAgo = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count() - 3'600'000;
-    std::vector<SavedGroupTick> ticks;
-    for (int tick = 0; tick < 150; ++tick) {
-        SavedGroupTick history{.utcMs = hourAgo + tick * 1000};
-        for (int group = 0; group < 200; ++group) {
-            history.groups.push_back({.name = L"group-with-a-long-name-to-fill-the-database-" + std::to_wstring(group),
-                .cpuUsagePercent = 1.0, .workingSetBytes = 1000, .privateBytes = 500, .processCount = 1, .measured = 1});
-        }
-        ticks.push_back(std::move(history));
-    }
-    saveGroupTicks(directory / "sentinel.db", ticks);
-    const auto countSavedTicks = [&] {
-        const Response response = MonitoringClient(channel).request("systemSeries",
-            {{"from", hourAgo}, {"to", hourAgo + 150'000}, {"bucket", 150'000}});
-        EXPECT_TRUE(response.result) << response.raw;
-        return response.result ? response.result->at("buckets").at(0).at("tickCount").get<int>() : -1;
-    };
+    saveHistoryBeyondACap();
 
     // Retention runs before the first save, so by then an uncapped owner has kept everything.
     ASSERT_EQ(installedCli(L"start --background").first, 0u);
@@ -4679,6 +4683,355 @@ TEST_F(BackgroundOwnerTest, StartFailsAfterTenSecondsWhenTheOwnerDoesNotAnswer) 
     // Let the owner go on, so that the fixture can stop it.
     gate.open();
     EXPECT_TRUE(waitUntilOperating());
+}
+
+/**
+ * `sentinel autostart` with a registry location of this test's own in place of the user's
+ * `Software\Microsoft\Windows\CurrentVersion`, so it never reads or writes the real sign-in entries.
+ */
+class AutostartTest : public BackgroundOwnerTest {
+protected:
+    const std::wstring registry = L"Software\\sentinel-" + channel;
+    const std::wstring runKey = registry + L"\\Run";
+    const std::wstring startupAppsKey = registry + L"\\Explorer\\StartupApproved\\Run";
+
+    void SetUp() override {
+        SetEnvironmentVariableW(L"SENTINEL_TEST_REGISTRY_KEY", registry.c_str());
+        BackgroundOwnerTest::SetUp();
+    }
+    void TearDown() override {
+        BackgroundOwnerTest::TearDown();
+        SetEnvironmentVariableW(L"SENTINEL_TEST_REGISTRY_KEY", nullptr);
+        RegDeleteTreeW(HKEY_CURRENT_USER, registry.c_str());
+    }
+    /** The command Windows would run at sign-in; empty when there is none. */
+    [[nodiscard]] std::optional<std::wstring> registeredCommand() const {
+        wchar_t value[1024]{};
+        DWORD size = sizeof(value);
+        const LSTATUS result = RegGetValueW(HKEY_CURRENT_USER, runKey.c_str(), L"Sentinel", RRF_RT_REG_SZ,
+            nullptr, value, &size);
+        if (result == ERROR_FILE_NOT_FOUND) return std::nullopt;
+        EXPECT_EQ(result, ERROR_SUCCESS);
+        return value;
+    }
+    /** Store the entry's Startup apps switch as Windows does: a state, then when it was turned off. */
+    void setStartupAppsSwitch(const std::vector<BYTE>& value) const {
+        ASSERT_EQ(RegSetKeyValueW(HKEY_CURRENT_USER, startupAppsKey.c_str(), L"Sentinel", REG_BINARY,
+            value.data(), static_cast<DWORD>(value.size())), ERROR_SUCCESS);
+    }
+    [[nodiscard]] std::vector<BYTE> startupAppsSwitch() const {
+        std::vector<BYTE> value(64);
+        DWORD size = static_cast<DWORD>(value.size());
+        if (RegGetValueW(HKEY_CURRENT_USER, startupAppsKey.c_str(), L"Sentinel", RRF_RT_REG_BINARY, nullptr,
+                value.data(), &size) != ERROR_SUCCESS) return {};
+        value.resize(size);
+        return value;
+    }
+    /** What `sentinel autostart status` prints; it always succeeds. */
+    [[nodiscard]] std::string status() const {
+        const auto [code, printed] = installedCli(L"autostart status");
+        EXPECT_EQ(code, 0u) << printed;
+        return printed;
+    }
+    /** Run the registered command as Windows does at sign-in, with nothing to print to. */
+    [[nodiscard]] std::unique_ptr<ChildProcess> signIn() const {
+        const std::optional<std::wstring> command = registeredCommand();
+        if (!command) throw std::runtime_error("Autostart is off");
+        return std::make_unique<ChildProcess>(*command);
+    }
+    /** The diagnostics recorded in the data directory's current log. */
+    [[nodiscard]] std::vector<nlohmann::json> diagnostics() const {
+        std::ifstream log(directory / "diagnostics.log");
+        std::vector<nlohmann::json> found;
+        for (std::string line; std::getline(log, line);) found.push_back(nlohmann::json::parse(line));
+        return found;
+    }
+    void registerCommand(const std::wstring& command) const {
+        ASSERT_EQ(RegSetKeyValueW(HKEY_CURRENT_USER, runKey.c_str(), L"Sentinel", REG_SZ, command.c_str(),
+            static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))), ERROR_SUCCESS);
+    }
+};
+
+TEST_F(AutostartTest, EnableRegistersTheBackgroundExecutableAndDisableRemovesItLeavingTheSessionAlone) {
+    const auto [code, printed] = installedCli(L"autostart enable");
+
+    EXPECT_EQ(code, 0u) << printed;
+    EXPECT_EQ(registeredCommand(), quote(backgroundExecutable));
+    DWORD values{};
+    HKEY opened{};
+    ASSERT_EQ(RegOpenKeyExW(HKEY_CURRENT_USER, runKey.c_str(), 0, KEY_QUERY_VALUE, &opened), ERROR_SUCCESS);
+    const std::unique_ptr<HKEY__, decltype(&RegCloseKey)> run(opened, &RegCloseKey);
+    RegQueryInfoKeyW(run.get(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &values, nullptr, nullptr, nullptr,
+        nullptr);
+    EXPECT_EQ(values, 1u);
+    EXPECT_THROW(static_cast<void>(MonitoringClient(channel).read()), ConnectionError);
+
+    ASSERT_EQ(installedCli(L"start --background").first, 0u);
+    const BackgroundOwner owner(channel);
+    const auto [disableCode, disabled] = installedCli(L"autostart disable");
+    EXPECT_EQ(disableCode, 0u) << disabled;
+    EXPECT_EQ(registeredCommand(), std::nullopt);
+    EXPECT_FALSE(owner.hasExited());
+}
+
+TEST_F(AutostartTest, DisableSucceedsWhenThereIsNothingToRemove) {
+    // Without the key, and then with the key but no value in it.
+    const auto [code, printed] = installedCli(L"autostart disable");
+    EXPECT_EQ(code, 0u) << printed;
+    ASSERT_EQ(installedCli(L"autostart enable").first, 0u);
+    EXPECT_EQ(installedCli(L"autostart disable").first, 0u);
+    EXPECT_EQ(installedCli(L"autostart disable").first, 0u);
+}
+
+TEST_F(AutostartTest, EnableAgainReplacesTheCommandAndDropsASizeCapNoLongerGiven) {
+    ASSERT_EQ(installedCli(L"autostart enable --max-db-size-mib 512").first, 0u);
+    EXPECT_EQ(registeredCommand(), quote(backgroundExecutable) + L" --max-db-size-mib 512");
+    ASSERT_EQ(installedCli(L"autostart enable --max-db-size-mib 64").first, 0u);
+    EXPECT_EQ(registeredCommand(), quote(backgroundExecutable) + L" --max-db-size-mib 64");
+    ASSERT_EQ(installedCli(L"autostart enable").first, 0u);
+    EXPECT_EQ(registeredCommand(), quote(backgroundExecutable));
+}
+
+TEST_F(AutostartTest, EnableChangesNothingWhenItIsRefused) {
+    registerCommand(L"\"C:\\earlier\\sentinel-background.exe\"");
+    const auto expectRefused = [&](const std::wstring& arguments, const std::string& reason) {
+        const auto [code, printed] = installedCli(L"autostart " + arguments);
+        EXPECT_EQ(code, 1u) << printed;
+        EXPECT_NE(printed.find(reason), std::string::npos) << printed;
+        EXPECT_EQ(registeredCommand(), L"\"C:\\earlier\\sentinel-background.exe\"");
+    };
+
+    for (const std::wstring& cap : {L"0", L"-1", L"abc", L"5x", L"99999999999999999999"}) {
+        expectRefused(L"enable --max-db-size-mib " + cap, "Sentinel: ");
+    }
+    for (const std::wstring& arguments : {L"enable --max-db-size-mib", L"enable --unknown", L"disable now",
+             L"enable --max-db-size-mib 1 --max-db-size-mib 1", L"status now", L"", L"other"}) {
+        expectRefused(arguments, "Usage:");
+    }
+    std::filesystem::remove(backgroundExecutable);
+    expectRefused(L"enable", "sentinel-background.exe is missing");
+}
+
+TEST_F(AutostartTest, EnableRefusesACommandLongerThanTheTwoHundredSixtyCharactersWindowsAllows) {
+    const std::wstring cap = L" --max-db-size-mib 512";
+    // The quoted path and the cap come to exactly 260 characters in the first folder.
+    const std::size_t folderLength = 260 - cap.size() - std::wstring(L"\"\\sentinel-background.exe\"").size();
+    const std::wstring parent = (directory / L"").wstring();
+    ASSERT_LT(parent.size(), folderLength);
+    const std::filesystem::path fits = parent + std::wstring(folderLength - parent.size(), L'a');
+    const std::filesystem::path tooLong = fits.wstring() + L"a";
+    for (const auto& folder : {fits, tooLong}) {
+        std::filesystem::create_directory(folder);
+        std::filesystem::copy_file(executableDirectory() / "sentinel_test_cli.exe", folder / "sentinel.exe");
+        std::ofstream(folder / "sentinel-background.exe") << "only its presence matters";
+    }
+    const auto enableFrom = [&](const std::filesystem::path& folder) {
+        return runCliPrinting(L"autostart enable" + cap, directory / "output.txt", folder / "sentinel.exe");
+    };
+
+    const auto [code, printed] = enableFrom(fits);
+    EXPECT_EQ(code, 0u) << printed;
+    ASSERT_TRUE(registeredCommand());
+    EXPECT_EQ(registeredCommand()->size(), 260u);
+
+    const auto [longCode, refused] = enableFrom(tooLong);
+    EXPECT_EQ(longCode, 1u) << refused;
+    EXPECT_NE(refused.find("260"), std::string::npos) << refused;
+    EXPECT_EQ(registeredCommand(), quote(fits / "sentinel-background.exe") + cap);
+}
+
+TEST_F(AutostartTest, StatusSaysWhetherAutostartIsOnWithItsCommandAndWhetherTheExecutableExists) {
+    EXPECT_EQ(status(), "Autostart: off\r\n");
+
+    ASSERT_EQ(installedCli(L"autostart enable --max-db-size-mib 512").first, 0u);
+    const std::string command = "\"" + sentinel::text::toUtf8(backgroundExecutable.wstring()) + "\" --max-db-size-mib 512";
+    EXPECT_EQ(status(), "Autostart: on\r\nCommand: " + command + "\r\nExecutable: found\r\nStartup apps: on\r\n");
+
+    std::filesystem::remove(backgroundExecutable);
+    const std::string missing = status();
+    EXPECT_NE(missing.find("Autostart: on, but monitoring will not start at sign-in"), std::string::npos) << missing;
+    EXPECT_NE(missing.find("Command: " + command), std::string::npos) << missing;
+    EXPECT_NE(missing.find("Executable: missing"), std::string::npos) << missing;
+
+    ASSERT_EQ(installedCli(L"autostart disable").first, 0u);
+    EXPECT_EQ(status(), "Autostart: off\r\n");
+}
+
+TEST_F(AutostartTest, StatusReportsAnEntryWithNoCommand) {
+    registerCommand(L"");
+    const std::string printed = status();
+    EXPECT_NE(printed.find("Executable: missing"), std::string::npos) << printed;
+}
+
+TEST_F(AutostartTest, StatusAndEnableSayWhenStartupAppsHasTheEntryOffAndNeverChangeThatSwitch) {
+    ASSERT_EQ(installedCli(L"autostart enable").first, 0u);
+    // As Task Manager stores an entry turned off, with the time it was.
+    const std::vector<BYTE> off{3, 0, 0, 0, 0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0x01};
+    setStartupAppsSwitch(off);
+
+    const std::string printed = status();
+    EXPECT_NE(printed.find("Autostart: on, but monitoring will not start at sign-in"), std::string::npos) << printed;
+    EXPECT_NE(printed.find("Startup apps: off"), std::string::npos) << printed;
+    EXPECT_NE(printed.find("Task Manager"), std::string::npos) << printed;
+
+    const auto [code, enabled] = installedCli(L"autostart enable --max-db-size-mib 64");
+    EXPECT_EQ(code, 0u) << enabled;
+    EXPECT_EQ(registeredCommand(), quote(backgroundExecutable) + L" --max-db-size-mib 64");
+    EXPECT_NE(enabled.find("turn it back on in Task Manager"), std::string::npos) << enabled;
+    EXPECT_EQ(enabled.find("Autostart is on"), std::string::npos) << enabled;
+
+    EXPECT_EQ(installedCli(L"autostart disable").first, 0u);
+    EXPECT_EQ(startupAppsSwitch(), off);
+}
+
+TEST_F(AutostartTest, StatusReportsAStartupAppsValueItDoesNotRecogniseAsUnknown) {
+    ASSERT_EQ(installedCli(L"autostart enable").first, 0u);
+    // As Windows stores an entry turned back on.
+    for (const BYTE state : {BYTE{2}, BYTE{6}}) {
+        setStartupAppsSwitch({state, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+        const std::string printed = status();
+        EXPECT_NE(printed.find("Startup apps: on"), std::string::npos) << printed;
+    }
+
+    const std::vector<std::vector<BYTE>> unknowns{{}, {3}, {8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, {2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}};
+    for (const std::vector<BYTE>& value : unknowns) {
+        setStartupAppsSwitch(value);
+        const std::string printed = status();
+        EXPECT_NE(printed.find("Autostart: on, but monitoring may not start at sign-in"), std::string::npos) << printed;
+        EXPECT_NE(printed.find("Startup apps: unknown"), std::string::npos) << printed;
+        const auto [code, enabled] = installedCli(L"autostart enable");
+        EXPECT_EQ(code, 0u) << enabled;
+        EXPECT_NE(enabled.find("check Startup apps in Task Manager"), std::string::npos) << enabled;
+        EXPECT_EQ(startupAppsSwitch(), value);
+    }
+    const DWORD number = 3;
+    ASSERT_EQ(RegSetKeyValueW(HKEY_CURRENT_USER, startupAppsKey.c_str(), L"Sentinel", REG_DWORD, &number,
+        sizeof(number)), ERROR_SUCCESS);
+    EXPECT_NE(status().find("Startup apps: unknown"), std::string::npos);
+}
+
+/** Takes the channel's endpoint without being an owner, so that a real owner cannot create its own. */
+class OccupiedEndpoint {
+public:
+    explicit OccupiedEndpoint(const std::wstring& channel)
+        : pipe_(CreateNamedPipeW(pipeName(channel).c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+              PIPE_TYPE_BYTE | PIPE_WAIT, 1, 0, 0, 0, nullptr)) {
+        if (pipe_ == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot take the endpoint");
+    }
+    ~OccupiedEndpoint() { CloseHandle(pipe_); }
+    OccupiedEndpoint(const OccupiedEndpoint&) = delete;
+    OccupiedEndpoint& operator=(const OccupiedEndpoint&) = delete;
+private:
+    HANDLE pipe_;
+};
+
+TEST_F(AutostartTest, TheRegisteredCommandStartsAnOwnerWithItsSizeCapThatStopsWithSentinelStop) {
+    saveHistoryBeyondACap();
+    const auto countTicksAfterSignIn = [&] {
+        const auto started = signIn();
+        // Retention runs before the first save, so by then the cap has taken effect.
+        EXPECT_TRUE(waitUntilOperating());
+        const BackgroundOwner owner(channel);
+        EXPECT_EQ(owner.getId(), started->getId());
+        for (const HWND window : owner.windows()) EXPECT_FALSE(IsWindowVisible(window));
+        const int count = countSavedTicks();
+        EXPECT_EQ(installedCli(L"stop").first, 0u);
+        EXPECT_EQ(started->wait(), 0u);
+        return count;
+    };
+
+    ASSERT_EQ(installedCli(L"autostart enable").first, 0u);
+    EXPECT_EQ(countTicksAfterSignIn(), 150);
+    ASSERT_EQ(installedCli(L"autostart enable --max-db-size-mib 1").first, 0u);
+    const int capped = countTicksAfterSignIn();
+    EXPECT_GE(capped, 0);
+    EXPECT_LT(capped, 150);
+}
+
+TEST_F(AutostartTest, AFailedStartAtSignInIsLoggedAndReportedUntilAnOwnerStarts) {
+    ASSERT_EQ(installedCli(L"autostart enable").first, 0u);
+    EXPECT_EQ(status().find("Latest autostart failure"), std::string::npos);
+    {
+        const OccupiedEndpoint occupied(channel);
+        // It ends by itself, so it shows nothing that waits for the user.
+        EXPECT_EQ(signIn()->wait(), 1u);
+    }
+    ASSERT_EQ(diagnostics().size(), 1u);
+    const nlohmann::json failure = diagnostics().front();
+    EXPECT_EQ(failure.at("source"), "autostart");
+    EXPECT_EQ(failure.at("operation"), "start");
+    const std::string reason = failure.at("message");
+    EXPECT_NE(reason.find("monitoring pipe"), std::string::npos) << reason;
+    const std::string printed = status();
+    EXPECT_NE(printed.find("Latest autostart failure: 20"), std::string::npos) << printed;
+    EXPECT_NE(printed.find(reason), std::string::npos) << printed;
+
+    // A later one takes its place, and turning autostart off does not hide it.
+    registerCommand(quote(backgroundExecutable) + L" --max-db-size-mib 0");
+    EXPECT_EQ(signIn()->wait(), 1u);
+    ASSERT_EQ(installedCli(L"autostart disable").first, 0u);
+    const std::string latest = status();
+    EXPECT_NE(latest.find("Autostart: off"), std::string::npos) << latest;
+    EXPECT_NE(latest.find("Invalid database size cap"), std::string::npos) << latest;
+    EXPECT_EQ(latest.find(reason), std::string::npos) << latest;
+
+    ASSERT_EQ(installedCli(L"start --background").first, 0u);
+    ASSERT_TRUE(waitUntilOperating());
+    EXPECT_EQ(status(), "Autostart: off\r\n");
+    ASSERT_EQ(installedCli(L"stop").first, 0u);
+    EXPECT_EQ(status(), "Autostart: off\r\n");
+}
+
+TEST_F(AutostartTest, FindingAnOwnerRunningAtSignInIsNotAFailure) {
+    ASSERT_EQ(installedCli(L"autostart enable").first, 0u);
+    const auto owner = startOwner();
+
+    EXPECT_EQ(signIn()->wait(), 0u);
+    const auto [code, printed] = runCliPrinting(L"", directory / "direct-output.txt", backgroundExecutable);
+
+    EXPECT_EQ(code, 0u);
+    EXPECT_EQ(printed, "");
+    EXPECT_FALSE(owner->hasExited());
+    for (const nlohmann::json& diagnostic : diagnostics()) EXPECT_NE(diagnostic.at("source"), "autostart");
+    EXPECT_EQ(status().find("Latest autostart failure"), std::string::npos);
+    EXPECT_EQ(installedCli(L"stop").first, 0u);
+}
+
+TEST_F(AutostartTest, AFailedStartByCommandIsReportedThereAndIsNotAnAutostartFailure) {
+    const OccupiedEndpoint occupied(channel);
+    const auto [code, printed] = installedCli(L"start --background");
+    EXPECT_EQ(code, 1u) << printed;
+    EXPECT_NE(printed.find("monitoring pipe"), std::string::npos) << printed;
+    EXPECT_EQ(status(), "Autostart: off\r\n");
+}
+
+TEST_F(AutostartTest, StatusFindsAFailureInARotatedLogAndSkipsLinesItCannotRead) {
+    const auto line = [](const char* source, const char* message) {
+        return nlohmann::json{{"utcMs", 1'790'000'000'000}, {"source", source}, {"operation", "start"},
+            {"generation", 0}, {"code", nullptr}, {"message", message}}.dump() + "\n";
+    };
+    std::ofstream(directory / "diagnostics.log.2") << line("autostart", "an old failure") << line("owner", "started");
+    EXPECT_EQ(status(), "Autostart: off\r\n");
+
+    std::ofstream(directory / "diagnostics.log.1") << line("autostart", "the latest failure");
+    std::ofstream(directory / "diagnostics.log") << line("power", "unrelated") << "{\"utcMs\":1\n[]\n{}\n";
+    EXPECT_EQ(status(), "Autostart: off\r\nLatest autostart failure: 2026-09-21T14:13:20.000Z the latest failure\r\n");
+
+    std::ofstream(directory / "diagnostics.log", std::ios::app) << line("owner", "started");
+    EXPECT_EQ(status(), "Autostart: off\r\n");
+}
+
+TEST_F(AutostartTest, StatusStillReportsTheEntryWhenTheDiagnosticLogCannotBeRead) {
+    ASSERT_EQ(installedCli(L"autostart enable").first, 0u);
+    const std::string entry = status();
+    // Windows denies access to a folder opened as a file.
+    std::filesystem::create_directory(directory / "diagnostics.log");
+
+    const auto [code, printed] = installedCli(L"autostart status");
+
+    EXPECT_EQ(code, 1u) << printed;
+    EXPECT_TRUE(printed.starts_with(entry + "Sentinel: Cannot read the diagnostic log")) << printed;
 }
 
 TEST_F(MonitoringTest, StopGivesUpAtItsDeadlineWhetherTheOwnerIsBusyOrNeverAnswers) {

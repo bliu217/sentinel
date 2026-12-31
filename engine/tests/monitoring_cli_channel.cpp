@@ -1,7 +1,6 @@
 #include "channel.h"
 #include "monitoring_cli_gate.h"
-
-#include <windows.h>
+#include "test_environment.h"
 
 namespace {
 
@@ -24,12 +23,7 @@ namespace sentinel::cli {
  * runs, reaches, and stops that test's owner; a test that forgets to never reaches the user's own.
  */
 std::wstring monitoringChannel() {
-    // The first call reports the size the value needs, including its terminator.
-    const DWORD required = GetEnvironmentVariableW(L"SENTINEL_TEST_CHANNEL", nullptr, 0);
-    if (required == 0) return L"sentinel-cli-test-unset";
-    std::wstring channel(required, L'\0');
-    channel.resize(GetEnvironmentVariableW(L"SENTINEL_TEST_CHANNEL", channel.data(), required));
-    return channel;
+    return readTestEnvironment(L"SENTINEL_TEST_CHANNEL").value_or(L"sentinel-cli-test-unset");
 }
 
 }  // namespace sentinel::cli

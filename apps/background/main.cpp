@@ -1,11 +1,15 @@
+#include "background_owner.h"
 #include "channel.h"
+#include "sentinel/monitoring/client.h"
 #include "sentinel/monitoring/owner_host.h"
 #include "sentinel/text_encoding.h"
 
+#include <cstddef>
 #include <cstdlib>
 #include <exception>
 #include <future>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -100,28 +104,39 @@ private:
     std::jthread thread_;
 };
 
-[[nodiscard]] sentinel::MonitoringConfig parseConfig(int argc, wchar_t* argv[]) {
-    if (argc == 1) return {};
-    if (argc != 3 || std::wstring_view(argv[1]) != L"--max-db-size-mib") {
+[[nodiscard]] sentinel::MonitoringConfig parseConfig(std::span<wchar_t* const> options) {
+    if (options.empty()) return {};
+    if (options.size() != 2 || std::wstring_view(options[0]) != L"--max-db-size-mib") {
         throw std::invalid_argument("Usage: sentinel-background [--max-db-size-mib N]");
     }
-    return sentinel::monitoring::configWithDatabaseSizeCap(sentinel::text::toUtf8(argv[2]));
+    return sentinel::monitoring::configWithDatabaseSizeCap(sentinel::text::toUtf8(options[1]));
 }
 
 }  // namespace
 
 /**
- * The monitoring owner without a console, for `sentinel start --background`. It has no window to
- * report to, so a failure to start goes to standard error, which that command reads.
+ * The monitoring owner without a console, for autostart and for `sentinel start --background`. It has
+ * no window to report to, so a failure to start goes to standard error, which that command reads. At
+ * sign-in nobody does: a failure is logged for `sentinel autostart status`, and finding an owner
+ * already running is not one.
  */
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    std::span<wchar_t* const> options(__wargv + 1, static_cast<std::size_t>(__argc - 1));
+    const bool isLaunchedByCli = !options.empty() &&
+        std::wstring_view(options[0]) == sentinel::cli::LAUNCHED_BY_CLI;
+    if (isLaunchedByCli) options = options.subspan(1);
     try {
-        const sentinel::MonitoringConfig config = parseConfig(__argc, __wargv);
+        const sentinel::MonitoringConfig config = parseConfig(options);
         // Reports the stop when it goes, by which time the host has ended the worker and pipe owner.
         const SessionEndHandler session;
         sentinel::monitoring::runOwner(config, sentinel::cli::monitoringChannel(), session.stopRequested());
         return 0;
+    } catch (const sentinel::monitoring::OwnerAlreadyRunningError& error) {
+        if (!isLaunchedByCli) return 0;
+        std::cerr << error.what() << std::endl;
+        return 1;
     } catch (const std::exception& error) {
+        if (!isLaunchedByCli) sentinel::monitoring::recordAutostartFailure(error.what());
         std::cerr << error.what() << std::endl;
         return 1;
     }

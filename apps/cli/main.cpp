@@ -1,3 +1,4 @@
+#include "autostart.h"
 #include "background_owner.h"
 #include "channel.h"
 #include "sentinel/monitoring/client.h"
@@ -10,8 +11,10 @@
 #include <nlohmann/json.hpp>
 
 #include <chrono>
+#include <cstdint>
 #include <iostream>
 #include <filesystem>
+#include <format>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -77,6 +80,9 @@ void printUsage() {
               << "  sentinel start [--background] [--max-db-size-mib N]\n"
               << "  sentinel stop\n"
               << "  sentinel status\n"
+              << "  sentinel autostart enable [--max-db-size-mib N]\n"
+              << "  sentinel autostart disable\n"
+              << "  sentinel autostart status\n"
               << "  sentinel query METHOD [--params JSON]\n"
               << "  sentinel archive create SLUG --name NAME\n"
               << "  sentinel archive add SLUG --from UTC --to UTC [--app EXE]... "
@@ -249,6 +255,87 @@ void printUsage() {
         std::to_string(STOP_WAIT.count()) + " seconds; it was not ended by force");
 }
 
+/** Print UTF-8 text so that a console shows it whatever its code page; redirected output stays UTF-8. */
+void printText(const std::string& text) {
+    std::cout.flush();
+    const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD mode{};
+    if (!GetConsoleMode(output, &mode)) {
+        std::cout << text;
+        return;
+    }
+    const std::wstring wide = sentinel::text::fromUtf8(text);
+    WriteConsoleW(output, wide.data(), static_cast<DWORD>(wide.size()), nullptr, nullptr);
+}
+
+[[nodiscard]] std::string describe(const sentinel::cli::AutostartEntry& entry) {
+    using sentinel::cli::StartupAppsSwitch;
+    std::string text = "Autostart: on";
+    if (!entry.hasExecutable || entry.startupApps == StartupAppsSwitch::Off) {
+        text += ", but monitoring will not start at sign-in";
+    } else if (entry.startupApps == StartupAppsSwitch::Unknown) {
+        text += ", but monitoring may not start at sign-in";
+    }
+    text += "\nCommand: " + sentinel::text::toUtf8(entry.command) + "\nExecutable: ";
+    text += entry.hasExecutable ? "found" : "missing; run `sentinel autostart enable` from Sentinel's current folder";
+    text += "\nStartup apps: ";
+    switch (entry.startupApps) {
+    case StartupAppsSwitch::On: return text + "on\n";
+    case StartupAppsSwitch::Off: return text + "off; turn Sentinel back on in Task Manager\n";
+    default: return text + "unknown; check whether Sentinel is on in Task Manager\n";
+    }
+}
+
+[[nodiscard]] int autostartStatusCommand() {
+    const std::optional<sentinel::cli::AutostartEntry> entry = sentinel::cli::readAutostart();
+    // Printed first, so that a log that cannot be read does not hide it.
+    printText(entry ? describe(*entry) : "Autostart: off\n");
+    if (const std::optional<sentinel::monitoring::Diagnostic> failure = sentinel::monitoring::findAutostartFailure()) {
+        const std::chrono::sys_time<std::chrono::milliseconds> time{std::chrono::milliseconds(failure->utcMs)};
+        printText(std::format("Latest autostart failure: {:%FT%TZ} {}\n", time, failure->message));
+    }
+    return 0;
+}
+
+[[nodiscard]] int autostartEnableCommand(int argc, char* argv[]) {
+    std::optional<std::uint64_t> databaseSizeCap;
+    if (argc == 5 && std::string_view(argv[3]) == "--max-db-size-mib") {
+        databaseSizeCap = sentinel::monitoring::configWithDatabaseSizeCap(argv[4]).maxDatabaseSizeMiB;
+    } else if (argc != 3) {
+        printUsage(); return 1;
+    }
+    const sentinel::cli::AutostartEntry entry = sentinel::cli::enableAutostart(databaseSizeCap);
+    switch (entry.startupApps) {
+    case sentinel::cli::StartupAppsSwitch::On:
+        std::cout << "Autostart is on: monitoring will start at each sign-in\n";
+        break;
+    case sentinel::cli::StartupAppsSwitch::Off:
+        std::cout << "Autostart is registered, but Windows will not run it: Sentinel is off in Startup apps. "
+                     "Only you can change that; turn it back on in Task Manager\n";
+        break;
+    case sentinel::cli::StartupAppsSwitch::Unknown:
+        std::cout << "Autostart is registered, but Windows may not run it: Sentinel cannot tell whether it is on; "
+                     "check Startup apps in Task Manager\n";
+        break;
+    }
+    std::cout << "This command did not start monitoring now; `sentinel start --background` does\n";
+    return 0;
+}
+
+/** Manage the sign-in entry; no action starts or stops an owner now. */
+[[nodiscard]] int autostartCommand(int argc, char* argv[]) {
+    const std::string_view action = argc >= 3 ? argv[2] : "";
+    if (action == "enable") return autostartEnableCommand(argc, argv);
+    if (action == "status" && argc == 3) return autostartStatusCommand();
+    if (action == "disable" && argc == 3) {
+        sentinel::cli::disableAutostart();
+        std::cout << "Autostart is off: monitoring will not start at sign-in. An owner that is running keeps running\n";
+        return 0;
+    }
+    printUsage();
+    return 1;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -261,6 +348,9 @@ int main(int argc, char* argv[]) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "status") {
             return queryCommand("status", nlohmann::json::object());
+        }
+        if (argc >= 2 && std::string_view(argv[1]) == "autostart") {
+            return autostartCommand(argc, argv);
         }
         if (argc >= 2 && std::string_view(argv[1]) == "query") {
             return queryCommand(argc, argv);

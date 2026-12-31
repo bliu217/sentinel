@@ -1,0 +1,121 @@
+#include "autostart.h"
+
+#include "autostart_location.h"
+#include "background_owner.h"
+
+#include <array>
+#include <cstddef>
+#include <filesystem>
+#include <memory>
+#include <stdexcept>
+#include <system_error>
+
+#include <windows.h>
+#include <shellapi.h>
+
+namespace sentinel::cli {
+namespace {
+
+constexpr const wchar_t* VALUE_NAME = L"Sentinel";
+// The longest command line Windows documents for a `Run` value.
+constexpr std::size_t MAX_COMMAND_CHARACTERS = 260;
+
+struct LocalMemoryFreer {
+    void operator()(void* memory) const noexcept { LocalFree(memory); }
+};
+
+void requireSuccess(LSTATUS result, const std::string& action) {
+    if (result != ERROR_SUCCESS) {
+        throw std::runtime_error(action + ": " + std::system_category().message(static_cast<int>(result)));
+    }
+}
+
+[[nodiscard]] std::wstring runKey() { return autostartRegistryKey() + L"\\Run"; }
+
+/** The registered command, or nothing when there is no entry. */
+[[nodiscard]] std::optional<std::wstring> readCommand() {
+    const std::wstring key = runKey();
+    while (true) {
+        DWORD bytes{};
+        LSTATUS result = RegGetValueW(HKEY_CURRENT_USER, key.c_str(), VALUE_NAME, RRF_RT_REG_SZ, nullptr,
+            nullptr, &bytes);
+        std::wstring command(bytes / sizeof(wchar_t) + 1, L'\0');
+        if (result == ERROR_SUCCESS) {
+            bytes = static_cast<DWORD>(command.size() * sizeof(wchar_t));
+            result = RegGetValueW(HKEY_CURRENT_USER, key.c_str(), VALUE_NAME, RRF_RT_REG_SZ, nullptr,
+                command.data(), &bytes);
+        }
+        if (result == ERROR_FILE_NOT_FOUND) return std::nullopt;
+        // Replaced by a longer one in between.
+        if (result == ERROR_MORE_DATA) continue;
+        requireSuccess(result, "Cannot read the autostart entry");
+        command.resize(command.find(L'\0'));
+        return command;
+    }
+}
+
+[[nodiscard]] bool hasExecutable(const std::wstring& command) {
+    // Of an empty command line Windows makes the path of the calling program.
+    if (command.empty()) return false;
+    int count{};
+    const std::unique_ptr<wchar_t*, LocalMemoryFreer> arguments(CommandLineToArgvW(command.c_str(), &count));
+    if (!arguments) return false;
+    std::error_code ignored;
+    return std::filesystem::is_regular_file(*arguments, ignored);
+}
+
+/**
+ * Windows keeps no value until the user first turns the entry off. The value is 12 bytes: a state whose
+ * lowest bit means off, and when it was turned off. States beyond those seen are not guessed at.
+ */
+[[nodiscard]] StartupAppsSwitch readStartupAppsSwitch() {
+    const std::wstring key = autostartRegistryKey() + L"\\Explorer\\StartupApproved\\Run";
+    std::array<DWORD, 3> value{};
+    DWORD bytes = sizeof(value);
+    const LSTATUS result = RegGetValueW(HKEY_CURRENT_USER, key.c_str(), VALUE_NAME, RRF_RT_REG_BINARY, nullptr,
+        value.data(), &bytes);
+    if (result == ERROR_FILE_NOT_FOUND) return StartupAppsSwitch::On;
+    if (result != ERROR_SUCCESS || bytes != sizeof(value)) return StartupAppsSwitch::Unknown;
+    switch (value[0]) {
+    case 2:
+    case 6:
+        return StartupAppsSwitch::On;
+    case 3:
+    case 7:
+        return StartupAppsSwitch::Off;
+    default:
+        return StartupAppsSwitch::Unknown;
+    }
+}
+
+}  // namespace
+
+AutostartEntry enableAutostart(std::optional<std::uint64_t> maxDatabaseSizeMiB) {
+    const std::filesystem::path executable = backgroundExecutable();
+    if (!std::filesystem::is_regular_file(executable)) throw std::runtime_error(MISSING_BACKGROUND_EXECUTABLE);
+    std::wstring command = L"\"" + executable.wstring() + L"\"";
+    if (maxDatabaseSizeMiB) command += L" --max-db-size-mib " + std::to_wstring(*maxDatabaseSizeMiB);
+    if (command.size() > MAX_COMMAND_CHARACTERS) {
+        throw std::runtime_error("The autostart command would be " + std::to_string(command.size()) +
+            " characters, but Windows allows " + std::to_string(MAX_COMMAND_CHARACTERS) +
+            "; move Sentinel to a folder with a shorter path");
+    }
+    requireSuccess(RegSetKeyValueW(HKEY_CURRENT_USER, runKey().c_str(), VALUE_NAME, REG_SZ, command.c_str(),
+        static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))), "Cannot write the autostart entry");
+    return {.command = std::move(command), .hasExecutable = true, .startupApps = readStartupAppsSwitch()};
+}
+
+void disableAutostart() {
+    const LSTATUS result = RegDeleteKeyValueW(HKEY_CURRENT_USER, runKey().c_str(), VALUE_NAME);
+    if (result != ERROR_FILE_NOT_FOUND) requireSuccess(result, "Cannot remove the autostart entry");
+}
+
+std::optional<AutostartEntry> readAutostart() {
+    std::optional<std::wstring> command = readCommand();
+    if (!command) return std::nullopt;
+    const bool isExecutablePresent = hasExecutable(*command);
+    return AutostartEntry{.command = std::move(*command), .hasExecutable = isExecutablePresent,
+        .startupApps = readStartupAppsSwitch()};
+}
+
+}  // namespace sentinel::cli
