@@ -265,6 +265,7 @@ TEST(ProcessCollector, OnlyTheFirstSuccessfulReadIsABaseline) {
     EXPECT_TRUE(second.report.hasCpuBaseline);
 }
 
+// .github/ci/Invoke-TestSuite.ps1 requires this test by name.
 TEST(ProcessCollector, ReadsSubstantiallyAllRunningProcessesWithoutElevation) {
     if (isElevated()) GTEST_SKIP() << "Coverage without elevation needs a non-elevated test run";
     std::vector<DWORD> processIds(4096);
@@ -282,6 +283,7 @@ TEST(ProcessCollector, ReadsSubstantiallyAllRunningProcessesWithoutElevation) {
     EXPECT_NEAR(static_cast<double>(result.report.read), runningExceptIdle, runningExceptIdle * 0.05);
 }
 
+// .github/ci/Invoke-TestSuite.ps1 allows this test to skip, by its name and the text of its first skip.
 TEST(ProcessCollector, ReportsTheWslHostAsTheWslGroupWhenItRuns) {
     bool wslHostRunning = false;
     const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
