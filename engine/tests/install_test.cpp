@@ -1,4 +1,5 @@
 #include "sentinel/monitoring/client.h"
+#include "sentinel/text_encoding.h"
 #include "current_user_sid.h"
 
 #include <gtest/gtest.h>
@@ -33,6 +34,7 @@ struct LocalFreer {
 };
 
 const std::filesystem::path BUILD_DIRECTORY(SENTINEL_BUILD_DIRECTORY);
+const std::filesystem::path TEST_CLI = BUILD_DIRECTORY / "sentinel_test_cli.exe";
 
 [[nodiscard]] std::wstring quote(const std::filesystem::path& path) { return L"\"" + path.wstring() + L"\""; }
 
@@ -184,14 +186,20 @@ protected:
         return result;
     }
     /**
-     * Install this build as `cmake --install` does, which runs the same script but takes no `-D`. Only the
-     * CLI that says whether an owner is running is substituted. Without `target` the default folder is used.
+     * Install this build with `cmake --install`, run in `directory`. The command is given a build directory
+     * of this test's own, which runs this build's rules after substituting only `cli`, the CLI that says
+     * whether an owner is running. Without `target` the default folder is used.
      */
-    [[nodiscard]] Result install(const std::optional<std::filesystem::path>& target) const {
-        return cmake((target ? L"-DCMAKE_INSTALL_PREFIX=" + quote(*target) + L" " : std::wstring()) +
-            L"-DCMAKE_INSTALL_CONFIG_NAME=" SENTINEL_CONFIGURATION
-            L" -DSENTINEL_INSTALL_CLI=" + quote(BUILD_DIRECTORY / "sentinel_test_cli.exe") +
-            L" -P " + quote(BUILD_DIRECTORY / "cmake_install.cmake"));
+    [[nodiscard]] Result install(const std::optional<std::filesystem::path>& target,
+        const std::filesystem::path& cli = TEST_CLI) const {
+        const std::filesystem::path rules = directory / "rules";
+        const auto bracketed = [](const std::filesystem::path& path) {
+            return "[[" + sentinel::text::toUtf8(path.generic_wstring()) + "]]";
+        };
+        writeFile(rules / "cmake_install.cmake", "set(SENTINEL_INSTALL_CLI " + bracketed(cli) + ")\n"
+            "include(" + bracketed(BUILD_DIRECTORY / "cmake_install.cmake") + ")\n");
+        return cmake(L"--install " + quote(rules) + L" --config " SENTINEL_CONFIGURATION +
+            (target ? L" --prefix " + quote(*target) : std::wstring()));
     }
     /** Every file and folder below `root`, by relative path. */
     [[nodiscard]] static std::vector<std::wstring> listTree(const std::filesystem::path& root) {
