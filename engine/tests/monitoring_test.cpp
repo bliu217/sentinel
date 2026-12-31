@@ -5007,6 +5007,18 @@ TEST_F(AutostartTest, StatusFindsAFailureInARotatedLogAndSkipsLinesItCannotRead)
     EXPECT_EQ(status(), "Autostart: off\r\n");
 }
 
+TEST_F(AutostartTest, StatusStillReportsTheEntryWhenTheDiagnosticLogCannotBeRead) {
+    ASSERT_EQ(installedCli(L"autostart enable").first, 0u);
+    const std::string entry = status();
+    // Windows denies access to a folder opened as a file.
+    std::filesystem::create_directory(directory / "diagnostics.log");
+
+    const auto [code, printed] = installedCli(L"autostart status");
+
+    EXPECT_EQ(code, 1u) << printed;
+    EXPECT_TRUE(printed.starts_with(entry + "Sentinel: Cannot read the diagnostic log")) << printed;
+}
+
 TEST_F(MonitoringTest, StopGivesUpAtItsDeadlineWhetherTheOwnerIsBusyOrNeverAnswers) {
     const std::wstring name = pipeName(channel);
     const HANDLE pipe = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1,

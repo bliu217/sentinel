@@ -288,12 +288,12 @@ void printText(const std::string& text) {
 
 [[nodiscard]] int autostartStatusCommand() {
     const std::optional<sentinel::cli::AutostartEntry> entry = sentinel::cli::readAutostart();
-    std::string text = entry ? describe(*entry) : "Autostart: off\n";
+    // Printed first, so that a log that cannot be read does not hide it.
+    printText(entry ? describe(*entry) : "Autostart: off\n");
     if (const std::optional<sentinel::monitoring::Diagnostic> failure = sentinel::monitoring::findAutostartFailure()) {
         const std::chrono::sys_time<std::chrono::milliseconds> time{std::chrono::milliseconds(failure->utcMs)};
-        text += std::format("Latest autostart failure: {:%FT%TZ} {}\n", time, failure->message);
+        printText(std::format("Latest autostart failure: {:%FT%TZ} {}\n", time, failure->message));
     }
-    printText(text);
     return 0;
 }
 
