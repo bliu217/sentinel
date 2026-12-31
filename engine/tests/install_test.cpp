@@ -8,8 +8,11 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -201,6 +204,39 @@ protected:
         return cmake(L"--install " + quote(rules) + L" --config " SENTINEL_CONFIGURATION +
             (target ? L" --prefix " + quote(*target) : std::wstring()));
     }
+    /**
+     * Install into `prefix`, and let `event` happen once the check numbered `check` has found no owner but
+     * before the install goes on. The test CLI still answers every check.
+     */
+    [[nodiscard]] Result installWhile(int check, const std::function<void()>& event) const {
+        // It leaves a file for each check it has answered, then waits up to about 20 seconds for the event.
+        const std::filesystem::path stage = directory / "stage";
+        std::filesystem::remove_all(stage);
+        writeFile(stage / "status.cmd",
+            "@echo off\r\n"
+            "\"%SENTINEL_TEST_CLI%\" %*\r\n"
+            "set code=%errorlevel%\r\n"
+            "set check=1\r\n"
+            ":count\r\n"
+            "if exist \"%~dp0answered-%check%\" set /a check+=1 & goto count\r\n"
+            "echo.>\"%~dp0answered-%check%\"\r\n"
+            "if not %check%==" + std::to_string(check) + " exit /b %code%\r\n"
+            "for /l %%i in (1,1,20) do if not exist \"%~dp0happened\" waitfor /t 1 SentinelInstallTest >nul 2>nul\r\n"
+            "exit /b %code%\r\n");
+        const EnvironmentVariable cli(L"SENTINEL_TEST_CLI", TEST_CLI.wstring());
+        std::future<Result> installing =
+            std::async(std::launch::async, [&] { return install(prefix, stage / "status.cmd"); });
+        const std::filesystem::path answered = stage / ("answered-" + std::to_string(check));
+        while (!std::filesystem::exists(answered)) {
+            if (installing.wait_for(std::chrono::milliseconds(20)) == std::future_status::ready) {
+                ADD_FAILURE() << "The install ended before check " << check;
+                return installing.get();
+            }
+        }
+        event();
+        writeFile(stage / "happened", "");
+        return installing.get();
+    }
     /** Every file and folder below `root`, by relative path. */
     [[nodiscard]] static std::vector<std::wstring> listTree(const std::filesystem::path& root) {
         std::vector<std::wstring> found;
@@ -250,6 +286,55 @@ TEST_F(InstallTest, WhileAnOwnerIsRunningItChangesNothingAndNamesSentinelStop) {
     const std::vector<std::wstring> before = listTree(prefix);
 
     const Result upgrade = install(prefix);
+
+    EXPECT_NE(upgrade.code, 0u) << upgrade.printed;
+    EXPECT_NE(upgrade.printed.find("sentinel stop"), std::string::npos) << upgrade.printed;
+    EXPECT_EQ(listTree(prefix), before);
+    for (const wchar_t* name : EXECUTABLES) EXPECT_TRUE(readFile(prefix / name) == "earlier version");
+}
+
+TEST_F(InstallTest, OwnerThatStartsWhileItCopiesIsRefusedBeforeAnythingIsReplaced) {
+    std::optional<MonitoringOwner> owner;
+    const auto startOwner = [&] { owner.emplace([] { return MonitoringStatus{}; }, channel); };
+
+    const Result fresh = installWhile(1, startOwner);
+
+    EXPECT_NE(fresh.code, 0u) << fresh.printed;
+    EXPECT_NE(fresh.printed.find("sentinel stop"), std::string::npos) << fresh.printed;
+    EXPECT_FALSE(std::filesystem::exists(prefix.parent_path()));
+
+    owner.reset();
+    for (const wchar_t* name : EXECUTABLES) writeFile(prefix / name, "earlier version");
+    const std::vector<std::wstring> before = listTree(prefix);
+    // Held without permission to rename it, so trying to replace anything would fail for that reason instead.
+    const Handle held(CreateFileW((prefix / "sentinel.exe").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, 0, nullptr));
+    ASSERT_NE(held.get(), INVALID_HANDLE_VALUE);
+
+    const Result upgrade = installWhile(1, startOwner);
+
+    EXPECT_NE(upgrade.code, 0u) << upgrade.printed;
+    EXPECT_NE(upgrade.printed.find("sentinel stop"), std::string::npos) << upgrade.printed;
+    EXPECT_EQ(listTree(prefix), before);
+    for (const wchar_t* name : EXECUTABLES) EXPECT_TRUE(readFile(prefix / name) == "earlier version");
+}
+
+TEST_F(InstallTest, OwnerThatStartsWhileItReplacesIsRefusedAndEverythingIsPutBack) {
+    std::optional<MonitoringOwner> owner;
+    const auto startOwner = [&] { owner.emplace([] { return MonitoringStatus{}; }, channel); };
+
+    const Result fresh = installWhile(2, startOwner);
+
+    EXPECT_NE(fresh.code, 0u) << fresh.printed;
+    EXPECT_NE(fresh.printed.find("sentinel stop"), std::string::npos) << fresh.printed;
+    EXPECT_FALSE(std::filesystem::exists(prefix.parent_path()));
+
+    owner.reset();
+    for (const wchar_t* name : EXECUTABLES) writeFile(prefix / name, "earlier version");
+    writeFile(prefix / "sentinel-mcp.exe.old-20260101T000000Z", "even earlier version");
+    const std::vector<std::wstring> before = listTree(prefix);
+
+    const Result upgrade = installWhile(2, startOwner);
 
     EXPECT_NE(upgrade.code, 0u) << upgrade.printed;
     EXPECT_NE(upgrade.printed.find("sentinel stop"), std::string::npos) << upgrade.printed;

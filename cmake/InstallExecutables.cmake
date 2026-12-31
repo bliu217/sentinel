@@ -14,29 +14,55 @@ if(CMAKE_INSTALL_PREFIX STREQUAL default_prefix)
     file(TO_CMAKE_PATH "$ENV{LOCALAPPDATA}/Programs/Sentinel" CMAKE_INSTALL_PREFIX)
 endif()
 
-# Refuse unless the CLI says that no owner is running: any other failure may hide one.
-execute_process(COMMAND "${SENTINEL_INSTALL_CLI}" status
-    RESULT_VARIABLE result OUTPUT_QUIET ERROR_VARIABLE reason TIMEOUT 30)
-if(result STREQUAL "0" OR result STREQUAL "2")
-    message(FATAL_ERROR " The Sentinel monitoring owner is running, so nothing was installed in\n"
-        "   ${CMAKE_INSTALL_PREFIX}\n"
-        " Stop it with `sentinel stop`, then install again.")
-elseif(NOT result STREQUAL "1" OR NOT reason MATCHES "Sentinel monitoring owner is unreachable")
-    string(STRIP "${reason}" reason)
-    message(FATAL_ERROR " Cannot tell whether a Sentinel monitoring owner is running, so nothing was installed in\n"
-        "   ${CMAKE_INSTALL_PREFIX}\n"
-        " Run `sentinel stop`, then install again.\n"
-        " `sentinel status` ended with ${result}: ${reason}")
+# Set `refusal` to why the install must not go on, or to nothing if the CLI says that no owner is running.
+# Any other failure of the CLI may hide one.
+function(check_for_owner refusal)
+    execute_process(COMMAND "${SENTINEL_INSTALL_CLI}" status
+        RESULT_VARIABLE result OUTPUT_QUIET ERROR_VARIABLE reason TIMEOUT 30)
+    set(text "")
+    if(result STREQUAL "0" OR result STREQUAL "2")
+        string(CONCAT text "The Sentinel monitoring owner is running, so nothing was installed in\n"
+            "   ${CMAKE_INSTALL_PREFIX}\n"
+            " Stop it with `sentinel stop`, then install again.")
+    elseif(NOT result STREQUAL "1" OR NOT reason MATCHES "Sentinel monitoring owner is unreachable")
+        string(STRIP "${reason}" reason)
+        string(CONCAT text "Cannot tell whether a Sentinel monitoring owner is running, so nothing was installed in\n"
+            "   ${CMAKE_INSTALL_PREFIX}\n"
+            " Run `sentinel stop`, then install again.\n"
+            " `sentinel status` ended with ${result}: ${reason}")
+    endif()
+    set(${refusal} "${text}" PARENT_SCOPE)
+endfunction()
+
+check_for_owner(refusal)
+if(NOT refusal STREQUAL "")
+    message(FATAL_ERROR " ${refusal}")
 endif()
 
-string(TIMESTAMP now "%Y%m%dT%H%M%SZ" UTC)
-set(copies "")    # The new executables, copied beside the ones they will replace.
-set(replaced "")  # The names already replaced, or being replaced.
+# In a GLOB, `[` would start a set of characters.
+function(escape_glob result path)
+    string(REPLACE "[" "[[]" escaped "${path}")
+    set(${result} "${escaped}" PARENT_SCOPE)
+endfunction()
 
-# Put back every executable replaced so far and remove the copies, then fail.
+string(TIMESTAMP now "%Y%m%dT%H%M%SZ" UTC)
+set(copied_names "")    # The names whose new executable was copied beside the one it will replace.
+set(replaced_names "")  # The names already replaced, or being replaced.
+
+# The nearest folder that is there already. A failed install removes the ones it created below it.
+set(existing_folder "${CMAKE_INSTALL_PREFIX}")
+while(NOT EXISTS "${existing_folder}")
+    cmake_path(GET existing_folder PARENT_PATH parent)
+    if(parent STREQUAL existing_folder)
+        break()  # A drive that is not there.
+    endif()
+    set(existing_folder "${parent}")
+endwhile()
+
+# Put back every executable replaced so far, and remove the copies and the folders created, then fail.
 function(undo_and_fail reason)
     set(lost "")
-    foreach(name IN LISTS replaced)
+    foreach(name IN LISTS replaced_names)
         if(DEFINED old_${name})
             file(RENAME "${old_${name}}" "${CMAKE_INSTALL_PREFIX}/${name}" RESULT error)
             if(NOT error STREQUAL "0")
@@ -46,9 +72,19 @@ function(undo_and_fail reason)
             file(REMOVE "${CMAKE_INSTALL_PREFIX}/${name}")
         endif()
     endforeach()
-    foreach(name IN LISTS copies)
+    foreach(name IN LISTS copied_names)
         file(REMOVE "${CMAKE_INSTALL_PREFIX}/${name}.new-${now}")
     endforeach()
+    set(folder "${CMAKE_INSTALL_PREFIX}")
+    while(NOT folder STREQUAL existing_folder)
+        escape_glob(pattern "${folder}")
+        file(GLOB contents "${pattern}/*")
+        if(NOT contents STREQUAL "")
+            break()
+        endif()
+        file(REMOVE_RECURSE "${folder}")
+        cmake_path(GET folder PARENT_PATH folder)
+    endwhile()
     if(lost STREQUAL "")
         set(lost "\n Any earlier executables are still in place.")
     endif()
@@ -59,15 +95,20 @@ endfunction()
 file(MAKE_DIRECTORY "${CMAKE_INSTALL_PREFIX}")
 foreach(executable IN LISTS executables)
     get_filename_component(name "${executable}" NAME)
-    list(APPEND copies "${name}")
+    list(APPEND copied_names "${name}")
     file(COPY_FILE "${executable}" "${CMAKE_INSTALL_PREFIX}/${name}.new-${now}" RESULT error)
     if(NOT error STREQUAL "0")
         undo_and_fail("Cannot copy ${executable} to ${CMAKE_INSTALL_PREFIX}: ${error}")
     endif()
 endforeach()
 
+check_for_owner(refusal)
+if(NOT refusal STREQUAL "")
+    undo_and_fail("${refusal}")
+endif()
+
 # Windows lets a running program be renamed but not overwritten, so each earlier executable steps aside.
-foreach(name IN LISTS copies)
+foreach(name IN LISTS copied_names)
     set(installed "${CMAKE_INSTALL_PREFIX}/${name}")
     if(EXISTS "${installed}")
         set(old "${installed}.old-${now}")
@@ -82,19 +123,27 @@ foreach(name IN LISTS copies)
         endif()
         set(old_${name} "${old}")
     endif()
-    list(APPEND replaced "${name}")
+    list(APPEND replaced_names "${name}")
     file(RENAME "${installed}.new-${now}" "${installed}" RESULT error)
     if(NOT error STREQUAL "0")
         undo_and_fail("Cannot replace ${installed}: ${error}")
     endif()
-    message(STATUS "Installed: ${installed}")
+endforeach()
+
+# An owner that started since the check above may run from an executable that was renamed.
+check_for_owner(refusal)
+if(NOT refusal STREQUAL "")
+    undo_and_fail("${refusal}")
+endif()
+foreach(name IN LISTS copied_names)
+    message(STATUS "Installed: ${CMAKE_INSTALL_PREFIX}/${name}")
 endforeach()
 
 # Delete every old copy that no process runs from any more, including those just renamed, and any new
-# copy that an interrupted install left. In a GLOB, `[` would start a set of characters.
-string(REPLACE "[" "[[]" folder "${CMAKE_INSTALL_PREFIX}")
-foreach(name IN LISTS copies)
-    file(GLOB leftovers RELATIVE "${CMAKE_INSTALL_PREFIX}" "${folder}/${name}.old-*" "${folder}/${name}.new-*")
+# copy that an interrupted install left.
+escape_glob(pattern "${CMAKE_INSTALL_PREFIX}")
+foreach(name IN LISTS copied_names)
+    file(GLOB leftovers RELATIVE "${CMAKE_INSTALL_PREFIX}" "${pattern}/${name}.old-*" "${pattern}/${name}.new-*")
     foreach(leftover IN LISTS leftovers)
         file(REMOVE "${CMAKE_INSTALL_PREFIX}/${leftover}")
         if(EXISTS "${CMAKE_INSTALL_PREFIX}/${leftover}")
