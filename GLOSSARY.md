@@ -38,6 +38,10 @@ _Avoid_: sample row, snapshot (when meaning the saved record)
 The processes that share one application identity, such as all Cursor processes or the WSL virtual machine host, reported together. Its CPU covers only the members that had a measurement on that **Sampling pass**, and states how many members that was.
 _Avoid_: application, app (in telemetry), process family
 
+**Tracked process group**:
+A **Process group** the user chose to have saved on every **Tick** from then on, however quiet it is. Any other group is saved only on ticks where it was among the busiest.
+_Avoid_: pinned group, watched process
+
 ## Anomalies
 
 **Anomaly episode**:
@@ -47,3 +51,9 @@ _Avoid_: incident, spike, alert
 **Sampling delay**:
 An anomaly in which consecutive **Sampling passes** on an awake machine were further apart than intended, indicating that the machine or Sentinel was running late.
 _Avoid_: collection lag, sampling lag
+
+## Investigations
+
+**Investigation**:
+A named, permanent collection of evidence that the user chose to copy out of Sentinel's history, for looking into one problem. It outlives the history it was copied from, and later changes to that history never alter it.
+_Avoid_: archive, project, saved group
