@@ -53,6 +53,34 @@ build\sentinel_tests.exe
 
 Disable tests at configure time with `-DSENTINEL_BUILD_TESTS=OFF`.
 
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every pull request and on pushes to `main`, on a GitHub-hosted Windows Server
+runner. It builds the development preset and runs every CTest test, including the install and MCP adapter tests.
+
+- Hosted runners are elevated, and the process-coverage test skips when elevated. So
+  `.github/ci/Invoke-AsStandardUser.ps1` runs the suite as a standard user that it creates on the runner. It refuses
+  to run anywhere else.
+- `.github/ci/Invoke-TestSuite.ps1` fails the check unless every test ran and passed. The one allowed skip is the live
+  WSL host test, and only because WSL is not running. The run's log shows the output of each failed test and the
+  reason for each refused skip.
+- `.github/ci/Invoke-TestSuite.Tests.ps1` checks that script against small CTest projects of its own. It needs only
+  `ctest` on `PATH`, and also runs locally:
+  `powershell -ExecutionPolicy Bypass -File .github\ci\Invoke-TestSuite.Tests.ps1`.
+- `.github/ci/Test-ProductionOwner.ps1` starts the real `sentinel.exe` owner on the production channel, reads its
+  status, and stops it. It is not a CTest test, because locally it would reach your own monitoring owner. It refuses
+  to run as any account but the one CI creates.
+
+These stay manual:
+
+| Check | Why |
+| --- | --- |
+| Real sign-in and sign-out | A job has no interactive sign-in of its own to end and repeat, and the runner is Windows Server rather than Windows 11 |
+| Restart and shutdown | Either ends the runner, and the job with it |
+| Sleep | Hosted runners cannot sleep and resume |
+| The Startup apps switch | It is set by hand in Windows 11 Settings or Task Manager, which store its state in their own way |
+| The live WSL host test | WSL does not run on the runner. The test runs locally, in a non-elevated suite, while WSL is running |
+
 ## Cases (`cpu_math_test.cpp`)
 
 - **FILETIME:** high/low `DWORD`s combine as `(high << 32) | low`.

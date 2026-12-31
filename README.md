@@ -74,6 +74,7 @@ When the owner was also recovering when the machine slept, that one gap is `Susp
 - `integrations/mcp/`: the `sentinel-mcp` MCP adapter (the `sentinel_mcp` server library and a thin
   `main`) and its tests.
 - `cmake/`: the default install folder and the script that `cmake --install` runs.
+- `.github/`: the check that builds Sentinel and runs the tests on every pull request.
 - `docs/`: architecture decisions (`docs/adr/`), specs, and agent guidance.
 
 The root CMake project coordinates the engine, the CLI, and the MCP adapter. The engine builds as
