@@ -4847,35 +4847,52 @@ TEST_F(AutostartTest, StatusReportsAnEntryWithNoCommand) {
 }
 
 TEST_F(AutostartTest, StatusAndEnableSayWhenStartupAppsHasTheEntryOffAndNeverChangeThatSwitch) {
+    // As Task Manager stores an entry turned off, with the time it was. The first is from Windows 10.0.26300.
+    const std::vector<std::vector<BYTE>> offValues{{1, 0, 0, 0, 0x69, 0xC6, 0xED, 0x00, 0x64, 0x99, 0xDD, 0x01},
+        {3, 0, 0, 0, 0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0x01},
+        {7, 0, 0, 0, 0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0x01}};
+    for (const std::vector<BYTE>& off : offValues) {
+        SCOPED_TRACE("state " + std::to_string(off[0]));
+        ASSERT_EQ(installedCli(L"autostart enable").first, 0u);
+        setStartupAppsSwitch(off);
+
+        const std::string printed = status();
+        EXPECT_NE(printed.find("Autostart: on, but monitoring will not start at sign-in"), std::string::npos) << printed;
+        EXPECT_NE(printed.find("Startup apps: off"), std::string::npos) << printed;
+        EXPECT_NE(printed.find("Task Manager"), std::string::npos) << printed;
+
+        const auto [code, enabled] = installedCli(L"autostart enable --max-db-size-mib 64");
+        EXPECT_EQ(code, 0u) << enabled;
+        EXPECT_EQ(registeredCommand(), quote(backgroundExecutable) + L" --max-db-size-mib 64");
+        EXPECT_NE(enabled.find("turn it back on in Task Manager"), std::string::npos) << enabled;
+        EXPECT_EQ(enabled.find("Autostart is on"), std::string::npos) << enabled;
+
+        EXPECT_EQ(installedCli(L"autostart disable").first, 0u);
+        EXPECT_EQ(startupAppsSwitch(), off);
+    }
+}
+
+TEST_F(AutostartTest, StatusAndEnableSayWhenStartupAppsHasTheEntryBackOnAndNeverChangeThatSwitch) {
     ASSERT_EQ(installedCli(L"autostart enable").first, 0u);
-    // As Task Manager stores an entry turned off, with the time it was.
-    const std::vector<BYTE> off{3, 0, 0, 0, 0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0x01};
-    setStartupAppsSwitch(off);
+    // As Windows stores an entry turned back on. State 0 is from Windows 10.0.26300.
+    for (const BYTE state : {BYTE{0}, BYTE{2}, BYTE{6}}) {
+        SCOPED_TRACE("state " + std::to_string(state));
+        const std::vector<BYTE> on{state, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        setStartupAppsSwitch(on);
 
-    const std::string printed = status();
-    EXPECT_NE(printed.find("Autostart: on, but monitoring will not start at sign-in"), std::string::npos) << printed;
-    EXPECT_NE(printed.find("Startup apps: off"), std::string::npos) << printed;
-    EXPECT_NE(printed.find("Task Manager"), std::string::npos) << printed;
+        const std::string printed = status();
+        EXPECT_NE(printed.find("Autostart: on\r\n"), std::string::npos) << printed;
+        EXPECT_NE(printed.find("Startup apps: on"), std::string::npos) << printed;
 
-    const auto [code, enabled] = installedCli(L"autostart enable --max-db-size-mib 64");
-    EXPECT_EQ(code, 0u) << enabled;
-    EXPECT_EQ(registeredCommand(), quote(backgroundExecutable) + L" --max-db-size-mib 64");
-    EXPECT_NE(enabled.find("turn it back on in Task Manager"), std::string::npos) << enabled;
-    EXPECT_EQ(enabled.find("Autostart is on"), std::string::npos) << enabled;
-
-    EXPECT_EQ(installedCli(L"autostart disable").first, 0u);
-    EXPECT_EQ(startupAppsSwitch(), off);
+        const auto [code, enabled] = installedCli(L"autostart enable");
+        EXPECT_EQ(code, 0u) << enabled;
+        EXPECT_NE(enabled.find("Autostart is on"), std::string::npos) << enabled;
+        EXPECT_EQ(startupAppsSwitch(), on);
+    }
 }
 
 TEST_F(AutostartTest, StatusReportsAStartupAppsValueItDoesNotRecogniseAsUnknown) {
     ASSERT_EQ(installedCli(L"autostart enable").first, 0u);
-    // As Windows stores an entry turned back on.
-    for (const BYTE state : {BYTE{2}, BYTE{6}}) {
-        setStartupAppsSwitch({state, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
-        const std::string printed = status();
-        EXPECT_NE(printed.find("Startup apps: on"), std::string::npos) << printed;
-    }
-
     const std::vector<std::vector<BYTE>> unknowns{{}, {3}, {8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
         {3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, {2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}};
     for (const std::vector<BYTE>& value : unknowns) {
