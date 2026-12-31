@@ -122,8 +122,9 @@ private:
  */
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     std::span<wchar_t* const> options(__wargv + 1, static_cast<std::size_t>(__argc - 1));
-    const bool isAutostart = options.empty() || std::wstring_view(options[0]) != sentinel::cli::LAUNCHED_BY_CLI;
-    if (!isAutostart) options = options.subspan(1);
+    const bool isLaunchedByCli = !options.empty() &&
+        std::wstring_view(options[0]) == sentinel::cli::LAUNCHED_BY_CLI;
+    if (isLaunchedByCli) options = options.subspan(1);
     try {
         const sentinel::MonitoringConfig config = parseConfig(options);
         // Reports the stop when it goes, by which time the host has ended the worker and pipe owner.
@@ -131,11 +132,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         sentinel::monitoring::runOwner(config, sentinel::cli::monitoringChannel(), session.stopRequested());
         return 0;
     } catch (const sentinel::monitoring::OwnerAlreadyRunningError& error) {
-        if (isAutostart) return 0;
+        if (!isLaunchedByCli) return 0;
         std::cerr << error.what() << std::endl;
         return 1;
     } catch (const std::exception& error) {
-        if (isAutostart) sentinel::monitoring::recordAutostartFailure(error.what());
+        if (!isLaunchedByCli) sentinel::monitoring::recordAutostartFailure(error.what());
         std::cerr << error.what() << std::endl;
         return 1;
     }
