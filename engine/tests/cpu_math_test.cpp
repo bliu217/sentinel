@@ -50,4 +50,4 @@ TEST(CpuUsagePercent, IdleExceedingTotalClampsToZero) {
     EXPECT_DOUBLE_EQ(cpuUsagePercent(previous, current), 0.0);
 }
 
-this does not compile
+TEST(TemporaryProof, Fails) { EXPECT_EQ(1 + 1, 3) << "output of the failed test"; }
