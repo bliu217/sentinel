@@ -2,7 +2,7 @@
 
 Sentinel must already be recording when an incident happens, so the monitoring owner can start by itself whenever its user signs in. Autostart is an entry in that user's `Run` registry key that launches a windowless background executable. It needs no administrator rights, appears in Task Manager's Startup apps, and keeps ADR 0001's one owner per Windows user with that user's own data directory.
 
-Without a console there is no Ctrl+C, so this extends ADR 0001: the CLI may start the owner in the background and may ask any running owner of the same user to stop cleanly. The MCP adapter may do neither. An investigating agent must not be able to change what Sentinel records.
+Without a console there is no Ctrl+C, so this extends ADR 0001: the CLI may start the owner in the background and may ask any running owner of the same user to stop cleanly. The desktop GUI may start the owner at the user's request but offers no way to stop it, and closing it never does. A later system tray icon, separate from the GUI, will let the user stop it; until then `sentinel stop` is the way. The MCP adapter may do neither. An investigating agent must not be able to change what Sentinel records.
 
 ## Considered Options
 
