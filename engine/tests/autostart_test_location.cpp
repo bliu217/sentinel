@@ -1,6 +1,5 @@
 #include "autostart_location.h"
-
-#include <windows.h>
+#include "test_environment.h"
 
 namespace sentinel::cli {
 
@@ -9,12 +8,7 @@ namespace sentinel::cli {
  * test sets SENTINEL_TEST_REGISTRY_KEY; one that forgets to never reaches the user's own entries.
  */
 std::wstring autostartRegistryKey() {
-    // The first call reports the size the value needs, including its terminator.
-    const DWORD required = GetEnvironmentVariableW(L"SENTINEL_TEST_REGISTRY_KEY", nullptr, 0);
-    if (required == 0) return L"Software\\sentinel-cli-test-unset";
-    std::wstring key(required, L'\0');
-    key.resize(GetEnvironmentVariableW(L"SENTINEL_TEST_REGISTRY_KEY", key.data(), required));
-    return key;
+    return readTestEnvironment(L"SENTINEL_TEST_REGISTRY_KEY").value_or(L"Software\\sentinel-cli-test-unset");
 }
 
 }  // namespace sentinel::cli

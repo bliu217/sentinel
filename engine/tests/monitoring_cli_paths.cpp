@@ -1,5 +1,6 @@
 #include "monitoring_cli_gate.h"
 #include "sentinel/paths.h"
+#include "test_environment.h"
 
 #include <windows.h>
 
@@ -14,13 +15,7 @@ std::filesystem::path localDataDirectory() {
     // Hold an owner before it creates its endpoint, so a test can observe a start that takes long. Only
     // an owner asks for its data directory so early; `sentinel start --background` itself never does.
     waitForTestGate(L"SENTINEL_TEST_START_GATE");
-    // The first call reports the size the value needs, including its terminator.
-    const DWORD required = GetEnvironmentVariableW(L"SENTINEL_TEST_DATA_DIRECTORY", nullptr, 0);
-    if (required > 0) {
-        std::wstring shared(required, L'\0');
-        shared.resize(GetEnvironmentVariableW(L"SENTINEL_TEST_DATA_DIRECTORY", shared.data(), required));
-        return shared;
-    }
+    if (const std::optional<std::wstring> shared = readTestEnvironment(L"SENTINEL_TEST_DATA_DIRECTORY")) return *shared;
     return std::filesystem::temp_directory_path() /
         (L"sentinel-cli-test-" + std::to_wstring(GetCurrentProcessId()));
 }
