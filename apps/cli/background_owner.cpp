@@ -31,14 +31,6 @@ using Handle = std::unique_ptr<void, HandleCloser>;
     return std::runtime_error(action + ": " + std::system_category().message(static_cast<int>(error)));
 }
 
-[[nodiscard]] std::filesystem::path backgroundExecutable() {
-    std::wstring path(32768, L'\0');
-    const DWORD size = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-    if (size == 0 || size == path.size()) throw std::runtime_error("Cannot locate the Sentinel executable");
-    path.resize(size);
-    return std::filesystem::path(path).replace_filename(L"sentinel-background.exe");
-}
-
 /**
  * Whether Windows ends every process in this process's job once the job's last handle closes. Of nested
  * jobs Windows describes only the innermost, so one further out that does so goes unnoticed.
@@ -114,7 +106,7 @@ public:
         }
         if (error != ERROR_SUCCESS) {
             if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
-                throw std::runtime_error("sentinel-background.exe is missing; it must be in the same folder as this executable");
+                throw std::runtime_error(MISSING_BACKGROUND_EXECUTABLE);
             }
             throw windowsError("Cannot start sentinel-background.exe", error);
         }
@@ -168,6 +160,14 @@ private:
 }
 
 }  // namespace
+
+std::filesystem::path backgroundExecutable() {
+    std::wstring path(32768, L'\0');
+    const DWORD size = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (size == 0 || size == path.size()) throw std::runtime_error("Cannot locate the Sentinel executable");
+    path.resize(size);
+    return std::filesystem::path(path).replace_filename(L"sentinel-background.exe");
+}
 
 OwnerLifetime startBackgroundOwner(std::uint64_t maxDatabaseSizeMiB, const std::wstring& channel) {
     const monitoring::MonitoringClient client(channel);

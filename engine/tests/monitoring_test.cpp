@@ -4681,6 +4681,128 @@ TEST_F(BackgroundOwnerTest, StartFailsAfterTenSecondsWhenTheOwnerDoesNotAnswer) 
     EXPECT_TRUE(waitUntilOperating());
 }
 
+/**
+ * `sentinel autostart` with a registry location of this test's own in place of the user's
+ * `Software\Microsoft\Windows\CurrentVersion`, so it never reads or writes the real sign-in entries.
+ */
+class AutostartTest : public BackgroundOwnerTest {
+protected:
+    const std::wstring registry = L"Software\\sentinel-" + channel;
+    const std::wstring runKey = registry + L"\\Run";
+    const std::wstring startupAppsKey = registry + L"\\Explorer\\StartupApproved\\Run";
+
+    void SetUp() override {
+        SetEnvironmentVariableW(L"SENTINEL_TEST_REGISTRY_KEY", registry.c_str());
+        BackgroundOwnerTest::SetUp();
+    }
+    void TearDown() override {
+        BackgroundOwnerTest::TearDown();
+        SetEnvironmentVariableW(L"SENTINEL_TEST_REGISTRY_KEY", nullptr);
+        RegDeleteTreeW(HKEY_CURRENT_USER, registry.c_str());
+    }
+    /** The command Windows would run at sign-in; empty when there is none. */
+    [[nodiscard]] std::optional<std::wstring> registeredCommand() const {
+        wchar_t value[1024]{};
+        DWORD size = sizeof(value);
+        const LSTATUS result = RegGetValueW(HKEY_CURRENT_USER, runKey.c_str(), L"Sentinel", RRF_RT_REG_SZ,
+            nullptr, value, &size);
+        if (result == ERROR_FILE_NOT_FOUND) return std::nullopt;
+        EXPECT_EQ(result, ERROR_SUCCESS);
+        return value;
+    }
+    void registerCommand(const std::wstring& command) const {
+        ASSERT_EQ(RegSetKeyValueW(HKEY_CURRENT_USER, runKey.c_str(), L"Sentinel", REG_SZ, command.c_str(),
+            static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))), ERROR_SUCCESS);
+    }
+};
+
+TEST_F(AutostartTest, EnableRegistersTheBackgroundExecutableAndDisableRemovesItLeavingTheSessionAlone) {
+    const auto [code, printed] = installedCli(L"autostart enable");
+
+    EXPECT_EQ(code, 0u) << printed;
+    EXPECT_EQ(registeredCommand(), quote(backgroundExecutable));
+    DWORD values{};
+    HKEY run{};
+    ASSERT_EQ(RegOpenKeyExW(HKEY_CURRENT_USER, runKey.c_str(), 0, KEY_QUERY_VALUE, &run), ERROR_SUCCESS);
+    RegQueryInfoKeyW(run, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &values, nullptr, nullptr, nullptr, nullptr);
+    RegCloseKey(run);
+    EXPECT_EQ(values, 1u);
+    EXPECT_THROW(static_cast<void>(MonitoringClient(channel).read()), ConnectionError);
+
+    ASSERT_EQ(installedCli(L"start --background").first, 0u);
+    const BackgroundOwner owner(channel);
+    const auto [disableCode, disabled] = installedCli(L"autostart disable");
+    EXPECT_EQ(disableCode, 0u) << disabled;
+    EXPECT_EQ(registeredCommand(), std::nullopt);
+    EXPECT_FALSE(owner.hasExited());
+}
+
+TEST_F(AutostartTest, DisableSucceedsWhenThereIsNothingToRemove) {
+    // Without the key, and then with the key but no value in it.
+    const auto [code, printed] = installedCli(L"autostart disable");
+    EXPECT_EQ(code, 0u) << printed;
+    ASSERT_EQ(installedCli(L"autostart enable").first, 0u);
+    EXPECT_EQ(installedCli(L"autostart disable").first, 0u);
+    EXPECT_EQ(installedCli(L"autostart disable").first, 0u);
+}
+
+TEST_F(AutostartTest, EnableAgainReplacesTheCommandAndDropsASizeCapNoLongerGiven) {
+    ASSERT_EQ(installedCli(L"autostart enable --max-db-size-mib 512").first, 0u);
+    EXPECT_EQ(registeredCommand(), quote(backgroundExecutable) + L" --max-db-size-mib 512");
+    ASSERT_EQ(installedCli(L"autostart enable --max-db-size-mib 64").first, 0u);
+    EXPECT_EQ(registeredCommand(), quote(backgroundExecutable) + L" --max-db-size-mib 64");
+    ASSERT_EQ(installedCli(L"autostart enable").first, 0u);
+    EXPECT_EQ(registeredCommand(), quote(backgroundExecutable));
+}
+
+TEST_F(AutostartTest, EnableChangesNothingWhenItIsRefused) {
+    registerCommand(L"\"C:\\earlier\\sentinel-background.exe\"");
+    const auto expectRefused = [&](const std::wstring& arguments, const std::string& reason) {
+        const auto [code, printed] = installedCli(L"autostart " + arguments);
+        EXPECT_EQ(code, 1u) << printed;
+        EXPECT_NE(printed.find(reason), std::string::npos) << printed;
+        EXPECT_EQ(registeredCommand(), L"\"C:\\earlier\\sentinel-background.exe\"");
+    };
+
+    for (const std::wstring& cap : {L"0", L"-1", L"abc", L"5x", L"99999999999999999999"}) {
+        expectRefused(L"enable --max-db-size-mib " + cap, "Sentinel: ");
+    }
+    for (const std::wstring& arguments : {L"enable --max-db-size-mib", L"enable --unknown", L"disable now",
+             L"enable --max-db-size-mib 1 --max-db-size-mib 1", L"status now", L"", L"other"}) {
+        expectRefused(arguments, "Usage:");
+    }
+    std::filesystem::remove(backgroundExecutable);
+    expectRefused(L"enable", "sentinel-background.exe is missing");
+}
+
+TEST_F(AutostartTest, EnableRefusesACommandLongerThanTheTwoHundredSixtyCharactersWindowsAllows) {
+    const std::wstring cap = L" --max-db-size-mib 512";
+    // The quoted path and the cap come to exactly 260 characters in the first folder.
+    const std::size_t folderLength = 260 - cap.size() - std::wstring(L"\"\\sentinel-background.exe\"").size();
+    const std::wstring parent = (directory / L"").wstring();
+    ASSERT_LT(parent.size(), folderLength);
+    const std::filesystem::path fits = parent + std::wstring(folderLength - parent.size(), L'a');
+    const std::filesystem::path tooLong = fits.wstring() + L"a";
+    for (const auto& folder : {fits, tooLong}) {
+        std::filesystem::create_directory(folder);
+        std::filesystem::copy_file(executableDirectory() / "sentinel_test_cli.exe", folder / "sentinel.exe");
+        std::ofstream(folder / "sentinel-background.exe") << "only its presence matters";
+    }
+    const auto enableFrom = [&](const std::filesystem::path& folder) {
+        return runCliPrinting(L"autostart enable" + cap, directory / "output.txt", folder / "sentinel.exe");
+    };
+
+    const auto [code, printed] = enableFrom(fits);
+    EXPECT_EQ(code, 0u) << printed;
+    ASSERT_TRUE(registeredCommand());
+    EXPECT_EQ(registeredCommand()->size(), 260u);
+
+    const auto [longCode, refused] = enableFrom(tooLong);
+    EXPECT_EQ(longCode, 1u) << refused;
+    EXPECT_NE(refused.find("260"), std::string::npos) << refused;
+    EXPECT_EQ(registeredCommand(), quote(fits / "sentinel-background.exe") + cap);
+}
+
 TEST_F(MonitoringTest, StopGivesUpAtItsDeadlineWhetherTheOwnerIsBusyOrNeverAnswers) {
     const std::wstring name = pipeName(channel);
     const HANDLE pipe = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1,

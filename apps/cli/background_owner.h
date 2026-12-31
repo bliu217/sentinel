@@ -1,9 +1,17 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <string>
 
 namespace sentinel::cli {
+
+/** Why nothing can be launched or registered when `backgroundExecutable` is not there. */
+inline constexpr const char* MISSING_BACKGROUND_EXECUTABLE =
+    "sentinel-background.exe is missing; it must be in the same folder as this executable";
+
+/** The absolute path of the `sentinel-background.exe` beside this executable, whether or not it exists. */
+[[nodiscard]] std::filesystem::path backgroundExecutable();
 
 /** What the life of a background owner depends on. */
 enum class OwnerLifetime {

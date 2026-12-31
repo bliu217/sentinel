@@ -1,3 +1,4 @@
+#include "autostart.h"
 #include "background_owner.h"
 #include "channel.h"
 #include "sentinel/monitoring/client.h"
@@ -10,6 +11,7 @@
 #include <nlohmann/json.hpp>
 
 #include <chrono>
+#include <cstdint>
 #include <iostream>
 #include <filesystem>
 #include <optional>
@@ -77,6 +79,9 @@ void printUsage() {
               << "  sentinel start [--background] [--max-db-size-mib N]\n"
               << "  sentinel stop\n"
               << "  sentinel status\n"
+              << "  sentinel autostart enable [--max-db-size-mib N]\n"
+              << "  sentinel autostart disable\n"
+              << "  sentinel autostart status\n"
               << "  sentinel query METHOD [--params JSON]\n"
               << "  sentinel archive create SLUG --name NAME\n"
               << "  sentinel archive add SLUG --from UTC --to UTC [--app EXE]... "
@@ -249,6 +254,32 @@ void printUsage() {
         std::to_string(STOP_WAIT.count()) + " seconds; it was not ended by force");
 }
 
+[[nodiscard]] int autostartEnableCommand(int argc, char* argv[]) {
+    std::optional<std::uint64_t> databaseSizeCap;
+    if (argc == 5 && std::string_view(argv[3]) == "--max-db-size-mib") {
+        databaseSizeCap = sentinel::monitoring::configWithDatabaseSizeCap(argv[4]).maxDatabaseSizeMiB;
+    } else if (argc != 3) {
+        printUsage(); return 1;
+    }
+    static_cast<void>(sentinel::cli::enableAutostart(databaseSizeCap));
+    std::cout << "Autostart is on: monitoring will start at each sign-in. This command did not start it now; "
+                 "`sentinel start --background` does\n";
+    return 0;
+}
+
+/** Manage the sign-in entry; no action starts or stops an owner now. */
+[[nodiscard]] int autostartCommand(int argc, char* argv[]) {
+    const std::string_view action = argc >= 3 ? argv[2] : "";
+    if (action == "enable") return autostartEnableCommand(argc, argv);
+    if (action == "disable" && argc == 3) {
+        sentinel::cli::disableAutostart();
+        std::cout << "Autostart is off: monitoring will not start at sign-in. An owner that is running keeps running\n";
+        return 0;
+    }
+    printUsage();
+    return 1;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -261,6 +292,9 @@ int main(int argc, char* argv[]) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "status") {
             return queryCommand("status", nlohmann::json::object());
+        }
+        if (argc >= 2 && std::string_view(argv[1]) == "autostart") {
+            return autostartCommand(argc, argv);
         }
         if (argc >= 2 && std::string_view(argv[1]) == "query") {
             return queryCommand(argc, argv);
