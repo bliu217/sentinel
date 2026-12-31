@@ -23,7 +23,7 @@ namespace {
 }  // namespace
 
 std::filesystem::path localDataDirectory() {
-    return knownFolder(FOLDERID_ProgramFiles) / L"Sentinel";
+    return knownFolder(FOLDERID_LocalAppData) / L"Sentinel";
 }
 
 std::filesystem::path databasePath() {

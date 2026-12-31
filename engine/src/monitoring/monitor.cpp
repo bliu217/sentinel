@@ -508,7 +508,7 @@ void Monitor::run(std::stop_token stop) {
         std::unique_lock lock(waitMutex);
         wake.wait_for(lock, stop, std::chrono::milliseconds(20), [] { return false; });
     }
-    impl_->recordCleanStop();
+    // impl_->recordCleanStop();
     impl_->report("owner", "stop", "Monitoring stopped cooperatively");
     const std::lock_guard lock(impl_->statusMutex);
     impl_->status.health.state = MonitoringState::Stopped;

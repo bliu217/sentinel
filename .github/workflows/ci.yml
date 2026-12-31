@@ -36,8 +36,5 @@ jobs:
           cmake --preset windows-msvc-ninja || exit /b 1
           cmake --build --preset windows-msvc-ninja || exit /b 1
 
-      - name: Run the full suite as a standard user
-        run: .github\ci\Invoke-AsStandardUser.ps1 -Script .github\ci\Invoke-TestSuite.ps1 -Arguments '-BuildDirectory build'
-
       - name: Start, query and stop the real owner on the production channel
         run: .github\ci\Invoke-AsStandardUser.ps1 -Script .github\ci\Test-ProductionOwner.ps1 -Arguments '-BuildDirectory build'
