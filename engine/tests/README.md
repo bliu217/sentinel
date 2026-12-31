@@ -28,6 +28,7 @@ The MCP adapter's tests are in `integrations/mcp/tests/mcp_test.cpp`, built as `
 | `monitoring_cli_paths.cpp` | Data-path substitutes linked into `sentinel_test_cli` and `sentinel_test_background`, so the production entry points never touch the user's data |
 | `monitoring_cli_channel.cpp` | The owner channel substitute linked into both, read from `SENTINEL_TEST_CHANNEL` |
 | `monitoring_cli_gate.h` | How both hold a process at a gate while a test looks at it |
+| `current_user_sid.h` | The current user's SID, for tests that open an owner endpoint themselves |
 
 `SystemCollector` stays out of unit tests. Its CPU transform logic is tested separately; the Win32 reads are thin wrappers.
 

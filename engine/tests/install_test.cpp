@@ -1,4 +1,5 @@
 #include "sentinel/monitoring/client.h"
+#include "current_user_sid.h"
 
 #include <gtest/gtest.h>
 #include <windows.h>
@@ -6,7 +7,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -27,6 +27,10 @@ struct HandleCloser {
     void operator()(HANDLE handle) const noexcept { CloseHandle(handle); }
 };
 using Handle = std::unique_ptr<void, HandleCloser>;
+
+struct LocalFreer {
+    void operator()(void* memory) const noexcept { LocalFree(memory); }
+};
 
 const std::filesystem::path BUILD_DIRECTORY(SENTINEL_BUILD_DIRECTORY);
 
@@ -65,23 +69,6 @@ void writeFile(const std::filesystem::path& path, const std::string& contents) {
     std::ofstream(path, std::ios::binary) << contents;
 }
 
-[[nodiscard]] std::wstring currentUserSid() {
-    HANDLE token{};
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) throw std::runtime_error("No token");
-    DWORD size{};
-    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
-    std::vector<std::byte> user(size);
-    const BOOL hasUser = GetTokenInformation(token, TokenUser, user.data(), size, &size);
-    CloseHandle(token);
-    LPWSTR text{};
-    if (!hasUser || !ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid, &text)) {
-        throw std::runtime_error("No user SID");
-    }
-    std::wstring sid(text);
-    LocalFree(text);
-    return sid;
-}
-
 /** The value of `name` in the CMake cache of `build`, or nothing. */
 [[nodiscard]] std::string readCacheEntry(const std::filesystem::path& build, const std::string& name) {
     std::ifstream input(build / "CMakeCache.txt");
@@ -95,30 +82,22 @@ void writeFile(const std::filesystem::path& path, const std::string& contents) {
 class ConnectedAdapter {
 public:
     explicit ConnectedAdapter(const std::filesystem::path& executable) {
-        SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
-        HANDLE childInput{};
-        HANDLE childOutput{};
-        HANDLE input{};
-        HANDLE output{};
-        if (!CreatePipe(&childInput, &input, &inheritable, 0) || !CreatePipe(&output, &childOutput, &inheritable, 0)) {
-            throw std::runtime_error("Cannot create the adapter's pipes");
-        }
-        input_ = Handle(input);
-        output_ = Handle(output);
-        const Handle closeInput(childInput);
-        const Handle closeOutput(childOutput);
-        SetHandleInformation(input, HANDLE_FLAG_INHERIT, 0);
-        SetHandleInformation(output, HANDLE_FLAG_INHERIT, 0);
+        Handle childInput;
+        Handle childOutput;
+        createPipe(childInput, input_);
+        createPipe(output_, childOutput);
+        SetHandleInformation(input_.get(), HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(output_.get(), HANDLE_FLAG_INHERIT, 0);
         STARTUPINFOW startup{};
         startup.cb = sizeof(startup);
         startup.dwFlags = STARTF_USESTDHANDLES;
-        startup.hStdInput = childInput;
-        startup.hStdOutput = childOutput;
+        startup.hStdInput = childInput.get();
+        startup.hStdOutput = childOutput.get();
         PROCESS_INFORMATION started{};
         if (!CreateProcessW(executable.c_str(), nullptr, nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr,
                 &startup, &started)) throw std::runtime_error("Cannot start the adapter");
-        CloseHandle(started.hThread);
-        process_ = Handle(started.hProcess);
+        const Handle thread(started.hThread);
+        process_.reset(started.hProcess);
     }
     ~ConnectedAdapter() { disconnect(); }
     ConnectedAdapter(const ConnectedAdapter&) = delete;
@@ -144,6 +123,17 @@ public:
         }
     }
 private:
+    /** Create a pipe whose two ends a child process inherits. */
+    static void createPipe(Handle& readEnd, Handle& writeEnd) {
+        SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+        HANDLE createdRead{};
+        HANDLE createdWrite{};
+        if (!CreatePipe(&createdRead, &createdWrite, &inheritable, 0)) {
+            throw std::runtime_error("Cannot create the adapter's pipes");
+        }
+        readEnd.reset(createdRead);
+        writeEnd.reset(createdWrite);
+    }
     Handle input_;
     Handle output_;
     Handle process_;
@@ -168,19 +158,19 @@ protected:
     [[nodiscard]] Result cmake(const std::wstring& arguments) const {
         const std::filesystem::path output = directory / "output.txt";
         SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
-        HANDLE file = CreateFileW(output.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inheritable, CREATE_ALWAYS,
-            FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot create the output file");
+        Handle file(CreateFileW(output.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inheritable, CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (file.get() == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot create the output file");
         STARTUPINFOW startup{};
         startup.cb = sizeof(startup);
         startup.dwFlags = STARTF_USESTDHANDLES;
-        startup.hStdOutput = file;
-        startup.hStdError = file;
+        startup.hStdOutput = file.get();
+        startup.hStdError = file.get();
         std::wstring command = quote(SENTINEL_CMAKE_COMMAND) + L" " + arguments;
         PROCESS_INFORMATION started{};
         const BOOL isStarted = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
             nullptr, directory.c_str(), &startup, &started);
-        CloseHandle(file);
+        file.reset();
         if (!isStarted) throw std::runtime_error("Cannot start CMake");
         const Handle thread(started.hThread);
         const Handle process(started.hProcess);
@@ -261,12 +251,12 @@ TEST_F(InstallTest, WhileAnOwnerIsRunningItChangesNothingAndNamesSentinelStop) {
 
 TEST_F(InstallTest, WhenItCannotTellWhetherAnOwnerIsRunningItChangesNothingAndSaysSo) {
     // An endpoint that refuses everyone: something serves the channel, but it cannot be asked.
-    PSECURITY_DESCRIPTOR refuseEveryone{};
-    ASSERT_TRUE(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P", SDDL_REVISION_1, &refuseEveryone, nullptr));
-    SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), refuseEveryone, FALSE};
+    PSECURITY_DESCRIPTOR converted{};
+    ASSERT_TRUE(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P", SDDL_REVISION_1, &converted, nullptr));
+    const std::unique_ptr<void, LocalFreer> refuseEveryone(converted);
+    SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), refuseEveryone.get(), FALSE};
     const Handle endpoint(CreateNamedPipeW((L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel).c_str(),
         PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 0, 0, 0, &attributes));
-    LocalFree(refuseEveryone);
     ASSERT_NE(endpoint.get(), INVALID_HANDLE_VALUE);
 
     const Result result = install(prefix);
@@ -384,7 +374,7 @@ protected:
     }
     void SetUp() override {
         InstallTest::SetUp();
-        writeProject(INCLUDE_DEFAULT);
+        writeProject(includeDefaultPrefix);
     }
     /** Configure the project and return the install prefix it then has. */
     [[nodiscard]] std::string configure(const std::wstring& arguments = {}) const {
@@ -395,7 +385,7 @@ protected:
         return readCacheEntry(build, "CMAKE_INSTALL_PREFIX");
     }
 
-    const std::string INCLUDE_DEFAULT = "include(\"" + readCacheEntry(BUILD_DIRECTORY, "sentinel_SOURCE_DIR") +
+    const std::string includeDefaultPrefix = "include(\"" + readCacheEntry(BUILD_DIRECTORY, "sentinel_SOURCE_DIR") +
         "/cmake/DefaultInstallPrefix.cmake\")";
     static constexpr const char* DEFAULT_PREFIX = "C:/Users/someone/AppData/Local/Programs/Sentinel";
 };
@@ -418,7 +408,7 @@ TEST_F(InstallPrefixTest, BuildDirectoryFromBeforeSentinelHadADefaultGetsIt) {
     const std::string chosenByCMake = configure();
     ASSERT_TRUE(chosenByCMake.starts_with("C:/Program Files")) << chosenByCMake;
 
-    writeProject(INCLUDE_DEFAULT);
+    writeProject(includeDefaultPrefix);
     EXPECT_EQ(configure(), DEFAULT_PREFIX);
 }
 
