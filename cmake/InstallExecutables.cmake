@@ -63,17 +63,21 @@ endwhile()
 function(undo_and_fail reason)
     set(lost "")
     foreach(name IN LISTS replaced_names)
+        # The new executable may be running already, so it steps aside too.
+        file(RENAME "${CMAKE_INSTALL_PREFIX}/${name}" "${CMAKE_INSTALL_PREFIX}/${name}.new-${now}" RESULT ignored)
         if(DEFINED old_${name})
             file(RENAME "${old_${name}}" "${CMAKE_INSTALL_PREFIX}/${name}" RESULT error)
             if(NOT error STREQUAL "0")
                 string(APPEND lost "\n Could not put back ${old_${name}}: ${error}")
             endif()
-        else()
-            file(REMOVE "${CMAKE_INSTALL_PREFIX}/${name}")
         endif()
     endforeach()
+    set(left "")
     foreach(name IN LISTS copied_names)
         file(REMOVE "${CMAKE_INSTALL_PREFIX}/${name}.new-${now}")
+        if(EXISTS "${CMAKE_INSTALL_PREFIX}/${name}.new-${now}")
+            string(APPEND left "\n Still in use, so left for a later install to delete: ${name}.new-${now}")
+        endif()
     endforeach()
     set(folder "${CMAKE_INSTALL_PREFIX}")
     while(NOT folder STREQUAL existing_folder)
@@ -88,7 +92,7 @@ function(undo_and_fail reason)
     if(lost STREQUAL "")
         set(lost "\n Any earlier executables are still in place.")
     endif()
-    message(FATAL_ERROR " ${reason}${lost}")
+    message(FATAL_ERROR " ${reason}${lost}${left}")
 endfunction()
 
 # Copy everything first, since copying is what is most likely to fail, such as on a full disk.
@@ -130,7 +134,9 @@ foreach(name IN LISTS copied_names)
     endif()
 endforeach()
 
-# An owner that started since the check above may run from an executable that was renamed.
+# An owner that started since the check above may run from an executable that was renamed. This finds one
+# that answers by now. Not found is one started just before its executable was renamed that does not answer
+# yet: it keeps running from the old copy until it is stopped. Any started later runs the new executable.
 check_for_owner(refusal)
 if(NOT refusal STREQUAL "")
     undo_and_fail("${refusal}")

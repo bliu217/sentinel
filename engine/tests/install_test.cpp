@@ -14,6 +14,7 @@
 #include <functional>
 #include <future>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -205,11 +206,11 @@ protected:
             (target ? L" --prefix " + quote(*target) : std::wstring()));
     }
     /**
-     * Install into `prefix`, and let `event` happen once the check numbered `check` has found no owner but
-     * before the install goes on. The test CLI still answers every check.
+     * Install into `prefix`, and let each event happen once the owner check with its number, from 1, has its
+     * answer but before the install gets it. The test CLI still answers every check.
      */
-    [[nodiscard]] Result installWhile(int check, const std::function<void()>& event) const {
-        // It leaves a file for each check it has answered, then waits up to about 20 seconds for the event.
+    [[nodiscard]] Result installWhile(const std::map<int, std::function<void()>>& eventAfterCheck) const {
+        // It leaves a file for each check answered, and waits up to about 20 seconds while its hold file is there.
         const std::filesystem::path stage = directory / "stage";
         std::filesystem::remove_all(stage);
         writeFile(stage / "status.cmd",
@@ -220,21 +221,22 @@ protected:
             ":count\r\n"
             "if exist \"%~dp0answered-%check%\" set /a check+=1 & goto count\r\n"
             "echo.>\"%~dp0answered-%check%\"\r\n"
-            "if not %check%==" + std::to_string(check) + " exit /b %code%\r\n"
-            "for /l %%i in (1,1,20) do if not exist \"%~dp0happened\" waitfor /t 1 SentinelInstallTest >nul 2>nul\r\n"
+            "for /l %%i in (1,1,20) do if exist \"%~dp0hold-%check%\" ping -n 2 127.0.0.1 >nul\r\n"
             "exit /b %code%\r\n");
+        for (const auto& [check, event] : eventAfterCheck) writeFile(stage / ("hold-" + std::to_string(check)), "");
         const EnvironmentVariable cli(L"SENTINEL_TEST_CLI", TEST_CLI.wstring());
         std::future<Result> installing =
             std::async(std::launch::async, [&] { return install(prefix, stage / "status.cmd"); });
-        const std::filesystem::path answered = stage / ("answered-" + std::to_string(check));
-        while (!std::filesystem::exists(answered)) {
-            if (installing.wait_for(std::chrono::milliseconds(20)) == std::future_status::ready) {
-                ADD_FAILURE() << "The install ended before check " << check;
-                return installing.get();
+        for (const auto& [check, event] : eventAfterCheck) {
+            while (!std::filesystem::exists(stage / ("answered-" + std::to_string(check)))) {
+                if (installing.wait_for(std::chrono::milliseconds(20)) == std::future_status::ready) {
+                    ADD_FAILURE() << "The install ended before check " << check;
+                    return installing.get();
+                }
             }
+            event();
+            std::filesystem::remove(stage / ("hold-" + std::to_string(check)));
         }
-        event();
-        writeFile(stage / "happened", "");
         return installing.get();
     }
     /** Every file and folder below `root`, by relative path. */
@@ -297,7 +299,7 @@ TEST_F(InstallTest, OwnerThatStartsWhileItCopiesIsRefusedBeforeAnythingIsReplace
     std::optional<MonitoringOwner> owner;
     const auto startOwner = [&] { owner.emplace([] { return MonitoringStatus{}; }, channel); };
 
-    const Result fresh = installWhile(1, startOwner);
+    const Result fresh = installWhile({{1, startOwner}});
 
     EXPECT_NE(fresh.code, 0u) << fresh.printed;
     EXPECT_NE(fresh.printed.find("sentinel stop"), std::string::npos) << fresh.printed;
@@ -311,7 +313,7 @@ TEST_F(InstallTest, OwnerThatStartsWhileItCopiesIsRefusedBeforeAnythingIsReplace
         OPEN_EXISTING, 0, nullptr));
     ASSERT_NE(held.get(), INVALID_HANDLE_VALUE);
 
-    const Result upgrade = installWhile(1, startOwner);
+    const Result upgrade = installWhile({{1, startOwner}});
 
     EXPECT_NE(upgrade.code, 0u) << upgrade.printed;
     EXPECT_NE(upgrade.printed.find("sentinel stop"), std::string::npos) << upgrade.printed;
@@ -323,7 +325,7 @@ TEST_F(InstallTest, OwnerThatStartsWhileItReplacesIsRefusedAndEverythingIsPutBac
     std::optional<MonitoringOwner> owner;
     const auto startOwner = [&] { owner.emplace([] { return MonitoringStatus{}; }, channel); };
 
-    const Result fresh = installWhile(2, startOwner);
+    const Result fresh = installWhile({{2, startOwner}});
 
     EXPECT_NE(fresh.code, 0u) << fresh.printed;
     EXPECT_NE(fresh.printed.find("sentinel stop"), std::string::npos) << fresh.printed;
@@ -334,12 +336,37 @@ TEST_F(InstallTest, OwnerThatStartsWhileItReplacesIsRefusedAndEverythingIsPutBac
     writeFile(prefix / "sentinel-mcp.exe.old-20260101T000000Z", "even earlier version");
     const std::vector<std::wstring> before = listTree(prefix);
 
-    const Result upgrade = installWhile(2, startOwner);
+    const Result upgrade = installWhile({{2, startOwner}});
 
     EXPECT_NE(upgrade.code, 0u) << upgrade.printed;
     EXPECT_NE(upgrade.printed.find("sentinel stop"), std::string::npos) << upgrade.printed;
     EXPECT_EQ(listTree(prefix), before);
     for (const wchar_t* name : EXECUTABLES) EXPECT_TRUE(readFile(prefix / name) == "earlier version");
+}
+
+TEST_F(InstallTest, RefusalPutsTheEarlierAdapterBackEvenWhenAClientAlreadyRunsTheNewOne) {
+    for (const wchar_t* name : EXECUTABLES) writeFile(prefix / name, "earlier version");
+    std::optional<MonitoringOwner> owner;
+    std::optional<ConnectedAdapter> adapter;
+
+    const Result refused = installWhile({
+        {2, [&] { owner.emplace([] { return MonitoringStatus{}; }, channel); }},
+        {3, [&] { adapter.emplace(prefix / "sentinel-mcp.exe"); }},
+    });
+
+    EXPECT_NE(refused.code, 0u) << refused.printed;
+    for (const wchar_t* name : EXECUTABLES) EXPECT_TRUE(readFile(prefix / name) == "earlier version");
+    ASSERT_TRUE(adapter);
+    EXPECT_TRUE(adapter->answers());
+    // The running file itself cannot be deleted yet, which the refusal says.
+    EXPECT_EQ(listTree(prefix).size(), EXECUTABLES.size() + 1);
+    EXPECT_NE(refused.printed.find("sentinel-mcp.exe.new-"), std::string::npos) << refused.printed;
+
+    adapter->disconnect();
+    owner.reset();
+    const Result next = install(prefix);
+    ASSERT_EQ(next.code, 0u) << next.printed;
+    expectOnlyThisBuildIn(prefix);
 }
 
 TEST_F(InstallTest, WhenItCannotTellWhetherAnOwnerIsRunningItChangesNothingAndSaysSo) {
