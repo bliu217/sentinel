@@ -4345,6 +4345,8 @@ protected:
     // A space and a letter beyond ASCII, as an install folder under a user's name can have.
     const std::filesystem::path installation = directory / L"Sentinel \u00e9";
     const std::filesystem::path backgroundExecutable = installation / "sentinel-background.exe";
+    const std::int64_t hourAgo = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count() - 3'600'000;
 
     void SetUp() override {
         CliStopTest::SetUp();
@@ -4369,6 +4371,26 @@ protected:
     }
     [[nodiscard]] std::pair<DWORD, std::string> installedCli(const std::wstring& arguments) const {
         return runCliPrinting(arguments, directory / "installed-output.txt", installation / "sentinel.exe");
+    }
+    /** Save 150 ticks from the last hour, about 3 MiB, which only a size cap can remove. */
+    void saveHistoryBeyondACap() const {
+        std::vector<SavedGroupTick> ticks;
+        for (int tick = 0; tick < 150; ++tick) {
+            SavedGroupTick history{.utcMs = hourAgo + tick * 1000};
+            for (int group = 0; group < 200; ++group) {
+                history.groups.push_back({.name = L"group-with-a-long-name-to-fill-the-database-" + std::to_wstring(group),
+                    .cpuUsagePercent = 1.0, .workingSetBytes = 1000, .privateBytes = 500, .processCount = 1, .measured = 1});
+            }
+            ticks.push_back(std::move(history));
+        }
+        saveGroupTicks(directory / "sentinel.db", ticks);
+    }
+    /** How many ticks of that history the running owner still has. */
+    [[nodiscard]] int countSavedTicks() const {
+        const Response response = MonitoringClient(channel).request("systemSeries",
+            {{"from", hourAgo}, {"to", hourAgo + 150'000}, {"bucket", 150'000}});
+        EXPECT_TRUE(response.result) << response.raw;
+        return response.result ? response.result->at("buckets").at(0).at("tickCount").get<int>() : -1;
     }
     /** Run `sentinel start --background` from a shell held in `job`; its exit code, and everything it printed. */
     [[nodiscard]] std::pair<DWORD, std::string> startInTerminalWithin(const Job& job) const {
@@ -4480,25 +4502,7 @@ TEST_F(BackgroundOwnerTest, StartReportsWhyTheOwnerCouldNotStartAndFails) {
 }
 
 TEST_F(BackgroundOwnerTest, DatabaseSizeCapReachesTheBackgroundOwner) {
-    // About 3 MiB of history from the last hour, which only a cap can remove.
-    const std::int64_t hourAgo = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count() - 3'600'000;
-    std::vector<SavedGroupTick> ticks;
-    for (int tick = 0; tick < 150; ++tick) {
-        SavedGroupTick history{.utcMs = hourAgo + tick * 1000};
-        for (int group = 0; group < 200; ++group) {
-            history.groups.push_back({.name = L"group-with-a-long-name-to-fill-the-database-" + std::to_wstring(group),
-                .cpuUsagePercent = 1.0, .workingSetBytes = 1000, .privateBytes = 500, .processCount = 1, .measured = 1});
-        }
-        ticks.push_back(std::move(history));
-    }
-    saveGroupTicks(directory / "sentinel.db", ticks);
-    const auto countSavedTicks = [&] {
-        const Response response = MonitoringClient(channel).request("systemSeries",
-            {{"from", hourAgo}, {"to", hourAgo + 150'000}, {"bucket", 150'000}});
-        EXPECT_TRUE(response.result) << response.raw;
-        return response.result ? response.result->at("buckets").at(0).at("tickCount").get<int>() : -1;
-    };
+    saveHistoryBeyondACap();
 
     // Retention runs before the first save, so by then an uncapped owner has kept everything.
     ASSERT_EQ(installedCli(L"start --background").first, 0u);
@@ -4922,17 +4926,27 @@ private:
     HANDLE pipe_;
 };
 
-TEST_F(AutostartTest, TheRegisteredCommandStartsAnOwnerThatStopsWithSentinelStop) {
-    ASSERT_EQ(installedCli(L"autostart enable --max-db-size-mib 512").first, 0u);
+TEST_F(AutostartTest, TheRegisteredCommandStartsAnOwnerWithItsSizeCapThatStopsWithSentinelStop) {
+    saveHistoryBeyondACap();
+    const auto countTicksAfterSignIn = [&] {
+        const auto started = signIn();
+        // Retention runs before the first save, so by then the cap has taken effect.
+        EXPECT_TRUE(waitUntilOperating());
+        const BackgroundOwner owner(channel);
+        EXPECT_EQ(owner.getId(), started->getId());
+        for (const HWND window : owner.windows()) EXPECT_FALSE(IsWindowVisible(window));
+        const int count = countSavedTicks();
+        EXPECT_EQ(installedCli(L"stop").first, 0u);
+        EXPECT_EQ(started->wait(), 0u);
+        return count;
+    };
 
-    const auto started = signIn();
-
-    ASSERT_TRUE(waitUntilOperating());
-    const BackgroundOwner owner(channel);
-    EXPECT_EQ(owner.getId(), started->getId());
-    for (const HWND window : owner.windows()) EXPECT_FALSE(IsWindowVisible(window));
-    EXPECT_EQ(installedCli(L"stop").first, 0u);
-    EXPECT_EQ(started->wait(), 0u);
+    ASSERT_EQ(installedCli(L"autostart enable").first, 0u);
+    EXPECT_EQ(countTicksAfterSignIn(), 150);
+    ASSERT_EQ(installedCli(L"autostart enable --max-db-size-mib 1").first, 0u);
+    const int capped = countTicksAfterSignIn();
+    EXPECT_GE(capped, 0);
+    EXPECT_LT(capped, 150);
 }
 
 TEST_F(AutostartTest, AFailedStartAtSignInIsLoggedAndReportedUntilAnOwnerStarts) {
