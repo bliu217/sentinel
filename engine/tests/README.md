@@ -2,7 +2,7 @@
 
 Tests cover the pure telemetry math, storage, anomaly detection, process grouping, text encoding, and the monitoring owner and client. Real-Windows smoke tests check that the process collector samples its own process with the same creation time as `GetProcessTimes`, reads substantially every running process without elevation, and reports the WSL virtual machine host as the WSL group when it runs (skipped otherwise).
 
-Framework: **GoogleTest** (v1.15.2 via CMake FetchContent) plus **CTest**. The test binary is `sentinel_tests`; it starts the helper executables `sentinel_test_owner`, `sentinel_test_cli`, `sentinel_test_background`, and `sentinel` from the same build directory.
+Framework: **GoogleTest** (v1.15.2 via CMake FetchContent) plus **CTest**. The test binary is `sentinel_tests`; it starts the helper executables `sentinel_test_owner`, `sentinel_test_cli`, and `sentinel_test_background` from the same build directory. It never runs the production `sentinel` or `sentinel-background`, which would reach your own monitoring owner.
 
 `install_test.cpp` is built as `sentinel_install_tests`. It runs `cmake --install`, with and without
 `--prefix`, into temporary folders only. The command is given a build directory of the test's own, which sets
@@ -104,12 +104,12 @@ kind decoding as a typed error. Controlled external collection, persistence, and
 health, saved-only publication, stale snapshots, retry timing and exhaustion,
 budget replenishment, bounded diagnostics, log rotation/failure, concurrent reads,
 pipe access policy, and cooperative shutdown. A separate `sentinel_test_owner`
-fixture proves process independence and cleanup. Real `sentinel status` processes
-and duplicate `sentinel start` rejection are exercised without opening the user's
-telemetry database. Production endpoint tests skip if an owner already exists. A test executable built
-from the unchanged production CLI entrypoint substitutes only data-path functions
-and the owner channel (`SENTINEL_TEST_CHANNEL`, which these tests set to the production one);
-it receives real Ctrl+C events and real console-window close events in a hidden
+fixture proves process independence and cleanup. Every test uses a channel of its own, so
+the suite gives the same result while your own owner runs, and never reaches it. The CLI
+tests run `sentinel_test_cli`, built from the unchanged production CLI entrypoint, linked with
+substitutes for the data-path functions, the owner channel (`SENTINEL_TEST_CHANNEL`), and the
+registry location, and with the start and exit gates described below. Its `status` processes
+read a running owner, and its duplicate `start` is rejected. It receives real Ctrl+C events and real console-window close events in a hidden
 console, records the cooperative stop, releases ownership, and restarts without
 touching the user's database. `sentinel query status` and `sentinel status` print the
 protocol 2 status from a real CLI owner, and typed errors and an unreachable owner
@@ -121,8 +121,7 @@ SQLite engine with controlled clocks, without restarting the owner.
 The existing process collector smoke check remains enabled.
 
 `sentinel stop` is exercised through the production CLI entry point as separate processes
-(`CliStopTest`), always on the test's own channel and data directory, so these tests are not
-skipped while the user's own owner runs: the command returns only once the owner process has
+(`CliStopTest`), on the test's own channel and data directory: the command returns only once the owner process has
 exited and the next owner records an `OwnerStopped` gap; it works on a `Recovering` and a
 `Failed` owner; it succeeds with no owner; several at once all succeed; against a scripted
 owner, it fails after 10 seconds without ending a process that does not exit, and names Ctrl+C
