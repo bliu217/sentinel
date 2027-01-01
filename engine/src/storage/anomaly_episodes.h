@@ -26,19 +26,31 @@ struct TimeSpan {
     std::int64_t toUtcMilliseconds{};
 };
 
-/** Reads an episode's peak out of ticks that are given to it in order of time. */
+/** Reads an episode's peak, and when it was last seen, out of ticks that are given to it in order of time. */
 class EpisodeTicks {
 public:
-    EpisodeTicks(detection::EventType type, const TimeSpan& span) : type_(type), span_(span) {}
+    /**
+     * The episode's ticks are among those saved within `span`. When its end was not observed, ticks of the next
+     * monitoring generation can follow them there. They begin no later than where the detector would have
+     * stopped the episode, had its generation gone on.
+     */
+    EpisodeTicks(detection::EventType type, const TimeSpan& span, EpisodeEnd end) : type_(type), span_(span), end_(end) {}
     /** Take the system sample of a tick saved within `span`. */
     void add(std::int64_t utcMilliseconds, const telemetry::SystemSample& sample);
     [[nodiscard]] const TimeSpan& span() const noexcept { return span_; }
     [[nodiscard]] const std::optional<EpisodePeak>& peak() const noexcept { return peak_; }
+    /** The last tick on which the episode still held, when its end is not Observed. */
+    [[nodiscard]] const std::optional<std::int64_t>& lastHeld() const noexcept { return lastHeld_; }
 
 private:
     detection::EventType type_;
     TimeSpan span_;
+    EpisodeEnd end_;
     std::optional<EpisodePeak> peak_;
+    std::optional<std::int64_t> lastHeld_;
+    /** `lastHeld_` before the latest run of samples under the threshold, and how long that run is. */
+    std::optional<std::int64_t> lastHeldBeforeLow_;
+    std::size_t lowCount_{};
 };
 
 /** An episode found in the events, whose ticks are still to be read. */
@@ -49,21 +61,36 @@ struct FoundEpisode {
     EpisodeEnd end{};
     PageCursor position;
     EpisodeTicks ticks;
+    /** The last tick of its monitoring generation, when its end was not observed and the gap after that tells. */
+    std::optional<std::int64_t> generationEnd;
+    /** It began before the query's range, and only its ticks tell whether it lasted until then. */
+    bool isOverlapUnsure{};
 };
 
 /** Pairs events into the episodes that a query selects. */
 class EpisodeFinder {
 public:
-    explicit EpisodeFinder(const EpisodeQuery& query) : query_(query) {}
+    /** `gaps` are all that are saved, in order of time. */
+    EpisodeFinder(const EpisodeQuery& query, const std::vector<MonitoringGap>& gaps);
     /** Take the next event of a type that the query selects, in the order they were saved. */
     void add(const EpisodeEvent& event);
-    /** The episodes after the query's cursor, in order of their position. */
-    [[nodiscard]] std::vector<FoundEpisode> finish();
+    /**
+     * The episodes after the query's cursor, in order of their position. `live` is what the owner saw in
+     * progress at any time around the reading of the events.
+     */
+    [[nodiscard]] std::vector<FoundEpisode> finish(const std::vector<LiveEpisode>& live);
 
 private:
+    /** Keep an episode whose generation ended before its Stopped event, and before its type's next event. */
+    void keepUnended(const EpisodeEvent& started, std::int64_t nextUtcMilliseconds);
+    /** Keep `episode` if the query selects it. */
     void keep(FoundEpisode episode);
 
     const EpisodeQuery& query_;
+    /** The gaps that end a monitoring generation. */
+    std::vector<TimeSpan> generationGaps_;
+    /** The gaps that may hide the end of one, as a suspension while the owner was recovering does. */
+    std::vector<TimeSpan> suspensions_;
     /** By type, the Started event whose end was not reached yet. */
     std::map<detection::EventType, EpisodeEvent> open_;
     std::vector<FoundEpisode> found_;

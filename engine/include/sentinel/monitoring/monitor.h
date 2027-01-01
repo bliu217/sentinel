@@ -63,6 +63,14 @@ struct EpisodeInProgress {
     double valueAtStart{};
 };
 
+/** The anomaly episodes an owner sees in progress, also while the tick that started one is being saved. */
+struct LiveEpisodes {
+    /** As `MonitoringStatus::episodesInProgress`. */
+    std::vector<EpisodeInProgress> saved;
+    /** Their Started event may be in the database already, though the monitor does not know it yet. */
+    std::vector<EpisodeInProgress> beingSaved;
+};
+
 /** Copyable values suitable for a WebView2 or MCP bridge. */
 struct MonitoringStatus {
     std::string ownerId;
@@ -101,6 +109,8 @@ public:
     [[nodiscard]] MonitoringStatus read() const;
     /** The current monitoring state alone, without copying the snapshot and diagnostics. */
     [[nodiscard]] MonitoringState state() const;
+    /** The episodes in progress, without copying the rest of the status. */
+    [[nodiscard]] LiveEpisodes liveEpisodes() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

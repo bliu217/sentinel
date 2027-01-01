@@ -132,12 +132,30 @@ struct StoredEpisode {
     PageCursor position;
 };
 
+/** An episode that the running owner sees in progress. */
+struct LiveEpisode {
+    detection::EventType type{};
+    std::int64_t startedUtcMilliseconds{};
+};
+
+struct LiveEpisodes {
+    /** Those whose Started event was saved. */
+    std::vector<LiveEpisode> saved;
+    /** Those whose Started event is being saved: it may be in the database already. */
+    std::vector<LiveEpisode> beingSaved;
+};
+
 /** Whole episodes that overlap `[from, to)`, and sampling delays that occurred in it. */
 struct EpisodeQuery {
     std::chrono::system_clock::time_point from;
     std::chrono::system_clock::time_point to;
     /** Empty selects every type. */
     std::vector<detection::EventType> types;
+    /**
+     * Which episodes the owner of the database sees in progress at the moment it is called; without it, none.
+     * Only the owner can tell them from those whose end was not observed.
+     */
+    std::function<LiveEpisodes()> readLive;
     /** Start after this episode; absent starts at the first one. */
     std::optional<PageCursor> after;
     /** The most episodes to read; the caller sets its page size. */

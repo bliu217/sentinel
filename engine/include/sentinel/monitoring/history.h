@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sentinel/monitoring/client.h"
+#include "sentinel/monitoring/monitor.h"
 
 #include <filesystem>
 #include <functional>
@@ -49,11 +50,15 @@ namespace detail { struct HistoryInputs; }
  */
 class HistoryQueries {
 public:
-    /** `sampleInterval` is the owner's time between sampling passes, which sets each bucket's expected ticks. */
+    /**
+     * `sampleInterval` is the owner's time between sampling passes, which sets each bucket's expected ticks.
+     * `readLiveEpisodes` is the monitor's `liveEpisodes`; without it, `episodes` finds none in progress.
+     */
     HistoryQueries(std::filesystem::path database, std::function<MonitoringState()> readState,
-        std::chrono::milliseconds sampleInterval);
+        std::chrono::milliseconds sampleInterval, std::function<LiveEpisodes()> readLiveEpisodes = {});
     HistoryQueries(std::filesystem::path database, std::function<MonitoringState()> readState,
-        std::chrono::milliseconds sampleInterval, detail::HistoryInputs inputs);
+        std::chrono::milliseconds sampleInterval, detail::HistoryInputs inputs,
+        std::function<LiveEpisodes()> readLiveEpisodes = {});
     ~HistoryQueries();
     HistoryQueries(const HistoryQueries&) = delete;
     HistoryQueries& operator=(const HistoryQueries&) = delete;

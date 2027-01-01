@@ -74,7 +74,8 @@ protected:
         MonitoringOwner endpoint;
         Owner(AnomalyEpisodesTest& test, detail::RuntimeInputs runtime)
             : monitor(test.config, test.directory / "diagnostics.log", std::move(runtime)),
-              history(test.database, [this] { return monitor.state(); }, 1s, test.historyInputs),
+              history(test.database, [this] { return monitor.state(); }, 1s, test.historyInputs,
+                  [this] { return monitor.liveEpisodes(); }),
               endpoint([this] { return monitor.read(); }, test.channel,
                   [this](const std::string& method, const json& params) { return history.answer(method, params); }) {}
     };
@@ -275,6 +276,118 @@ TEST_F(AnomalyEpisodesTest, MalformedParametersAreRefused) {
         EXPECT_EQ(response.error->kind, ErrorKind::InvalidParams) << params;
     }
     EXPECT_EQ(episodesIn(0, 0), json::array());
+}
+
+/** What tells one episode from another and where it ended, without its captured process groups. */
+[[nodiscard]] json outline(const json& episodes) {
+    json outlines = json::array();
+    for (const json& episode : episodes) {
+        const json& peak = episode.at("peak");
+        outlines.push_back({episode.at("startUtcMs"), episode.at("endUtcMs"), episode.at("endState"),
+            episode.at("lastHeldUtcMs"), peak.is_null() ? peak : peak.at("percent")});
+    }
+    return outlines;
+}
+
+TEST_F(AnomalyEpisodesTest, AnEpisodeInProgressSaysSoUntilItsEndIsSaved) {
+    passesAt(100, 102, 95);
+    EXPECT_EQ(episodesIn(0, 1'000), json::array()); // Two samples do not confirm an episode.
+    passAt(102, 97);
+    EXPECT_EQ(outline(episodesIn(0, 1'000)), json::parse(R"([[100000, null, "InProgress", 102000, 97.0]])"));
+    passesAt(103, 120, 92);
+    passesAt(120, 122, 20); // Still not confirmed to have ended.
+    const json inProgress = json::parse(R"([[100000, null, "InProgress", 121000, 97.0]])");
+    EXPECT_EQ(outline(episodesIn(0, 1'000)), inProgress);
+    EXPECT_EQ(outline(episodesIn(115, 1'000)), inProgress);
+    EXPECT_TRUE(episodesIn(0, 1'000)[0].at("endProcessContext").is_null());
+    passAt(122, 20);
+    EXPECT_EQ(outline(episodesIn(0, 1'000)), json::parse(R"([[100000, 120000, "Observed", null, 97.0]])"));
+}
+
+TEST_F(AnomalyEpisodesTest, AnEpisodeIsInProgressFromTheMomentItsStartIsSaved) {
+    std::vector<json> seen;
+    afterCommit = [&] { seen.push_back(outline(episodesIn(0, 1'000))); };
+    passesAt(100, 104, 95);
+    // Also in the moment before the monitor has published the tick that started it.
+    const json started = json::parse(R"([[100000, null, "InProgress", 102000, 95.0]])");
+    ASSERT_EQ(seen.size(), 4u);
+    EXPECT_EQ(seen[1], json::array());
+    EXPECT_EQ(seen[2], started);
+}
+
+TEST_F(AnomalyEpisodesTest, AnEpisodeWhoseOwnerEndedHasNoObservedEndAndIsNotJoinedToTheNext) {
+    passesAt(100, 110, 95);
+    startOwner();
+    passesAt(140, 150, 99);
+    const json split = json::parse(R"([[100000, null, "NotObserved", 109000, 95.0],
+        [140000, null, "InProgress", 149000, 99.0]])");
+    EXPECT_EQ(outline(episodesIn(0, 1'000)), split);
+    passesAt(150, 155, 20);
+    EXPECT_EQ(outline(episodesIn(0, 1'000)), json::parse(R"([[100000, null, "NotObserved", 109000, 95.0],
+        [140000, 150000, "Observed", null, 99.0]])"));
+    // It overlaps what begins by the last tick it was seen on, and nothing later.
+    EXPECT_EQ(episodesIn(109, 130).size(), 1u);
+    EXPECT_EQ(episodesIn(110, 130), json::array());
+}
+
+TEST_F(AnomalyEpisodesTest, AnEpisodeWithoutAnObservedEndStaysSoWhenTheNextOwnerSeesNone) {
+    passesAt(100, 110, 95, 95);
+    startOwner();
+    passesAt(140, 150, 20);
+    const json ended = json::parse(R"([[100000, null, "NotObserved", 109000, 95.0], [100000, null, "NotObserved", 109000, 95.0]])");
+    EXPECT_EQ(outline(episodesIn(0, 1'000)), ended);
+    EXPECT_EQ(episodesIn(109, 130).size(), 2u);
+    EXPECT_EQ(episodesIn(110, 130), json::array());
+}
+
+TEST_F(AnomalyEpisodesTest, AnEpisodeNeverSpansARecoveryAndIsAnsweredWhileRecoveringAndFailed) {
+    passesAt(100, 110, 95);
+    isSavingRefused = true;
+    passAt(110, 95); // Kept, and saved once saving works again.
+    ASSERT_EQ(owner->monitor.state(), MonitoringState::Recovering);
+    passAt(111, 99); // The first attempt fails as well: a new generation began.
+    json answer = answerTo({{"from", 0}, {"to", 1'000'000}});
+    EXPECT_EQ(answer.at("monitoringState"), "Recovering");
+    EXPECT_EQ(outline(answer.at("episodes")), json::parse(R"([[100000, null, "NotObserved", 109000, 95.0]])"));
+    isSavingRefused = false;
+    passesAt(113, 120, 99);
+    ASSERT_EQ(owner->monitor.state(), MonitoringState::Operating);
+    EXPECT_EQ(outline(episodesIn(0, 1'000)), json::parse(R"([[100000, null, "NotObserved", 110000, 95.0],
+        [113000, null, "InProgress", 119000, 99.0]])"));
+
+    isSavingRefused = true;
+    for (const int second : {120, 121, 123, 127}) passAt(second, 99);
+    answer = answerTo({{"from", 0}, {"to", 1'000'000}});
+    EXPECT_EQ(answer.at("monitoringState"), "Failed");
+    EXPECT_EQ(outline(answer.at("episodes")), json::parse(R"([[100000, null, "NotObserved", 110000, 95.0],
+        [113000, null, "NotObserved", 119000, 99.0]])"));
+}
+
+TEST_F(AnomalyEpisodesTest, AnEpisodeGoesOnAcrossASuspension) {
+    passesAt(100, 110, 95);
+    notifyPower(detail::PowerEvent::Suspend);
+    now = std::chrono::steady_clock::time_point{2000s};
+    notifyPower(detail::PowerEvent::Resume);
+    passesAt(2000, 2010, 97);
+    EXPECT_EQ(outline(episodesIn(0, 10'000)), json::parse(R"([[100000, null, "InProgress", 2009000, 97.0]])"));
+    passesAt(2010, 2015, 20);
+    EXPECT_EQ(outline(episodesIn(500, 600)), json::parse(R"([[100000, 2010000, "Observed", null, 97.0]])"));
+}
+
+TEST_F(AnomalyEpisodesTest, AnEpisodeWithoutAnObservedEndStopsBeforeTheNextGenerationAlsoWhenTheMachineSleptMeanwhile) {
+    passesAt(100, 110, 95);
+    isSavingRefused = true;
+    passAt(110, 95);
+    notifyPower(detail::PowerEvent::Suspend);
+    now = std::chrono::steady_clock::time_point{2000s};
+    notifyPower(detail::PowerEvent::Resume);
+    isSavingRefused = false;
+    passesAt(2000, 2010, 20); // One suspension gap covers the recovery too, so only the ticks tell.
+    const json gaps = MonitoringClient(channel).request("gaps", {{"from", 0}, {"to", 10'000'000}}).result->at("gaps");
+    ASSERT_EQ(gaps.size(), 1u);
+    ASSERT_EQ(gaps[0].at("cause"), "Suspension");
+    EXPECT_EQ(outline(episodesIn(0, 10'000)), json::parse(R"([[100000, null, "NotObserved", 110000, 95.0]])"));
+    EXPECT_EQ(episodesIn(1'000, 10'000), json::array());
 }
 
 }  // namespace

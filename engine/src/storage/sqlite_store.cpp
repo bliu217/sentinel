@@ -2363,6 +2363,22 @@ std::vector<RankedProcessGroup> SQLiteReader::readTopProcessGroups(const Process
 
 namespace {
 
+/** Read a gap whose start, end and cause are three columns from `column` on. */
+[[nodiscard]] MonitoringGap readGap(const Statement& gaps, int column) {
+    sqlite3_stmt* const row = gaps.get();
+    return {fromMillis(sqlite3_column_int64(row, column)), fromMillis(sqlite3_column_int64(row, column + 1)),
+        readGapCause(sqlite3_column_int64(row, column + 2))};
+}
+
+/** Every gap, in order of time; none when the database predates them. */
+[[nodiscard]] std::vector<MonitoringGap> readAllGaps(sqlite3* db) {
+    std::vector<MonitoringGap> output;
+    const auto gaps = prepareIfTableExists(db, "monitoring_gaps",
+        "SELECT start_utc_ms,end_utc_ms,cause FROM monitoring_gaps ORDER BY start_utc_ms,id");
+    while (gaps && gaps->stepRow()) output.push_back(readGap(*gaps, 0));
+    return output;
+}
+
 /** ` WHERE event_type IN (...)` for `types`, or nothing when empty, which selects every type. */
 [[nodiscard]] std::string typeCondition(const std::vector<detection::EventType>& types) {
     std::string list;
@@ -2400,6 +2416,11 @@ void readEpisodeEvents(sqlite3* db, const EpisodeQuery& query, EpisodeFinder& fi
         }
     }
     return merged;
+}
+
+/** When an episode whose end is not Observed was last seen: on its last tick, or else as far as gaps tell. */
+[[nodiscard]] std::optional<std::int64_t> findLastHeld(const FoundEpisode& episode) {
+    return episode.ticks.lastHeld() ? episode.ticks.lastHeld() : episode.generationEnd;
 }
 
 /** Hands each tick, given in order of time, to the episodes it belongs to. */
@@ -2460,14 +2481,32 @@ void readEpisodeTicks(sqlite3* db, std::span<FoundEpisode* const> episodes, cons
 
 std::vector<StoredEpisode> SQLiteReader::readEpisodes(const EpisodeQuery& query) const {
     std::vector<StoredEpisode> output;
+    // Asked before and after, an episode that was in progress when the events were read is in one of the answers:
+    // it takes several sampling passes to start one and end it again.
+    const LiveEpisodes liveBefore = query.readLive ? query.readLive() : LiveEpisodes{};
     const ReadSnapshot snapshot(db_);
-    EpisodeFinder finder(query);
+    EpisodeFinder finder(query, readAllGaps(db_));
     readEpisodeEvents(db_, query, finder);
-    std::vector<FoundEpisode> found = finder.finish();
+    const LiveEpisodes liveAfter = query.readLive ? query.readLive() : LiveEpisodes{};
+    std::vector<LiveEpisode> live;
+    for (const auto* episodes : {&liveBefore.saved, &liveBefore.beingSaved, &liveAfter.saved, &liveAfter.beingSaved}) {
+        live.insert(live.end(), episodes->begin(), episodes->end());
+    }
+    std::vector<FoundEpisode> found = finder.finish(live);
+    const std::int64_t from = millis(query.from);
+    const auto readTicksOf = [&](bool isOverlapUnsure) {
+        std::vector<FoundEpisode*> episodes;
+        for (FoundEpisode& episode : found) {
+            if (episode.isOverlapUnsure == isOverlapUnsure) episodes.push_back(&episode);
+        }
+        readEpisodeTicks(db_, episodes, shouldStop_.get());
+    };
+    readTicksOf(true);
+    std::erase_if(found, [from](const FoundEpisode& episode) {
+        return episode.isOverlapUnsure && findLastHeld(episode).value_or(INT64_MIN) < from;
+    });
     if (std::cmp_greater(found.size(), query.limit)) found.erase(found.begin() + static_cast<std::ptrdiff_t>(query.limit), found.end());
-    std::vector<FoundEpisode*> page;
-    for (FoundEpisode& episode : found) page.push_back(&episode);
-    readEpisodeTicks(db_, page, shouldStop_.get());
+    readTicksOf(false);
     AnomalyContextReader context(db_);
     const auto readEvent = [&context](const std::optional<EpisodeEvent>& event) -> std::optional<StoredAnomaly> {
         if (!event) return std::nullopt;
@@ -2478,7 +2517,7 @@ std::vector<StoredEpisode> SQLiteReader::readEpisodes(const EpisodeQuery& query)
     };
     for (const FoundEpisode& episode : found) {
         output.push_back({.type = episode.type, .started = readEvent(episode.started), .stopped = readEvent(episode.stopped),
-            .end = episode.end, .peak = episode.ticks.peak(), .position = episode.position});
+            .end = episode.end, .lastHeldUtcMilliseconds = findLastHeld(episode), .peak = episode.ticks.peak(), .position = episode.position});
     }
     return output;
 }
@@ -2497,9 +2536,7 @@ std::vector<StoredGap> SQLiteReader::readGaps(const GapQuery& query) const {
     gaps.bind(":after_id", query.after ? query.after->id : std::int64_t{0});
     gaps.bind(":limit", query.limit);
     while (gaps.stepRow()) {
-        sqlite3_stmt* const row = gaps.get();
-        output.push_back({sqlite3_column_int64(row, 0), MonitoringGap{fromMillis(sqlite3_column_int64(row, 1)),
-            fromMillis(sqlite3_column_int64(row, 2)), readGapCause(sqlite3_column_int64(row, 3))}});
+        output.push_back({sqlite3_column_int64(gaps.get(), 0), readGap(gaps, 1)});
     }
     return output;
 }

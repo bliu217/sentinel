@@ -208,6 +208,13 @@ template<class Item, class CursorOf>
         params, "episodes", pageSize);
 }
 
+/** `episodes` as storage knows them. */
+[[nodiscard]] std::vector<storage::LiveEpisode> toStorage(const std::vector<EpisodeInProgress>& episodes) {
+    std::vector<storage::LiveEpisode> live;
+    for (const EpisodeInProgress& episode : episodes) live.push_back({episode.type, episode.startedUtcMs});
+    return live;
+}
+
 /** An episode, or a sampling delay, which has a moment and a length instead of a start, an end and a peak. */
 [[nodiscard]] Json encodeEpisode(const storage::StoredEpisode& episode) {
     if (episode.type == detection::EventType::SamplingDelay) {
@@ -352,6 +359,7 @@ struct HistoryQueries::Impl {
     std::function<MonitoringState()> readState;
     std::chrono::milliseconds sampleInterval;
     detail::HistoryInputs inputs;
+    std::function<LiveEpisodes()> readLiveEpisodes;
 
     [[nodiscard]] bool isPast(SteadyClock::time_point deadline) const { return inputs.steadyNow() >= deadline; }
 
@@ -381,7 +389,13 @@ struct HistoryQueries::Impl {
     }
 
     [[nodiscard]] Json episodes(const Json& params, SteadyClock::time_point deadline) const {
-        const auto page = parseEpisodeQuery(params, inputs.pageSize);
+        auto page = parseEpisodeQuery(params, inputs.pageSize);
+        if (readLiveEpisodes) {
+            page.query.readLive = [this] {
+                const LiveEpisodes live = readLiveEpisodes();
+                return storage::LiveEpisodes{toStorage(live.saved), toStorage(live.beingSaved)};
+            };
+        }
         std::vector<storage::StoredEpisode> found = open(deadline)->readEpisodes(page.query);
         Json next = endPage(found, page.size, [](const storage::StoredEpisode& episode) { return episode.position; });
         Json list = Json::array();
@@ -456,12 +470,14 @@ struct HistoryQueries::Impl {
 };
 
 HistoryQueries::HistoryQueries(std::filesystem::path database, std::function<MonitoringState()> readState,
-    std::chrono::milliseconds sampleInterval)
-    : HistoryQueries(std::move(database), std::move(readState), sampleInterval, detail::HistoryInputs{}) {}
+    std::chrono::milliseconds sampleInterval, std::function<LiveEpisodes()> readLiveEpisodes)
+    : HistoryQueries(std::move(database), std::move(readState), sampleInterval, detail::HistoryInputs{},
+          std::move(readLiveEpisodes)) {}
 
 HistoryQueries::HistoryQueries(std::filesystem::path database, std::function<MonitoringState()> readState,
-    std::chrono::milliseconds sampleInterval, detail::HistoryInputs inputs)
-    : impl_(std::make_unique<Impl>(std::move(database), std::move(readState), sampleInterval, std::move(inputs))) {
+    std::chrono::milliseconds sampleInterval, detail::HistoryInputs inputs, std::function<LiveEpisodes()> readLiveEpisodes)
+    : impl_(std::make_unique<Impl>(std::move(database), std::move(readState), sampleInterval, std::move(inputs),
+          std::move(readLiveEpisodes))) {
     if (!impl_->readState || !impl_->inputs.steadyNow || impl_->inputs.pageSize < 1
         || impl_->sampleInterval <= std::chrono::milliseconds::zero()) {
         throw std::invalid_argument("History queries require a state reader, a clock, a page size, and a sample interval");

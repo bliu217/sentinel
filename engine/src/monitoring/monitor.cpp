@@ -119,6 +119,8 @@ struct Monitor::Impl {
     std::unique_ptr<detail::MonitoringEngine> engine;
     detection::AnomalyDetector detector;
     std::optional<detail::PendingTick> pending;
+    /** The episodes that `pending` starts in this generation. Guarded by `statusMutex`. */
+    std::vector<EpisodeInProgress> episodesBeingSaved;
     std::optional<SteadyClock::time_point> successfulSince;
     std::optional<SteadyClock::time_point> gapStarted;
     std::optional<SteadyClock::time_point> lastCoverageReport;
@@ -327,7 +329,21 @@ struct Monitor::Impl {
         if (!lastSavedUtc || *lastSavedUtc < pending->utc) lastSavedUtc = pending->utc;
         // A pass replayed from an earlier generation cannot reopen an episode in this one.
         if (pending->generation == status.generation) trackEpisodes(pending->anomalies, pending->utc);
+        episodesBeingSaved.clear();
         pending.reset();
+    }
+
+    [[nodiscard]] static EpisodeInProgress startEpisode(const detection::DetectionEvent& event, UtcClock::time_point tickUtc) {
+        return {event.type, toMilliseconds(event.occurredAtUtc.value_or(tickUtc)), event.value};
+    }
+
+    /** Have readers know of the episodes that `pending` starts before the database does. */
+    void announcePendingEpisodes() {
+        const std::lock_guard lock(statusMutex);
+        for (const attribution::AnomalyEvent& anomaly : pending->anomalies) {
+            if (anomaly.detection.state != detection::EventState::Started) continue;
+            episodesBeingSaved.push_back(startEpisode(anomaly.detection, pending->utc));
+        }
     }
 
     void trackEpisodes(const std::vector<attribution::AnomalyEvent>& anomalies, UtcClock::time_point tickUtc) {
@@ -337,7 +353,7 @@ struct Monitor::Impl {
             if (event.state == detection::EventState::Occurred) continue;
             std::erase_if(episodes, [&](const EpisodeInProgress& episode) { return episode.type == event.type; });
             if (event.state == detection::EventState::Started) {
-                episodes.push_back({event.type, toMilliseconds(event.occurredAtUtc.value_or(tickUtc)), event.value});
+                episodes.push_back(startEpisode(event, tickUtc));
             }
         }
     }
@@ -425,6 +441,7 @@ struct Monitor::Impl {
                 isEndingSuspensionGap ? storage::GapCause::Suspension : storage::GapCause::Recovery};
         }
         pending = std::move(tick);
+        announcePendingEpisodes();
         if (savePending()) finishSuccessfulPass();
     }
 
@@ -508,6 +525,7 @@ struct Monitor::Impl {
                         ++status.health.recoveryAttempts;
                         ++status.generation;
                         status.episodesInProgress.clear();
+                        episodesBeingSaved.clear();
                         status.health.nextRecoveryUtcMs.reset();
                         status.health.system = {};
                         status.health.processes = {};
@@ -591,6 +609,11 @@ MonitoringStatus Monitor::read() const {
 MonitoringState Monitor::state() const {
     const std::lock_guard lock(impl_->statusMutex);
     return impl_->status.health.state;
+}
+
+LiveEpisodes Monitor::liveEpisodes() const {
+    const std::lock_guard lock(impl_->statusMutex);
+    return {impl_->status.episodesInProgress, impl_->episodesBeingSaved};
 }
 
 void Monitor::run(std::stop_token stop) {
