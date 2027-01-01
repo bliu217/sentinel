@@ -99,6 +99,38 @@ private:
     std::thread reader_;
 };
 
+/**
+ * A desktop that is never shown, in the user's own window station, where a dialog of a process started on it
+ * disturbs nobody. While it lives, processes that this one starts show no error reporting of Windows either,
+ * which would appear on the user's desktop.
+ */
+class HiddenDesktop {
+public:
+    explicit HiddenDesktop(std::wstring name) : name_(std::move(name)),
+        errorMode_(SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX)),
+        desktop_(CreateDesktopW(name_.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr)) {}
+    ~HiddenDesktop() {
+        if (desktop_ != nullptr) CloseDesktop(desktop_);
+        SetErrorMode(errorMode_);
+    }
+    HiddenDesktop(const HiddenDesktop&) = delete;
+    HiddenDesktop& operator=(const HiddenDesktop&) = delete;
+    /**
+     * Whether a dialog would stay on it. In a window station without a screen, as of a service, the C runtime
+     * shows its dialogs on the user's desktop instead.
+     */
+    [[nodiscard]] bool isUsable() const {
+        USEROBJECTFLAGS station{};
+        return desktop_ != nullptr && GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS, &station,
+            sizeof(station), nullptr) && (station.dwFlags & WSF_VISIBLE) != 0;
+    }
+    [[nodiscard]] const std::wstring& name() const noexcept { return name_; }
+private:
+    std::wstring name_;
+    UINT errorMode_;
+    HDESK desktop_;
+};
+
 /** The kind of a reply's error, prefixed with who reported it, such as `helper:NotRunning`; empty for a result. */
 [[nodiscard]] std::string errorOf(const json& reply) {
     if (!reply.is_object() || !reply.contains("error")) return {};
@@ -361,6 +393,20 @@ TEST_F(DesktopHelperTest, RepliesReadyWhenTheInputClosesAreAllWrittenInFullBefor
 
     EXPECT_EQ(helper->exitCode(5s), 0u);
     for (int id = 0; id < COUNT; ++id) EXPECT_EQ(errorOf(helper->awaitReply(id)), "helper:StopNotAllowed") << id;
+}
+
+TEST_F(DesktopHelperTest, HelperThatAbortsExitsWithAnotherCodeInsteadOfShowingADialog) {
+    const HiddenDesktop desktop(L"sentinel-" + channel);
+    // Without one, a helper that did show a dialog would show it to the user.
+    if (!desktop.isUsable()) GTEST_SKIP() << "No hidden desktop can be made here";
+    SetEnvironmentVariableW(L"SENTINEL_TEST_CRASH", L"1");
+    StdioProcess crashing(installation / "sentinel-desktop-helper.exe", nullptr, desktop.name());
+    SetEnvironmentVariableW(L"SENTINEL_TEST_CRASH", nullptr);
+
+    crashing.sendLine(R"({"id":1,"command":"query","method":"status"})");
+
+    // What `abort` exits with when it neither shows a dialog nor reports the crash to Windows.
+    EXPECT_EQ(crashing.exitCode(10s), 3u);
 }
 
 TEST_F(DesktopHelperTest, StartRepliesOnceTheOwnerAnswersAndTheOwnerOutlivesTheHelper) {

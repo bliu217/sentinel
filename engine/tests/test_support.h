@@ -139,8 +139,9 @@ private:
 /** A windowless process run over real stdio pipes, which exits when its standard input closes. */
 class StdioProcess {
 public:
-    /** Start `executable`, in `job` if one is given. */
-    explicit StdioProcess(const std::filesystem::path& executable, const Job* job = nullptr) {
+    /** Start `executable`, in `job` if one is given, and on the desktop named `desktop` instead of this process's. */
+    explicit StdioProcess(const std::filesystem::path& executable, const Job* job = nullptr,
+        std::wstring desktop = {}) {
         Handle childInput;
         Handle childOutput;
         createPipe(childInput, input_);
@@ -156,6 +157,7 @@ public:
         startup.hStdInput = childInput.get();
         startup.hStdOutput = childOutput.get();
         startup.hStdError = nul.get();
+        if (!desktop.empty()) startup.lpDesktop = desktop.data();
         PROCESS_INFORMATION started{};
         if (!CreateProcessW(executable.c_str(), nullptr, nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
                 nullptr, nullptr, &startup, &started)) throw std::runtime_error("Cannot start " + executable.string());

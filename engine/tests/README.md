@@ -21,7 +21,8 @@ JSON lines to the real helper process, and checks its replies: results and typed
 answered while a slow query waits, malformed and unknown requests, refusal to stop the owner, each way a start
 can fail, a start from a job that ends the helper, autostart in each state of the Startup apps switch, a slow autostart
 command that holds up only later ones, and the exit when stdin closes, also when nobody reads stdout, with the owner left running.
-That a crash of the helper shows no dialog is checked by hand, because nothing a request says makes it crash.
+A helper made to abort, as an exception that nothing catches does, must exit without a dialog. It runs on a desktop
+that is never shown, so that a failure of this test shows nothing to the user either.
 
 ## Layout
 
@@ -37,7 +38,7 @@ That a crash of the helper shows no dialog is checked by hand, because nothing a
 | `install_test.cpp` | Installing exactly the four executables, the default folder of the person installing and prefixes given instead, a prefix relative to the folder the command runs in, refusal without any change while an owner runs, starts during the install, or cannot be asked, replacing an adapter that a client is running, later deletion of its old copies, and putting everything back after a failure halfway, also when the new adapter is already running |
 | `monitoring_test_owner.cpp` | `sentinel_test_owner`: a separate-process owner, plus helpers that send Ctrl+C or Ctrl+Break to, or close, another process's console |
 | `monitoring_cli_paths.cpp` | Data-path substitutes linked into `sentinel_test_cli` and `sentinel_test_background`, so the production entry points never touch the user's data |
-| `monitoring_cli_channel.cpp` | The owner channel substitute linked into both and into `sentinel_test_desktop_helper`, read from `SENTINEL_TEST_CHANNEL` |
+| `monitoring_cli_channel.cpp` | The owner channel substitute linked into both and into `sentinel_test_desktop_helper`, read from `SENTINEL_TEST_CHANNEL`, which also crashes the process when `SENTINEL_TEST_CRASH` is set |
 | `autostart_test_location.cpp` | The registry location substitute linked into `sentinel_test_cli` and `sentinel_test_desktop_helper`, read from `SENTINEL_TEST_REGISTRY_KEY`, so no test touches the user's sign-in entries, with a gate that holds up an autostart command |
 | `test_environment.h` | How the substitutes above read their environment variables |
 | `monitoring_cli_gate.h` | How both hold a process at a gate while a test looks at it |
@@ -90,6 +91,7 @@ These stay manual:
 | Real sign-in and sign-out | A job has no interactive sign-in of its own to end and repeat, and the runner is Windows Server rather than Windows 11 |
 | Restart and shutdown | Either ends the runner, and the job with it |
 | Sleep | Hosted runners cannot sleep and resume |
+| No dialog when the desktop helper crashes by a Windows exception, such as an access violation | A test can only tell by letting Windows show its error report, which would be on the user's desktop. Aborting is tested |
 | The Startup apps switch | It is set by hand in Windows 11 Settings or Task Manager, which store its state in their own way |
 | The live WSL host test | WSL does not run on the runner. The test runs locally, in a non-elevated suite, while WSL is running |
 | The install rules asking the production CLI | The install tests always substitute that CLI, so that none reaches the user's owner, and CI runs no other install |
