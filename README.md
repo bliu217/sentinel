@@ -182,10 +182,13 @@ process groups captured with them. [ADR 0009](docs/adr/0009-lossless-compression
 
 - **How much fits:** a packed tick takes about 130 bytes instead of about 1.4 KB, so 30 days of continuous recording
   take roughly 350 MB. The default 2 GiB cap leaves ample room for them; unpacked, it held about 17 days.
-- **History from before the upgrade** is packed too, oldest first, one block a second: about two and a half hours for 30
-  days. An owner that stops partway goes on at its next start. Ticks with per-process rows from old versions stay as they are.
+- **History from before the upgrade** is packed too, oldest first, at about one block a second. For 30 days that comes to about
+  two and a half hours, calculated from the number of blocks and the rate observed over the first half, not measured to the
+  end, so rare worst cases over the full conversion were not observed at real pace. An owner that stops partway goes on at
+  its next start. Ticks with per-process rows from old versions stay as they are.
 - **Packing gives way** to sampling passes, saves and a stop. The space it frees goes back to the file, also when the database
   has reached its size cap, and no tick is deleted to make room for packing.
+  The write that ends a step cannot be cut short, so on a very slow disk it can still cause a sampling delay.
 - **A failure** leaves the ticks as they were and is reported in the diagnostics as `persistence` / `packing`, the same one
   at most once a day. Packing goes on with newer ticks, and tries again within about an hour. Monitoring continues.
 
