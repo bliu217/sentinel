@@ -97,25 +97,44 @@ public:
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
 }
 
+struct CloseConnection {
+    void operator()(sqlite3* db) const noexcept { sqlite3_close(db); }
+};
+using Connection = std::unique_ptr<sqlite3, CloseConnection>;
+
+struct FinalizeStatement {
+    void operator()(sqlite3_stmt* statement) const noexcept { sqlite3_finalize(statement); }
+};
+using PreparedStatement = std::unique_ptr<sqlite3_stmt, FinalizeStatement>;
+
+/** Open `database`, or fail the test and return nothing. */
+[[nodiscard]] Connection openConnection(const std::filesystem::path& database) {
+    sqlite3* db = nullptr;
+    const int result = sqlite3_open16(database.c_str(), &db);
+    // SQLite also returns a connection to close when it could not open the file.
+    Connection connection(db);
+    EXPECT_EQ(result, SQLITE_OK);
+    if (result != SQLITE_OK) connection.reset();
+    return connection;
+}
+
 /** Run `sql` on its own connection, enforcing foreign keys as the owner does. */
 void executeSql(const std::filesystem::path& database, const char* sql) {
-    sqlite3* db = nullptr;
-    ASSERT_EQ(sqlite3_open16(database.c_str(), &db), SQLITE_OK);
-    const auto close = std::unique_ptr<sqlite3, decltype(&sqlite3_close)>(db, &sqlite3_close);
-    ASSERT_EQ(sqlite3_exec(db, "PRAGMA foreign_keys=ON", nullptr, nullptr, nullptr), SQLITE_OK);
-    ASSERT_EQ(sqlite3_exec(db, sql, nullptr, nullptr, nullptr), SQLITE_OK) << sqlite3_errmsg(db);
+    const Connection db = openConnection(database);
+    ASSERT_NE(db, nullptr);
+    ASSERT_EQ(sqlite3_exec(db.get(), "PRAGMA foreign_keys=ON", nullptr, nullptr, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db.get(), sql, nullptr, nullptr, nullptr), SQLITE_OK) << sqlite3_errmsg(db.get());
 }
 
 [[nodiscard]] std::int64_t countRows(const std::filesystem::path& database, const std::string& tableAndFilter) {
-    sqlite3* db = nullptr;
-    sqlite3_stmt* query = nullptr;
-    std::int64_t count = -1;
-    if (sqlite3_open16(database.c_str(), &db) == SQLITE_OK &&
-        sqlite3_prepare_v2(db, ("SELECT count(*) FROM " + tableAndFilter).c_str(), -1, &query, nullptr) == SQLITE_OK &&
-        sqlite3_step(query) == SQLITE_ROW) count = sqlite3_column_int64(query, 0);
-    sqlite3_finalize(query);
-    sqlite3_close(db);
-    return count;
+    const Connection db = openConnection(database);
+    if (!db) return -1;
+    sqlite3_stmt* prepared = nullptr;
+    const int result = sqlite3_prepare_v2(
+        db.get(), ("SELECT count(*) FROM " + tableAndFilter).c_str(), -1, &prepared, nullptr);
+    const PreparedStatement query(prepared);
+    if (result != SQLITE_OK || sqlite3_step(query.get()) != SQLITE_ROW) return -1;
+    return sqlite3_column_int64(query.get(), 0);
 }
 
 /** No query reaches a row whose owner is gone, so orphans are looked for in the tables themselves. */
