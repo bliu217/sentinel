@@ -41,6 +41,7 @@ That a crash of the helper shows no dialog is checked by hand, because nothing a
 | `test_environment.h` | How the substitutes above read their environment variables |
 | `monitoring_cli_gate.h` | How both hold a process at a gate while a test looks at it |
 | `current_user_sid.h` | The current user's SID, for tests that open an owner endpoint themselves |
+| `test_support.h` | What the test executables share: an owner scripted by hand, gates, jobs, a process run over stdio pipes, and the check that an executable links no engine code |
 
 `SystemCollector` stays out of unit tests. Its CPU transform logic is tested separately; the Win32 reads are thin wrappers.
 

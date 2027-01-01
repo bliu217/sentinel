@@ -1,6 +1,6 @@
 #include "sentinel/monitoring/client.h"
 #include "sentinel/text_encoding.h"
-#include "current_user_sid.h"
+#include "test_support.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -10,13 +10,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cstddef>
-#include <cstdint>
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
 #include <future>
-#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -32,74 +29,23 @@ using nlohmann::json;
 
 namespace {
 
-struct HandleCloser {
-    void operator()(HANDLE handle) const noexcept { CloseHandle(handle); }
-};
-using Handle = std::unique_ptr<void, HandleCloser>;
-
 struct LocalFreer {
     void operator()(void* memory) const noexcept { LocalFree(memory); }
 };
 
-/** The directory of this test binary, where the build writes every executable. */
-[[nodiscard]] std::filesystem::path executableDirectory() {
-    std::wstring path(32768, L'\0');
-    path.resize(GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size())));
-    return std::filesystem::path(path).parent_path();
-}
-
-[[nodiscard]] std::wstring quote(const std::filesystem::path& path) { return L"\"" + path.wstring() + L"\""; }
-
-[[nodiscard]] std::string readFile(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-}
-
-[[nodiscard]] std::wstring pipeName(const std::wstring& channel) {
-    return L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel;
-}
-
 /** A desktop helper run over real stdio pipes, as Electron's main process runs it. */
 class HelperProcess {
 public:
-    explicit HelperProcess(const std::filesystem::path& executable, HANDLE job = nullptr) {
-        Handle childInput;
-        Handle childOutput;
-        createPipe(childInput, input_);
-        createPipe(output_, childOutput);
-        // Only the child's ends are inherited.
-        SetHandleInformation(input_.get(), HANDLE_FLAG_INHERIT, 0);
-        SetHandleInformation(output_.get(), HANDLE_FLAG_INHERIT, 0);
-        STARTUPINFOW startup{};
-        startup.cb = sizeof(startup);
-        startup.dwFlags = STARTF_USESTDHANDLES;
-        startup.hStdInput = childInput.get();
-        startup.hStdOutput = childOutput.get();
-        PROCESS_INFORMATION started{};
-        if (!CreateProcessW(executable.c_str(), nullptr, nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
-                nullptr, nullptr, &startup, &started)) throw std::runtime_error("Cannot start the helper");
-        const Handle thread(started.hThread);
-        process_.reset(started.hProcess);
-        if (job != nullptr && !AssignProcessToJobObject(job, process_.get())) {
-            TerminateProcess(process_.get(), 99);
-            throw std::runtime_error("Cannot put the helper in the job");
-        }
-        ResumeThread(thread.get());
-        reader_ = std::thread([this] { readOutput(); });
-    }
+    explicit HelperProcess(const std::filesystem::path& executable, const Job* job = nullptr)
+        : process_(executable, job), reader_([this] { readReplies(); }) {}
     ~HelperProcess() {
-        closeInput();
-        if (WaitForSingleObject(process_.get(), 2000) != WAIT_OBJECT_0) TerminateProcess(process_.get(), 99);
+        process_.end();
         reader_.join();
     }
     HelperProcess(const HelperProcess&) = delete;
     HelperProcess& operator=(const HelperProcess&) = delete;
 
-    void sendLine(const std::string& text) const {
-        const std::string line = text + "\n";
-        DWORD transferred{};
-        ASSERT_TRUE(WriteFile(input_.get(), line.data(), static_cast<DWORD>(line.size()), &transferred, nullptr));
-    }
+    void sendLine(const std::string& text) const { process_.sendLine(text); }
     void send(const json& request) const { sendLine(request.dump()); }
     /** The first reply not yet taken whose id is `id`, waiting up to `wait` for it; null if none came. */
     [[nodiscard]] json awaitReply(const json& id, std::chrono::milliseconds wait = 15s) {
@@ -123,93 +69,34 @@ public:
         return awaitReply(id);
     }
     /** Close the helper's stdin, as when the app ends. */
-    void closeInput() { input_.reset(); }
+    void closeInput() { process_.closeInput(); }
     /** The exit code, if the helper exits within `limit`. */
-    [[nodiscard]] std::optional<DWORD> exitCode(std::chrono::milliseconds limit) const {
-        if (WaitForSingleObject(process_.get(), static_cast<DWORD>(limit.count())) != WAIT_OBJECT_0) return std::nullopt;
-        DWORD code{};
-        GetExitCodeProcess(process_.get(), &code);
-        return code;
-    }
+    [[nodiscard]] std::optional<DWORD> exitCode(std::chrono::milliseconds limit) const { return process_.exitCode(limit); }
 private:
-    /** Create a pipe whose two ends a child process inherits. */
-    static void createPipe(Handle& readEnd, Handle& writeEnd) {
-        SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
-        HANDLE createdRead{};
-        HANDLE createdWrite{};
-        if (!CreatePipe(&createdRead, &createdWrite, &inheritable, 0)) {
-            throw std::runtime_error("Cannot create the helper's pipes");
-        }
-        readEnd.reset(createdRead);
-        writeEnd.reset(createdWrite);
-    }
-    void readOutput() {
-        std::string pending;
-        char chunk[4096];
-        DWORD size{};
-        while (ReadFile(output_.get(), chunk, sizeof(chunk), &size, nullptr) && size > 0) {
-            pending.append(chunk, size);
-            for (std::size_t end; (end = pending.find('\n')) != std::string::npos; pending.erase(0, end + 1)) {
-                json reply = json::parse(pending.substr(0, end), nullptr, false);
-                // Every line is a reply: an object with an id, and either a result or an error.
-                if (!reply.is_object() || !reply.contains("id") || reply.contains("result") == reply.contains("error")) {
-                    ADD_FAILURE() << "Not a reply: " << pending.substr(0, end);
-                    continue;
-                }
-                const std::lock_guard lock(mutex_);
-                replies_.push_back(std::move(reply));
-                changed_.notify_all();
+    void readReplies() {
+        process_.readLines([this](const std::string& line) {
+            json reply = json::parse(line, nullptr, false);
+            // Every line is a reply: an object with an id, and either a result or an error.
+            if (!reply.is_object() || !reply.contains("id") || reply.contains("result") == reply.contains("error")) {
+                ADD_FAILURE() << "Not a reply: " << line;
+                return;
             }
-        }
+            const std::lock_guard lock(mutex_);
+            replies_.push_back(std::move(reply));
+            changed_.notify_all();
+        });
         const std::lock_guard lock(mutex_);
         hasEnded_ = true;
         changed_.notify_all();
     }
-    Handle input_;
-    Handle output_;
-    Handle process_;
-    std::thread reader_;
+    StdioProcess process_;
     std::mutex mutex_;
     std::condition_variable changed_;
     std::vector<json> replies_;
     bool hasEnded_{false};
     int lastId_{0};
-};
-
-/** A hand-written owner endpoint that answers one request with a fixed response. */
-class ScriptedOwner {
-public:
-    ScriptedOwner(const std::wstring& channel, std::string response)
-        : name_(pipeName(channel)),
-          pipe_(CreateNamedPipeW(name_.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-              PIPE_TYPE_BYTE | PIPE_WAIT, 1, 0, 0, 0, nullptr)),
-          server_([this, response = std::move(response)] { serve(response); }) {}
-    ~ScriptedOwner() {
-        // Release a server still waiting because the client never connected.
-        const HANDLE unblock = CreateFileW(name_.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (unblock != INVALID_HANDLE_VALUE) CloseHandle(unblock);
-        server_.join();
-    }
-    ScriptedOwner(const ScriptedOwner&) = delete;
-    ScriptedOwner& operator=(const ScriptedOwner&) = delete;
-private:
-    void serve(const std::string& response) const {
-        if (!ConnectNamedPipe(pipe_.get(), nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) return;
-        std::uint32_t size{};
-        DWORD transferred{};
-        if (!ReadFile(pipe_.get(), &size, sizeof(size), &transferred, nullptr)) return;
-        std::string request(size, '\0');
-        if (!ReadFile(pipe_.get(), request.data(), size, &transferred, nullptr)) return;
-        size = static_cast<std::uint32_t>(response.size());
-        WriteFile(pipe_.get(), &size, sizeof(size), &transferred, nullptr);
-        WriteFile(pipe_.get(), response.data(), size, &transferred, nullptr);
-        std::byte acknowledgement{};
-        static_cast<void>(ReadFile(pipe_.get(), &acknowledgement, 1, &transferred, nullptr));
-        DisconnectNamedPipe(pipe_.get());
-    }
-    std::wstring name_;
-    Handle pipe_;
-    std::thread server_;
+    // Last, so that it starts once the members it uses exist.
+    std::thread reader_;
 };
 
 /** The kind of a reply's error, prefixed with who reported it, such as `helper:NotRunning`; empty for a result. */
@@ -218,36 +105,6 @@ private:
     const json& error = reply.at("error");
     EXPECT_FALSE(error.at("message").get<std::string>().empty()) << reply.dump();
     return error.at("source").get<std::string>() + ":" + error.at("kind").get<std::string>();
-}
-
-/** Owners started while this lives wait before they create their endpoint, until it is opened. */
-class StartGate {
-public:
-    explicit StartGate(const std::wstring& channel) {
-        const std::wstring name = L"Local\\start-gate-" + channel;
-        event_.reset(CreateEventW(nullptr, TRUE, FALSE, name.c_str()));
-        SetEnvironmentVariableW(L"SENTINEL_TEST_START_GATE", name.c_str());
-    }
-    ~StartGate() {
-        open();
-        SetEnvironmentVariableW(L"SENTINEL_TEST_START_GATE", nullptr);
-    }
-    StartGate(const StartGate&) = delete;
-    StartGate& operator=(const StartGate&) = delete;
-    void open() const { SetEvent(event_.get()); }
-private:
-    Handle event_;
-};
-
-/** A job such as some terminals keep what they start in, which its processes cannot leave. */
-[[nodiscard]] Handle createJob(DWORD limitFlags) {
-    Handle job(CreateJobObjectW(nullptr, nullptr));
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-    limits.BasicLimitInformation.LimitFlags = limitFlags;
-    if (!SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
-        throw std::runtime_error("Cannot create a job");
-    }
-    return job;
 }
 
 /**
@@ -278,7 +135,7 @@ protected:
         restartHelper();
     }
     /** Run a new helper, with the environment as it is now and optionally in a job. */
-    void restartHelper(HANDLE job = nullptr) {
+    void restartHelper(const Job* job = nullptr) {
         helper.reset();
         helper = std::make_unique<HelperProcess>(installation / "sentinel-desktop-helper.exe", job);
     }
@@ -529,7 +386,7 @@ TEST_F(DesktopHelperTest, StartSaysWhyTheOwnerEndedWithoutAnswering) {
 }
 
 TEST_F(DesktopHelperTest, StartGivesUpOnAnOwnerThatDoesNotAnswerWhileOtherRequestsAreAnswered) {
-    const StartGate gate(channel);
+    const Gate gate(START_GATE, channel);
     restartHelper();
     helper->send({{"id", "start"}, {"command", "start"}});
 
@@ -547,13 +404,13 @@ TEST_F(DesktopHelperTest, StartGivesUpOnAnOwnerThatDoesNotAnswerWhileOtherReques
 }
 
 TEST_F(DesktopHelperTest, StartSaysWhenTheOwnerMayEndWithWhatStartedTheHelper) {
-    const Handle harmless = createJob(0);
-    restartHelper(harmless.get());
+    const Job harmless(0);
+    restartHelper(&harmless);
     EXPECT_EQ(helper->ask({{"command", "start"}}).at("result"), json({{"mayEndWithCaller", false}}));
     EXPECT_EQ(MonitoringClient(channel).stopOwner(5s), StopOutcome::Exited);
 
-    const Handle deadly = createJob(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE);
-    restartHelper(deadly.get());
+    const Job deadly(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE);
+    restartHelper(&deadly);
     EXPECT_EQ(helper->ask({{"command", "start"}}).at("result"), json({{"mayEndWithCaller", true}}));
 }
 
@@ -619,14 +476,7 @@ TEST_F(DesktopHelperTest, AutostartThatCannotBeChangedSaysWhy) {
 }
 
 TEST(DesktopHelperLinkTest, HelperLinksNoSqliteOrCollectorCode) {
-    // SQLite's file header and one of its error messages, and the process collector's system call:
-    // only engine code has them.
-    for (const char* marker : {"SQLite format 3", "database disk image is malformed", "NtQuerySystemInformation"}) {
-        EXPECT_NE(readFile(executableDirectory() / "sentinel.exe").find(marker), std::string::npos) << marker;
-        const std::string helper = readFile(executableDirectory() / "sentinel-desktop-helper.exe");
-        EXPECT_FALSE(helper.empty());
-        EXPECT_EQ(helper.find(marker), std::string::npos) << marker;
-    }
+    expectNoEngineCode("sentinel-desktop-helper.exe");
 }
 
 }  // namespace
