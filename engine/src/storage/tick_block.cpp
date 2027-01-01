@@ -272,36 +272,61 @@ using DecompressorHandle = std::unique_ptr<std::remove_pointer_t<DECOMPRESSOR_HA
 }
 
 /** FNV-1a, which any single changed byte changes. */
-[[nodiscard]] std::int64_t checksumOf(const EncodedTickBlock& block) {
-    std::uint64_t hash = 14695981039346656037ULL;
-    const auto add = [&hash](std::byte value) { hash = (hash ^ std::to_integer<std::uint64_t>(value)) * 1099511628211ULL; };
-    for (const std::int64_t value : {block.firstUtcMilliseconds, block.tickCount}) {
+class Checksum {
+public:
+    void add(std::byte value) { hash_ = (hash_ ^ std::to_integer<std::uint64_t>(value)) * 1099511628211ULL; }
+    void add(std::int64_t value) {
         for (int shift = 0; shift < 64; shift += 8) add(static_cast<std::byte>(static_cast<std::uint64_t>(value) >> shift));
     }
-    std::ranges::for_each(block.data, add);
-    return static_cast<std::int64_t>(hash);
+    [[nodiscard]] std::int64_t value() const noexcept { return static_cast<std::int64_t>(hash_); }
+
+private:
+    std::uint64_t hash_ = 14695981039346656037ULL;
+};
+
+[[nodiscard]] std::int64_t checksumOf(std::span<const std::byte> data) {
+    Checksum checksum;
+    for (const std::byte value : data) checksum.add(value);
+    return checksum.value();
+}
+
+[[nodiscard]] std::int64_t checksumOf(const TickBlockHeader& header) {
+    Checksum checksum;
+    for (const std::int64_t value : {header.firstUtcMilliseconds, header.tickCount, header.formatVersion,
+            header.dataChecksum}) checksum.add(value);
+    return checksum.value();
 }
 
 }  // namespace
+
+void sealTickBlock(EncodedTickBlock& block) {
+    block.header.dataChecksum = checksumOf(block.data);
+    block.header.headerChecksum = checksumOf(block.header);
+}
+
+bool isIntact(const TickBlockHeader& header) { return header.headerChecksum == checksumOf(header); }
 
 EncodedTickBlock encodeTickBlock(const TickBlock& block) {
     BlockWriter writer;
     TickBlock source = block;
     transferBlock(writer, source);
-    EncodedTickBlock encoded{.firstUtcMilliseconds = block.ticks.front().utcMilliseconds,
-        .tickCount = static_cast<std::int64_t>(block.ticks.size()), .formatVersion = FORMAT_VERSION,
+    EncodedTickBlock encoded{.header = {.firstUtcMilliseconds = block.ticks.front().utcMilliseconds,
+        .tickCount = static_cast<std::int64_t>(block.ticks.size()), .formatVersion = FORMAT_VERSION},
         .data = compress(writer.bytes())};
-    encoded.checksum = checksumOf(encoded);
+    sealTickBlock(encoded);
     if (decodeTickBlock(encoded) != block) throw std::runtime_error("Packed ticks would not read back unchanged");
     return encoded;
 }
 
 TickBlock decodeTickBlock(const EncodedTickBlock& encoded) {
-    if (encoded.formatVersion > FORMAT_VERSION) {
+    const TickBlockHeader& header = encoded.header;
+    // Checked first: a version that only looks newer because it is damaged is damage.
+    if (!isIntact(header)) throw TickBlockError(SQLITE_CORRUPT, "A block of packed history is damaged");
+    if (header.formatVersion > FORMAT_VERSION) {
         throw TickBlockError(SQLITE_ERROR, "Packed history was written by a newer version of Sentinel (block format " +
-            std::to_string(encoded.formatVersion) + "; this version reads up to " + std::to_string(FORMAT_VERSION) + ")");
+            std::to_string(header.formatVersion) + "; this version reads up to " + std::to_string(FORMAT_VERSION) + ")");
     }
-    if (encoded.formatVersion != FORMAT_VERSION || encoded.checksum != checksumOf(encoded)) {
+    if (header.formatVersion != FORMAT_VERSION || header.dataChecksum != checksumOf(encoded.data)) {
         throw TickBlockError(SQLITE_CORRUPT, "A block of packed history is damaged");
     }
     try {

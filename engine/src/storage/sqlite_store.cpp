@@ -745,43 +745,84 @@ private:
         .observedUtcMilliseconds = sqlite3_column_int64(row, 5)};
 }
 
-/**
- * The blocks that may hold ticks in a range of time, in order of their first tick. Blocks can overlap,
- * because the clock can move backwards.
- */
+#define TICK_BLOCK_HEADER_COLUMNS "first_utc_ms,tick_count,format_version,data_checksum,header_checksum"
+
+/** Read a block's header from a row that has TICK_BLOCK_HEADER_COLUMNS in order from `column` on. */
+[[nodiscard]] TickBlockHeader readTickBlockHeader(const Statement& statement, int column) {
+    sqlite3_stmt* const row = statement.get();
+    return {.firstUtcMilliseconds = sqlite3_column_int64(row, column), .tickCount = sqlite3_column_int64(row, column + 1),
+        .formatVersion = sqlite3_column_int64(row, column + 2), .dataChecksum = sqlite3_column_int64(row, column + 3),
+        .headerChecksum = sqlite3_column_int64(row, column + 4)};
+}
+
+/** What the block index says about one block. */
+struct TickBlockEntry {
+    std::int64_t id{};
+    TickBlockHeader header;
+};
+
+/** Reads packed ticks; a database without blocks has none. */
 class TickBlockReader {
 public:
-    /** Blocks with ticks at or after `fromUtcMilliseconds` and before `toUtcMilliseconds`, and maybe one without. */
-    TickBlockReader(sqlite3* db, std::int64_t fromUtcMilliseconds, std::int64_t toUtcMilliseconds)
-        : blocks_(prepareIfTableExists(db, "tick_blocks", "SELECT first_utc_ms,tick_count,format_version,checksum,data FROM tick_blocks "
-              "WHERE first_utc_ms>?1 AND first_utc_ms<?2 ORDER BY first_utc_ms,id")) {
-        if (!blocks_) return;
-        blocks_->bind(1, fromUtcMilliseconds - TICK_BLOCK_LENGTH.count());
-        blocks_->bind(2, toUtcMilliseconds);
-        advance();
+    explicit TickBlockReader(sqlite3* db) : db_(db),
+        data_(prepareIfTableExists(db, "tick_blocks",
+            "SELECT " TICK_BLOCK_HEADER_COLUMNS ",data FROM tick_blocks WHERE id=?1")) {}
+
+    /**
+     * The blocks that may hold ticks at or after `fromUtcMilliseconds` and before `toUtcMilliseconds`,
+     * in order of their first tick. Throws TickBlockError when any block's header is damaged, whatever
+     * the range: its ticks could belong anywhere. So this reads every header, from the index alone.
+     */
+    [[nodiscard]] std::vector<TickBlockEntry> find(std::int64_t fromUtcMilliseconds, std::int64_t toUtcMilliseconds) const {
+        std::vector<TickBlockEntry> found;
+        if (!data_) return found;
+        Statement entries(db_, "SELECT id," TICK_BLOCK_HEADER_COLUMNS " FROM tick_blocks "
+            "INDEXED BY tick_blocks_header ORDER BY first_utc_ms,id");
+        while (entries.stepRow()) {
+            const TickBlockEntry entry = readEntry(entries);
+            if (!isIntact(entry.header)) throwDamaged();
+            const std::int64_t first = entry.header.firstUtcMilliseconds;
+            if (first > fromUtcMilliseconds - TICK_BLOCK_LENGTH.count() && first < toUtcMilliseconds) found.push_back(entry);
+        }
+        return found;
     }
-    /** When the next block starts; absent after the last one. */
-    [[nodiscard]] std::optional<std::int64_t> nextFirstUtcMilliseconds() const noexcept { return nextFirstUtc_; }
-    /** Unpack the next block, which there must be, and move on. Throws TickBlockError when it is unreadable. */
-    [[nodiscard]] TickBlock read() {
-        sqlite3_stmt* const row = blocks_->get();
-        EncodedTickBlock encoded{.firstUtcMilliseconds = sqlite3_column_int64(row, 0),
-            .tickCount = sqlite3_column_int64(row, 1), .formatVersion = sqlite3_column_int64(row, 2),
-            .checksum = sqlite3_column_int64(row, 3)};
-        const auto* data = static_cast<const std::byte*>(sqlite3_column_blob(row, 4));
-        encoded.data.assign(data, data + sqlite3_column_bytes(row, 4));
-        TickBlock block = decodeTickBlock(encoded);
-        advance();
-        return block;
+
+    /** The blocks whose index entries say they may hold a tick saved at `utcMilliseconds`, right or wrong. */
+    [[nodiscard]] std::vector<TickBlockEntry> findUnverified(std::int64_t utcMilliseconds) const {
+        std::vector<TickBlockEntry> found;
+        if (!data_) return found;
+        Statement entries(db_, "SELECT id," TICK_BLOCK_HEADER_COLUMNS " FROM tick_blocks "
+            "INDEXED BY tick_blocks_header WHERE first_utc_ms>?1 AND first_utc_ms<=?2");
+        entries.bind(1, utcMilliseconds - TICK_BLOCK_LENGTH.count());
+        entries.bind(2, utcMilliseconds);
+        while (entries.stepRow()) found.push_back(readEntry(entries));
+        return found;
+    }
+
+    /** Unpack a block that was found. Throws TickBlockError when it is unreadable. */
+    [[nodiscard]] TickBlock read(const TickBlockEntry& entry) {
+        data_->reset();
+        data_->bind(1, entry.id);
+        if (!data_->stepRow()) throwDamaged();
+        EncodedTickBlock encoded{.header = readTickBlockHeader(*data_, 0)};
+        // The index keeps its own copy, by which the block was found.
+        if (encoded.header != entry.header) throwDamaged();
+        constexpr int DATA = 5;
+        const auto* data = static_cast<const std::byte*>(sqlite3_column_blob(data_->get(), DATA));
+        encoded.data.assign(data, data + sqlite3_column_bytes(data_->get(), DATA));
+        return decodeTickBlock(encoded);
     }
 
 private:
-    void advance() {
-        nextFirstUtc_ = blocks_->stepRow() ? std::optional(sqlite3_column_int64(blocks_->get(), 0)) : std::nullopt;
+    [[nodiscard]] static TickBlockEntry readEntry(const Statement& entries) {
+        return {sqlite3_column_int64(entries.get(), 0), readTickBlockHeader(entries, 1)};
+    }
+    [[noreturn]] static void throwDamaged() {
+        throw TickBlockError(SQLITE_CORRUPT, "The record of a block of packed history is damaged");
     }
 
-    std::unique_ptr<Statement> blocks_;
-    std::optional<std::int64_t> nextFirstUtc_;
+    sqlite3* db_;
+    std::unique_ptr<Statement> data_;
 };
 
 bool isTickSaved(sqlite3* db, const std::string& identity, Clock::time_point tickUtc) {
@@ -790,9 +831,9 @@ bool isTickSaved(sqlite3* db, const std::string& identity, Clock::time_point tic
     if (row.stepRow()) return true;
     // A retry has its tick's time, so only blocks around that time can hold it. A tick just collected has none.
     try {
-        TickBlockReader blocks(db, millis(tickUtc), millis(tickUtc) + 1);
-        while (blocks.nextFirstUtcMilliseconds()) {
-            const TickBlock block = blocks.read();
+        TickBlockReader blocks(db);
+        for (const TickBlockEntry& entry : blocks.findUnverified(millis(tickUtc))) {
+            const TickBlock block = blocks.read(entry);
             if (std::ranges::find(block.ticks, identity, &PackedTick::replayIdentity) != block.ticks.end()) return true;
         }
     } catch (const TickBlockError&) {
@@ -834,7 +875,7 @@ using TickPosition = std::pair<std::int64_t, std::int64_t>;
 class PackedTickReader {
 public:
     PackedTickReader(sqlite3* db, std::int64_t fromUtcMilliseconds, std::int64_t toUtcMilliseconds, TickPosition after)
-        : blocks_(db, std::max(fromUtcMilliseconds, after.first), toUtcMilliseconds),
+        : blocks_(db), found_(blocks_.find(std::max(fromUtcMilliseconds, after.first), toUtcMilliseconds)),
           from_(fromUtcMilliseconds), to_(toUtcMilliseconds), after_(after) {}
 
     /** The next tick if it comes before `position`, or nothing. It stays next until taken. */
@@ -843,8 +884,7 @@ public:
         for (;;) {
             const std::int64_t reached = unpacked_.empty() ? position.first
                 : std::min(position.first, unpacked_.begin()->first.first);
-            const std::optional<std::int64_t> nextFirst = blocks_.nextFirstUtcMilliseconds();
-            if (!nextFirst || *nextFirst > reached) break;
+            if (next_ == found_.size() || found_[next_].header.firstUtcMilliseconds > reached) break;
             unpackNextBlock();
         }
         return !unpacked_.empty() && unpacked_.begin()->first < position;
@@ -853,7 +893,7 @@ public:
 
 private:
     void unpackNextBlock() {
-        const TickBlock block = blocks_.read();
+        const TickBlock block = blocks_.read(found_[next_++]);
         std::vector<std::wstring> names;
         for (const std::string& name : block.groupNames) names.push_back(text::fromUtf8(name));
         for (const PackedTick& tick : block.ticks) {
@@ -864,6 +904,10 @@ private:
     }
 
     TickBlockReader blocks_;
+    /** In order of their first tick. They can overlap, because the clock can move backwards. */
+    std::vector<TickBlockEntry> found_;
+    /** Index into `found_` of the first block not unpacked yet. */
+    std::size_t next_{};
     std::int64_t from_;
     std::int64_t to_;
     TickPosition after_;
@@ -1150,17 +1194,19 @@ std::int64_t SQLiteStore::packOldestTicks(Clock::time_point before) {
         // Created when first needed: a database without blocks gains no pages it may have no room for.
         execute(db_, "CREATE TABLE IF NOT EXISTS tick_blocks ("
             "id INTEGER PRIMARY KEY, first_utc_ms INTEGER NOT NULL, tick_count INTEGER NOT NULL,"
-            "format_version INTEGER NOT NULL, checksum INTEGER NOT NULL, data BLOB NOT NULL);"
-            "CREATE INDEX IF NOT EXISTS tick_blocks_utc ON tick_blocks(first_utc_ms);");
-        Statement insert(db_, "INSERT INTO tick_blocks(first_utc_ms,tick_count,format_version,checksum,data) "
-            "VALUES(?1,?2,?3,?4,?5)");
-        insert.bind(1, encoded.firstUtcMilliseconds);
-        insert.bind(2, encoded.tickCount);
-        insert.bind(3, encoded.formatVersion);
-        insert.bind(4, encoded.checksum);
-        insert.bind(5, std::span(encoded.data));
+            "format_version INTEGER NOT NULL, data_checksum INTEGER NOT NULL, header_checksum INTEGER NOT NULL,"
+            "data BLOB NOT NULL);"
+            // Holds whole headers, so a read can check every block's without touching the table.
+            "CREATE INDEX IF NOT EXISTS tick_blocks_header ON tick_blocks(" TICK_BLOCK_HEADER_COLUMNS ");");
+        Statement insert(db_, "INSERT INTO tick_blocks(" TICK_BLOCK_HEADER_COLUMNS ",data) VALUES(?1,?2,?3,?4,?5,?6)");
+        insert.bind(1, encoded.header.firstUtcMilliseconds);
+        insert.bind(2, encoded.header.tickCount);
+        insert.bind(3, encoded.header.formatVersion);
+        insert.bind(4, encoded.header.dataChecksum);
+        insert.bind(5, encoded.header.headerChecksum);
+        insert.bind(6, std::span(encoded.data));
         insert.stepDone();
-        packed = encoded.tickCount;
+        packed = encoded.header.tickCount;
     });
     return packed;
 }

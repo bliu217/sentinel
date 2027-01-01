@@ -3,6 +3,7 @@
 #include "sentinel/storage/sqlite_store.h"
 #include "sentinel/telemetry/process_aggregator.h"
 #include "sentinel/text_encoding.h"
+#include "storage/tick_block.h"
 
 #include <nlohmann/json.hpp>
 #include <gtest/gtest.h>
@@ -166,16 +167,20 @@ void forEachInterruptedLog(const std::string& log, Check check) {
     }
 }
 
-/** That `open` refuses what it finds as written by a newer Sentinel. */
-template<class Open>
-void expectRefusedAsNewer(Open open) {
+/** That `read` refuses what it finds with an error that contains `reason`. */
+template<class Read>
+void expectRefusedAs(const std::string& reason, Read read) {
     try {
-        open();
+        read();
         ADD_FAILURE() << "Not refused";
     } catch (const sentinel::storage::SQLiteError& error) {
-        EXPECT_NE(std::string(error.what()).find("newer version of Sentinel"), std::string::npos) << error.what();
+        EXPECT_NE(std::string(error.what()).find(reason), std::string::npos) << error.what();
     }
 }
+
+/** That `open` refuses what it finds as written by a newer Sentinel. */
+template<class Open>
+void expectRefusedAsNewer(Open open) { expectRefusedAs("newer version of Sentinel", open); }
 
 /** No query reaches a row whose owner is gone, so orphans are looked for in the tables themselves. */
 void expectNoOrphans(const std::filesystem::path& database) {
@@ -271,6 +276,36 @@ void expectConverted(const std::filesystem::path& database) {
 
 [[nodiscard]] std::chrono::system_clock::time_point atMilliseconds(std::int64_t milliseconds) {
     return std::chrono::system_clock::time_point{std::chrono::milliseconds(milliseconds)};
+}
+
+/** Apply `change` to the only block of `database`, leaving it with checksums that match. */
+template<class Change>
+void rewriteBlock(const std::filesystem::path& database, Change change) {
+    const Connection db = openConnection(database);
+    ASSERT_TRUE(db);
+    sqlite3_stmt* prepared = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db.get(), "SELECT first_utc_ms,tick_count,format_version,data FROM tick_blocks",
+        -1, &prepared, nullptr), SQLITE_OK);
+    const PreparedStatement row(prepared);
+    ASSERT_EQ(sqlite3_step(row.get()), SQLITE_ROW);
+    const auto* data = static_cast<const std::byte*>(sqlite3_column_blob(row.get(), 3));
+    sentinel::storage::EncodedTickBlock block{.header = {.firstUtcMilliseconds = sqlite3_column_int64(row.get(), 0),
+        .tickCount = sqlite3_column_int64(row.get(), 1), .formatVersion = sqlite3_column_int64(row.get(), 2)},
+        .data = {data, data + sqlite3_column_bytes(row.get(), 3)}};
+    ASSERT_EQ(sqlite3_step(row.get()), SQLITE_DONE);
+    change(block);
+    sentinel::storage::sealTickBlock(block);
+    ASSERT_EQ(sqlite3_prepare_v2(db.get(), "UPDATE tick_blocks SET first_utc_ms=?1,tick_count=?2,format_version=?3,"
+        "data_checksum=?4,header_checksum=?5,data=?6", -1, &prepared, nullptr), SQLITE_OK);
+    const PreparedStatement update(prepared);
+    const auto& header = block.header;
+    int column = 0;
+    for (const std::int64_t value : {header.firstUtcMilliseconds, header.tickCount, header.formatVersion,
+            header.dataChecksum, header.headerChecksum}) {
+        ASSERT_EQ(sqlite3_bind_int64(update.get(), ++column, value), SQLITE_OK);
+    }
+    ASSERT_EQ(sqlite3_bind_blob64(update.get(), ++column, block.data.data(), block.data.size(), SQLITE_STATIC), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(update.get()), SQLITE_DONE) << sqlite3_errmsg(db.get());
 }
 
 /** Process groups as comparable JSON, with CPU as its exact bits. */
@@ -1528,8 +1563,7 @@ TEST(TickPacking, ADamagedBlockIsAnErrorAndTicksOutsideItStillRead) {
     const std::int64_t size = readInteger(database, "SELECT length(data) FROM tick_blocks");
     ASSERT_GT(size, 1000);
     std::vector<std::string> damages = {"data=x''", "data=substr(data,1,length(data)-1)", "data=data||x'00'", "data=zeroblob(length(data))",
-        "data=(SELECT randomblob(length(data)))", "tick_count=tick_count-1", "first_utc_ms=first_utc_ms+1000",
-        "checksum=checksum+1", "format_version=0"};
+        "data=(SELECT randomblob(length(data)))"};
     for (std::int64_t offset = 1; offset <= size; offset += offset < 64 ? 1 : 211) {
         // One byte changed.
         const std::string position = std::to_string(offset);
@@ -1554,15 +1588,72 @@ TEST(TickPacking, ADamagedBlockIsAnErrorAndTicksOutsideItStillRead) {
         sentinel::storage::CommitOutcome::Committed);
 }
 
+TEST(TickPacking, ABlockWhoseDescriptionIsDamagedFailsEveryRead) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    saveVariedTicks(store, 1000, 1700);
+    ASSERT_EQ(store.packOldestTicks(at(1301)), 300);
+    ASSERT_EQ(store.packOldestTicks(at(1601)), 300);
+    executeSql(database, "CREATE TABLE intact AS SELECT * FROM tick_blocks");
+    std::vector<std::string> damages = {"first_utc_ms=5000000", "first_utc_ms=first_utc_ms+1000", "first_utc_ms=first_utc_ms-1000000",
+        "first_utc_ms=-first_utc_ms", "tick_count=tick_count-1", "format_version=0", "format_version=2", "data_checksum=data_checksum+1",
+        "header_checksum=header_checksum+1"};
+    // One bit changed.
+    for (int bit = 0; bit < 62; ++bit) {
+        const std::string mask = std::to_string(std::int64_t{1} << bit);
+        damages.push_back("first_utc_ms=(first_utc_ms|" + mask + ")-(first_utc_ms&" + mask + ")");
+    }
+    for (const std::string& damage : damages) {
+        SCOPED_TRACE(damage);
+        executeSql(database, ("UPDATE tick_blocks SET " + damage + " WHERE id=1").c_str());
+        const sentinel::storage::SQLiteReader reader(database);
+        // Inside the block, at its edge, in the next block, among the rows after both, and everything. Nobody can tell
+        // which of these the damaged block belongs to.
+        for (const auto& [from, to] : {std::pair{1200, 1202}, {1000, 1001}, {1400, 1401}, {1650, 1660}, {0, 10'000}}) {
+            SCOPED_TRACE(from);
+            expectRefusedAs("damaged", [&] { static_cast<void>(reader.readTicks(at(from), at(to))); });
+        }
+        EXPECT_EQ(store.saveTick(damage, at(1800), std::nullopt, std::nullopt, {}).outcome,
+            sentinel::storage::CommitOutcome::Committed);
+        executeSql(database, "DELETE FROM tick_blocks; INSERT INTO tick_blocks SELECT * FROM intact");
+    }
+}
+
+TEST(TickPacking, ABlockThatTheIndexAndTheTableDescribeDifferentlyIsNeverReadWrongly) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    {
+        sentinel::storage::SQLiteStore store(database);
+        saveVariedTicks(store, 1000, 1700);
+        ASSERT_EQ(store.packOldestTicks(at(1301)), 300);
+        ASSERT_EQ(store.packOldestTicks(at(1601)), 300);
+    }
+    // Hidden from SQLite, the index is not kept up with the table.
+    executeSql(database, "CREATE TABLE hidden AS SELECT * FROM sqlite_master WHERE name='tick_blocks_header';"
+        "PRAGMA writable_schema=ON; DELETE FROM sqlite_master WHERE name='tick_blocks_header'");
+    executeSql(database, "UPDATE tick_blocks SET first_utc_ms=5000000 WHERE id=1");
+    executeSql(database, "PRAGMA writable_schema=ON; INSERT INTO sqlite_master SELECT * FROM hidden");
+    ASSERT_EQ(readInteger(database, "SELECT max(first_utc_ms) FROM tick_blocks NOT INDEXED"), 5'000'000);
+    ASSERT_LT(readInteger(database, "SELECT max(first_utc_ms) FROM tick_blocks INDEXED BY tick_blocks_header"), 2'000'000);
+    const sentinel::storage::SQLiteReader reader(database);
+    expectRefusedAs("damaged", [&] { static_cast<void>(reader.readTicks(at(1200), at(1202))); });
+    // The index still tells where the block belongs.
+    EXPECT_EQ(reader.readTicks(at(1400), at(1600)).size(), 200u);
+    EXPECT_TRUE(reader.readTicks(at(5000), at(5001)).empty());
+}
+
 TEST(TickPacking, RefusesABlockInANewerFormat) {
     TemporaryDirectory directory;
     const auto database = directory.path / "sentinel.db";
     sentinel::storage::SQLiteStore store(database);
     saveVariedTicks(store, 1000, 1020);
     ASSERT_EQ(store.packOldestTicks(at(2000)), 20);
-    executeSql(database, "UPDATE tick_blocks SET format_version=format_version+1");
+    rewriteBlock(database, [](auto& block) { ++block.header.formatVersion; });
     const sentinel::storage::SQLiteReader reader(database);
     expectRefusedAsNewer([&] { static_cast<void>(reader.readTicks(at(0), at(2000))); });
+    // Its time can be trusted, so it is no obstacle elsewhere.
+    EXPECT_TRUE(reader.readTicks(at(1301), at(2000)).empty());
 }
 
 TEST(SQLiteStore, RefusesADatabaseInANewerFormatWithoutChangingIt) {

@@ -65,18 +65,32 @@ public:
     using SQLiteError::SQLiteError;
 };
 
-/** A block as it is saved. What is outside `data` lets a block be found and counted without unpacking it. */
-struct EncodedTickBlock {
+/**
+ * What describes a saved block outside its data, so blocks can be found and counted without unpacking
+ * them. The same in every format, so each version can tell a newer block from a damaged one.
+ */
+struct TickBlockHeader {
     /** When the block's first tick was saved. */
     std::int64_t firstUtcMilliseconds{};
     std::int64_t tickCount{};
-    /** Which layout `data` has. */
+    /** Which layout the data has. */
     std::int64_t formatVersion{};
-    /** Of the time, the count, and `data`. */
-    std::int64_t checksum{};
+    std::int64_t dataChecksum{};
+    /** Of everything above, so it shows damage without reading the data. */
+    std::int64_t headerChecksum{};
+    [[nodiscard]] bool operator==(const TickBlockHeader&) const = default;
+};
+
+/** A block as it is saved. */
+struct EncodedTickBlock {
+    TickBlockHeader header;
     std::vector<std::byte> data;
 };
 
+/** Set both checksums of `block` to match the rest of it. */
+void sealTickBlock(EncodedTickBlock& block);
+/** Whether `header` is as it was sealed. When it is not, even the time of its ticks is unknown. */
+[[nodiscard]] bool isIntact(const TickBlockHeader& header);
 /**
  * Compress `block`, which has at least one tick. Unpacks the result to check that nothing was lost,
  * because the original is deleted next. Throws std::runtime_error when Windows cannot compress it.

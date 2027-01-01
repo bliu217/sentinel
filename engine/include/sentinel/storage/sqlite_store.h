@@ -354,7 +354,8 @@ public:
 
     /**
      * One page of the ticks saved in `[from, to)`, packed or not, in order of time, then id, after the
-     * given position. Throws `SQLiteError` when a block it needs is damaged or in a newer format.
+     * given position. Throws `SQLiteError` when a block it needs is damaged or in a newer format, or when
+     * any block is damaged so that the time of its ticks is unknown.
      */
     [[nodiscard]] std::vector<StoredTick> readTicks(
         std::chrono::system_clock::time_point from,
