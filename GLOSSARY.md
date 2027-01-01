@@ -34,6 +34,10 @@ _Avoid_: merged latest values
 The saved record of one **Sampling pass**, together with the anomaly events detected on it.
 _Avoid_: sample row, snapshot (when meaning the saved record)
 
+**History summary**:
+The saved statistics of the system and of each **Process group** over one fixed, short stretch of time. It can outlive the **Ticks** it was made from, so a stretch with a summary but no ticks was recorded and has lost only its detail.
+_Avoid_: rollup, aggregate, total, compressed history
+
 **Process group**:
 The processes that share one application identity, such as all Cursor processes or the WSL virtual machine host, reported together. Its CPU covers only the members that had a measurement on that **Sampling pass**, and states how many members that was.
 _Avoid_: application, app (in telemetry), process family
