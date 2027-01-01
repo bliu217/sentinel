@@ -126,7 +126,7 @@ void answer(const LineWriter& write, const Json& id, const Action& action) noexc
     try {
         const launch::OwnerLifetime lifetime =
             launch::startBackgroundOwner(MonitoringConfig{}.maxDatabaseSizeMiB, launch::monitoringChannel());
-        return {{"result", {{"mayEndWithCaller", lifetime == launch::OwnerLifetime::MayEndWithTerminal}}}};
+        return {{"result", {{"mayEndWithCaller", lifetime == launch::OwnerLifetime::MayEndWithCaller}}}};
     } catch (const monitoring::OwnerAlreadyRunningError& error) {
         throw HelperError(HelperErrorKind::AlreadyRunning, describe(error));
     } catch (const launch::MissingBackgroundExecutableError& error) {

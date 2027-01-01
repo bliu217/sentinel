@@ -102,7 +102,7 @@ public:
         if (error == ERROR_ACCESS_DENIED) {
             error = create(0);
             // It is then in the same job as this process.
-            if (isJobEndedOnClose()) lifetime_ = OwnerLifetime::MayEndWithTerminal;
+            if (isJobEndedOnClose()) lifetime_ = OwnerLifetime::MayEndWithCaller;
         }
         if (error != ERROR_SUCCESS) {
             if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
@@ -172,7 +172,7 @@ std::filesystem::path backgroundExecutable() {
 
 OwnerLifetime startBackgroundOwner(std::uint64_t maxDatabaseSizeMiB, const std::wstring& channel) {
     const monitoring::MonitoringClient client(channel);
-    const BackgroundProcess owner = launch(std::wstring(LAUNCHED_BY_CLI) + L" --max-db-size-mib " +
+    const BackgroundProcess owner = launch(std::wstring(LAUNCHED_BY_CALLER) + L" --max-db-size-mib " +
         std::to_wstring(maxDatabaseSizeMiB), client);
     const auto deadline = std::chrono::steady_clock::now() + ANSWER_WAIT;
     while (std::chrono::steady_clock::now() < deadline) {

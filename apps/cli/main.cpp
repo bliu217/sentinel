@@ -220,7 +220,7 @@ void printUsage() {
         const sentinel::launch::OwnerLifetime lifetime =
             sentinel::launch::startBackgroundOwner(config.maxDatabaseSizeMiB, sentinel::launch::monitoringChannel());
         std::cout << "Sentinel monitoring owner started in the background\n";
-        if (lifetime == sentinel::launch::OwnerLifetime::MayEndWithTerminal) {
+        if (lifetime == sentinel::launch::OwnerLifetime::MayEndWithCaller) {
             std::cerr << "Warning: the owner may end with this terminal, which ends everything started from it; "
                          "start it from another terminal to keep it running\n";
         }

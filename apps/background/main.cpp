@@ -115,16 +115,16 @@ private:
 }  // namespace
 
 /**
- * The monitoring owner without a console, for autostart and for `sentinel start --background`. It has
- * no window to report to, so a failure to start goes to standard error, which that command reads. At
+ * The monitoring owner without a console, for autostart, `sentinel start --background` and the desktop
+ * helper. It has no window to report to, so a failure to start goes to standard error, which the latter two read. At
  * sign-in nobody does: a failure is logged for `sentinel autostart status`, and finding an owner
  * already running is not one.
  */
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     std::span<wchar_t* const> options(__wargv + 1, static_cast<std::size_t>(__argc - 1));
-    const bool isLaunchedByCli = !options.empty() &&
-        std::wstring_view(options[0]) == sentinel::launch::LAUNCHED_BY_CLI;
-    if (isLaunchedByCli) options = options.subspan(1);
+    const bool isLaunchedByCaller = !options.empty() &&
+        std::wstring_view(options[0]) == sentinel::launch::LAUNCHED_BY_CALLER;
+    if (isLaunchedByCaller) options = options.subspan(1);
     try {
         const sentinel::MonitoringConfig config = parseConfig(options);
         // Reports the stop when it goes, by which time the host has ended the worker and pipe owner.
@@ -132,11 +132,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         sentinel::monitoring::runOwner(config, sentinel::launch::monitoringChannel(), session.stopRequested());
         return 0;
     } catch (const sentinel::monitoring::OwnerAlreadyRunningError& error) {
-        if (!isLaunchedByCli) return 0;
+        if (!isLaunchedByCaller) return 0;
         std::cerr << error.what() << std::endl;
         return sentinel::launch::OWNER_ALREADY_RUNNING_EXIT_CODE;
     } catch (const std::exception& error) {
-        if (!isLaunchedByCli) sentinel::monitoring::recordAutostartFailure(error.what());
+        if (!isLaunchedByCaller) sentinel::monitoring::recordAutostartFailure(error.what());
         std::cerr << error.what() << std::endl;
         return 1;
     }
