@@ -10,7 +10,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <optional>
@@ -814,9 +816,12 @@ public:
         return found;
     }
 
-    /** Unpack a block that was found, as far as `extent`. Throws TickBlockError when it is unreadable. */
-    [[nodiscard]] TickBlock read(const TickBlockEntry& entry, TickBlockExtent extent = TickBlockExtent::Everything) {
-        // SQLite asks only as it works itself, and next to unpacking a block, reading one is hardly any work.
+    /** Unpack a block that was found. Throws TickBlockError when it is unreadable. */
+    [[nodiscard]] TickBlock read(const TickBlockEntry& entry) { return decodeTickBlock(load(entry)); }
+
+    /** Read a block that was found without unpacking it. Throws TickBlockError when its record is damaged. */
+    [[nodiscard]] EncodedTickBlock load(const TickBlockEntry& entry) {
+        // SQLite asks only as it works itself, and next to unpacking a block, loading one is hardly any work.
         if (shouldStop_ != nullptr && (*shouldStop_)()) throw SQLiteError(SQLITE_INTERRUPT, "Unpacking history was stopped");
         data_->reset();
         data_->bind(1, entry.id);
@@ -827,7 +832,7 @@ public:
         constexpr int DATA = 5;
         const auto* data = static_cast<const std::byte*>(sqlite3_column_blob(data_->get(), DATA));
         encoded.data.assign(data, data + sqlite3_column_bytes(data_->get(), DATA));
-        return decodeTickBlock(encoded, extent);
+        return encoded;
     }
 
 private:
@@ -901,15 +906,23 @@ struct TakenTick {
 };
 
 /**
- * The packed ticks saved in `[from, to)` after one position, in order, unpacking each block as far as
- * `extent` and only when its time comes.
+ * How many blocks a query over a whole range unpacks at once. Unpacking takes most of its time: one
+ * block after another, a day of system data would take longer than it does from rows.
+ */
+constexpr std::size_t BLOCKS_AT_ONCE = 4;
+
+/**
+ * The packed ticks saved in `[from, to)` after one position, in order, unpacking blocks as far as
+ * `extent`: each when its time comes, and with it those that follow, up to `blocksAtOnce` in all.
  */
 class PackedTickReader {
 public:
     PackedTickReader(sqlite3* db, std::int64_t fromUtcMilliseconds, std::int64_t toUtcMilliseconds,
-        TickBlockExtent extent, const std::function<bool()>* shouldStop, TickPosition after = {INT64_MIN, 0})
+        TickBlockExtent extent, const std::function<bool()>* shouldStop, std::size_t blocksAtOnce = BLOCKS_AT_ONCE,
+        TickPosition after = {INT64_MIN, 0})
         : blocks_(db, shouldStop), found_(blocks_.find(std::max(fromUtcMilliseconds, after.first), toUtcMilliseconds)),
-          extent_(extent), from_(fromUtcMilliseconds), to_(toUtcMilliseconds), after_(after) {}
+          blocksAtOnce_(std::min(blocksAtOnce, found_.size())), extent_(extent),
+          from_(fromUtcMilliseconds), to_(toUtcMilliseconds), after_(after) {}
 
     /**
      * Take the next tick if it comes before `position`. Unpacks every block that could hold one that
@@ -953,7 +966,15 @@ private:
         taken_.reset();
     }
     void unpackNextBlock() {
-        UnpackedBlock unpacked{.contents = blocks_.read(found_[next_], extent_), .block = next_};
+        while (unpacking_.size() < blocksAtOnce_ && next_ + unpacking_.size() < found_.size()) {
+            // SQLite stays on this thread; only unpacking goes to others. A lone block is unpacked here, when asked for.
+            unpacking_.push_back(std::async(blocksAtOnce_ > 1 ? std::launch::async : std::launch::deferred,
+                [encoded = blocks_.load(found_[next_ + unpacking_.size()]), extent = extent_] {
+                    return decodeTickBlock(encoded, extent);
+                }));
+        }
+        UnpackedBlock unpacked{.contents = unpacking_.front().get(), .block = next_};
+        unpacking_.pop_front();
         ++next_;
         // Ticks are in order in their block, so those wanted are together.
         const std::vector<PackedTick>& ticks = unpacked.contents.ticks;
@@ -972,6 +993,9 @@ private:
     std::vector<TickBlockEntry> found_;
     /** Index into `found_` of the first block not unpacked yet. */
     std::size_t next_{};
+    std::size_t blocksAtOnce_;
+    /** The blocks from `next_` on that are being unpacked. */
+    std::deque<std::future<TickBlock>> unpacking_;
     TickBlockExtent extent_;
     std::int64_t from_;
     std::int64_t to_;
@@ -1082,7 +1106,7 @@ private:
     ticks.bind(4, after.second);
     ticks.bind(5, limit);
     TickRowReader rows(db);
-    PackedTickReader packedTicks(db, millis(from), millis(to), TickBlockExtent::ProcessGroups, shouldStop, after);
+    PackedTickReader packedTicks(db, millis(from), millis(to), TickBlockExtent::ProcessGroups, shouldStop, 1, after);
     Statement anomalies(db, "SELECT id,event_type,state,value,occurred_utc_ms,observed_utc_ms "
         "FROM anomalies WHERE tick_id=?1 ORDER BY id");
     AnomalyContextReader context(db);
