@@ -5,7 +5,9 @@
 #include "sentinel/detection/anomaly_detector.h"
 #include "sentinel/telemetry/process_collector.h"
 
+#include <algorithm>
 #include <condition_variable>
+#include <map>
 #include <mutex>
 #include <random>
 #include <system_error>
@@ -21,6 +23,21 @@ constexpr std::size_t MESSAGE_LIMIT = 2048;
 constexpr std::chrono::seconds STABLE_INTERVAL{60};
 constexpr std::chrono::seconds COVERAGE_INTERVAL{60};
 constexpr std::chrono::hours RETENTION_INTERVAL{1};
+/** The time between two steps of packing while there is more to pack: one between two sampling passes. */
+constexpr std::chrono::seconds PACKING_INTERVAL{1};
+/** The time until packing looks for more once it found nothing to pack. New ticks fill a block in 5 minutes. */
+constexpr std::chrono::minutes PACKING_IDLE_INTERVAL{1};
+/** The longest a step of packing may take before it gives up, apart from its last commit. */
+constexpr std::chrono::milliseconds PACKING_STEP_LIMIT{250};
+/**
+ * After a step, packing rests at least this many times as long as the step took, so that a slow disk is
+ * not kept busy with it.
+ */
+constexpr int PACKING_REST_FACTOR = 10;
+/** The longest wait between two attempts while every attempt fails. */
+constexpr std::chrono::minutes PACKING_RETRY_LIMIT{10};
+/** How often the same packing failure is reported. */
+constexpr std::chrono::hours PACKING_REPORT_INTERVAL{24};
 /**
  * The longest sampling waits for a resume after a suspend, in awake time. Windows suspends within
  * seconds of announcing it and announces the resume within seconds of waking, so reaching this
@@ -56,7 +73,7 @@ class WindowsEngine final : public detail::MonitoringEngine {
 public:
     WindowsEngine(const MonitoringConfig& config, const std::filesystem::path& databasePath)
         : database_(databasePath, config.maxDatabaseSizeMiB * BYTES_PER_MIB),
-          retention_(database_, config.retentionPeriod) {}
+          retention_(database_, config.retentionPeriod), packer_(database_) {}
     [[nodiscard]] detail::SamplingPass collect() override {
         return {system_.collectDetailed(), processes_.collectDetailed()};
     }
@@ -64,11 +81,15 @@ public:
         return database_.saveTick(tick.identity, tick.utc, tick.system, tick.processes, tick.anomalies, tick.gap);
     }
     void applyRetention(UtcClock::time_point now) override { retention_.apply(now); }
+    bool packHistory(UtcClock::time_point now, const std::function<bool()>& shouldStop) override {
+        return packer_.step(now, shouldStop);
+    }
     void recordOwnerStart(UtcClock::time_point now) override { database_.recordOwnerStart(now); }
     void recordCleanStop(UtcClock::time_point now) override { database_.recordCleanStop(now); }
 private:
     storage::SQLiteStore database_;
     storage::RetentionManager retention_;
+    storage::HistoryPacker packer_;
     telemetry::SystemCollector system_;
     telemetry::ProcessCollector processes_;
 };
@@ -103,6 +124,13 @@ struct Monitor::Impl {
     std::optional<SteadyClock::time_point> lastCoverageReport;
     SteadyClock::time_point nextWork{};
     SteadyClock::time_point nextRetention{};
+    SteadyClock::time_point nextPacking{};
+    /** How many steps of packing failed since one did not. */
+    int packingFailureCount{};
+    /** The packing failures reported in the last PACKING_REPORT_INTERVAL, and when. */
+    std::map<std::string, SteadyClock::time_point> reportedPackingFailures;
+    /** Set while `run` runs, so that packing gives way to a stop. */
+    std::stop_token stopRequest;
     std::uint64_t tickNumber{};
     std::uint64_t sequence{};
     bool hasStarted{false};
@@ -417,13 +445,55 @@ struct Monitor::Impl {
         }
     }
 
+    /**
+     * Pack older history if it is due and there is time before the next sampling pass. Packing is
+     * maintenance: a failure is reported and retried later without recovery, and a sampling pass, a
+     * suspension and a stop all cut it short.
+     */
+    void packHistory(SteadyClock::time_point now) {
+        if (!engine || status.health.state != MonitoringState::Operating || now < nextPacking) return;
+        // What is left after a late or slow pass is for the next one.
+        const SteadyClock::duration timeLeft = nextWork - now;
+        if (timeLeft < config.sampleInterval / 2) return;
+        // The other half is for the commit, which cannot be cut short.
+        const SteadyClock::time_point deadline = now + std::min<SteadyClock::duration>(timeLeft / 2, PACKING_STEP_LIMIT);
+        SteadyClock::duration rest = PACKING_IDLE_INTERVAL;
+        try {
+            const bool hasMore = engine->packHistory(inputs.utcNow(), [this, deadline] {
+                return stopRequest.stop_requested() || inputs.steadyNow() >= deadline || hasPowerNotificationSinceApplied();
+            });
+            packingFailureCount = 0;
+            if (hasMore) rest = PACKING_INTERVAL;
+        } catch (const storage::SQLiteError& error) {
+            rest = failPacking(error.what(), error.code());
+        } catch (const std::exception& error) {
+            rest = failPacking(error.what(), std::nullopt);
+        }
+        const SteadyClock::time_point finished = inputs.steadyNow();
+        nextPacking = std::max(now + rest, finished + PACKING_REST_FACTOR * (finished - now));
+    }
+
+    /** Report a packing failure, unless it was lately, and return how long to wait before packing again. */
+    [[nodiscard]] SteadyClock::duration failPacking(const std::string& error, std::optional<int> code) {
+        const SteadyClock::time_point now = inputs.steadyNow();
+        std::erase_if(reportedPackingFailures, [now](const auto& item) { return now - item.second >= PACKING_REPORT_INTERVAL; });
+        if (reportedPackingFailures.try_emplace(error, now).second) report("persistence", "packing", error, code, true);
+        SteadyClock::duration wait = PACKING_INTERVAL;
+        for (int failure = 0; failure < packingFailureCount && wait < PACKING_RETRY_LIMIT; ++failure) wait *= 2;
+        ++packingFailureCount;
+        return std::min<SteadyClock::duration>(wait, PACKING_RETRY_LIMIT);
+    }
+
     void poll() {
         const std::lock_guard workLock(pollMutex);
         const SteadyClock::time_point now = inputs.steadyNow();
         if (status.health.state == MonitoringState::Failed || status.health.state == MonitoringState::Stopped) return;
         applyPowerNotifications();
         if (isAwaitingResume()) return;
-        if (hasStarted && now < nextWork) return;
+        if (hasStarted && now < nextWork) {
+            packHistory(now);
+            return;
+        }
         nextWork = now + config.sampleInterval;
         try {
             if (!engine) {
@@ -521,6 +591,7 @@ MonitoringState Monitor::state() const {
 void Monitor::run(std::stop_token stop) {
     std::mutex waitMutex;
     std::condition_variable_any wake;
+    impl_->stopRequest = stop;
     while (!stop.stop_requested()) {
         poll();
         std::unique_lock lock(waitMutex);

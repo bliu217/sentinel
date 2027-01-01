@@ -17,6 +17,7 @@
 #include <map>
 #include <mutex>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <system_error>
 #include <thread>
@@ -103,6 +104,22 @@ public:
     return ChildProcess(quote(executableDirectory() / "sentinel_test_cli.exe") + L" " + arguments).wait();
 }
 
+/** How many ticks saved before `toUtcMs` are not packed, which no query tells; -1 when that cannot be read. */
+[[nodiscard]] std::int64_t countTicksInRows(const std::filesystem::path& database, std::int64_t toUtcMs) {
+    sqlite3* opened = nullptr;
+    sqlite3_stmt* count = nullptr;
+    std::int64_t rows = -1;
+    if (sqlite3_open_v2(database.string().c_str(), &opened, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK
+            && sqlite3_busy_timeout(opened, 5000) == SQLITE_OK
+            && sqlite3_prepare_v2(opened, "SELECT count(*) FROM ticks WHERE utc_ms<?1", -1, &count, nullptr) == SQLITE_OK
+            && sqlite3_bind_int64(count, 1, toUtcMs) == SQLITE_OK && sqlite3_step(count) == SQLITE_ROW) {
+        rows = sqlite3_column_int64(count, 0);
+    }
+    sqlite3_finalize(count);
+    sqlite3_close(opened);
+    return rows;
+}
+
 /** Persist through the production engine; only collection is replaced with a controlled pass. */
 struct ControlledCollection final : detail::MonitoringEngine {
     std::unique_ptr<detail::MonitoringEngine> production;
@@ -112,6 +129,9 @@ struct ControlledCollection final : detail::MonitoringEngine {
     detail::SamplingPass collect() override { return pass; }
     sentinel::storage::WriteResult save(const detail::PendingTick& tick) override { return production->save(tick); }
     void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
+    bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
+        return production->packHistory(time, shouldStop);
+    }
     void recordOwnerStart(std::chrono::system_clock::time_point time) override { production->recordOwnerStart(time); }
     void recordCleanStop(std::chrono::system_clock::time_point time) override { production->recordCleanStop(time); }
 };
@@ -133,6 +153,8 @@ protected:
     std::vector<detail::PendingTick> saved;
     /** Delivers a power notification to the monitor, as Windows would on suspend or resume. */
     detail::PowerHandler notifyPower;
+    /** What the engine does when asked to pack history; nothing, and with nothing left to do, when absent. */
+    std::function<bool(std::chrono::system_clock::time_point, const std::function<bool()>&)> packing;
     struct Engine : detail::MonitoringEngine {
         MonitoringTest& test;
         explicit Engine(MonitoringTest& value) : test(value) {}
@@ -145,6 +167,9 @@ protected:
                 test.hasMaintenanceFailure ? "maintenance unavailable" : ""};
         }
         void applyRetention(std::chrono::system_clock::time_point) override {}
+        bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
+            return test.packing && test.packing(time, shouldStop);
+        }
         void recordOwnerStart(std::chrono::system_clock::time_point) override {}
         void recordCleanStop(std::chrono::system_clock::time_point) override {}
     };
@@ -763,6 +788,7 @@ TEST_F(MonitoringTest, RealSqliteRecoveryReplaysOnceAndDoesNotInventAnEpisodeEnd
             return result;
         }
         void applyRetention(std::chrono::system_clock::time_point) override {}
+        bool packHistory(std::chrono::system_clock::time_point, const std::function<bool()>&) override { return false; }
         void recordOwnerStart(std::chrono::system_clock::time_point time) override { store.recordOwnerStart(time); }
         void recordCleanStop(std::chrono::system_clock::time_point time) override { store.recordCleanStop(time); }
     };
@@ -861,6 +887,213 @@ TEST_F(MonitoringTest, OperatingOwnerAppliesRetentionHourlyWithoutRestarting) {
     EXPECT_EQ(status.snapshot->sequence, 5u);
     EXPECT_FALSE(std::any_of(status.diagnostics.begin(), status.diagnostics.end(),
         [](const Diagnostic& item) { return item.source == "recovery"; }));
+}
+
+TEST_F(MonitoringTest, OwnerPacksHistoryOlderThanAnHourBetweenPassesAndTheNextOwnerGoesOn) {
+    const auto database = directory / "sentinel.db";
+    std::vector<SavedGroupTick> ticks;
+    for (int second = 0; second < 1500; ++second) {
+        ticks.push_back({second * 1000, {{L"Cursor", second % 40 / 3.0, 1000u + second, 500, 3, 2}, {L"wsl", 5, 90, 80, 1, 1}}});
+    }
+    saveGroupTicks(database, ticks);
+    const auto read = [&] {
+        const sentinel::storage::SQLiteReader reader(database);
+        return reader.readTicks(std::chrono::system_clock::time_point{}, std::chrono::system_clock::time_point{1500s},
+            INT64_MIN, 0, 10'000);
+    };
+    const auto countUnpacked = [&] { return countTicksInRows(database, 1500 * 1000); };
+    const auto original = read();
+    ASSERT_EQ(original.size(), 1500u);
+    const auto runOwner = [&](int first, int seconds) {
+        auto runtime = inputs();
+        runtime.createEngine = [&] {
+            return std::make_unique<ControlledCollection>(detail::createWindowsEngine({}, database), pass);
+        };
+        Monitor monitor({}, directory / "diagnostics.log", std::move(runtime));
+        for (int second = first; second < first + seconds; ++second) {
+            now = std::chrono::steady_clock::time_point{std::chrono::seconds(second)};
+            const auto before = monitor.read().snapshot ? monitor.read().snapshot->sequence : 0;
+            monitor.poll();
+            EXPECT_EQ(monitor.read().snapshot->sequence, before + 1);
+            now += 20ms;
+            monitor.poll();
+        }
+        EXPECT_EQ(monitor.read().health.state, MonitoringState::Operating);
+        EXPECT_FALSE(monitor.read().health.lastFailure);
+    };
+    // At 01:20:00, the ticks up to 00:20:00 are older than an hour: four blocks of them.
+    runOwner(4810, 2);
+    EXPECT_EQ(countUnpacked(), 900);
+    runOwner(4812, 5);
+    EXPECT_EQ(countUnpacked(), 300);
+    const auto packed = read();
+    ASSERT_EQ(packed.size(), original.size());
+    for (std::size_t index = 0; index < packed.size(); ++index) {
+        EXPECT_EQ(packed[index].id, original[index].id);
+        EXPECT_EQ(packed[index].utcMilliseconds, original[index].utcMilliseconds);
+        ASSERT_EQ(packed[index].processContext->groups.size(), 2u);
+        EXPECT_EQ(packed[index].processContext->groups[0].cpuUsagePercent, original[index].processContext->groups[0].cpuUsagePercent);
+    }
+    // The rest follows once it is old enough.
+    runOwner(5200, 2);
+    EXPECT_EQ(countUnpacked(), 0);
+}
+
+TEST_F(MonitoringTest, PackingWaitsForTimeBetweenPassesAndForMonitoringToOperate) {
+    int steps = 0;
+    packing = [&](auto, const auto&) { ++steps; return true; };
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const auto pollAt = [&](std::chrono::milliseconds time) {
+        now = std::chrono::steady_clock::time_point{time};
+        monitor.poll();
+    };
+    pollAt(0ms);
+    EXPECT_EQ(steps, 0) << "A pass and packing share no poll, so a stop between them is noticed";
+    pollAt(20ms);
+    pollAt(40ms);
+    EXPECT_EQ(steps, 1) << "One step between two passes";
+    pollAt(1000ms);
+    EXPECT_EQ(saved.size(), 2u);
+    pollAt(1600ms);
+    EXPECT_EQ(steps, 1) << "Too close to the next pass";
+    pollAt(2000ms);
+    pollAt(2020ms);
+    EXPECT_EQ(steps, 2);
+    hasWriteFailure = true;
+    pollAt(3000ms);
+    EXPECT_EQ(monitor.read().health.state, MonitoringState::Recovering);
+    pollAt(3100ms);
+    EXPECT_EQ(steps, 2);
+    hasWriteFailure = false;
+    pollAt(4000ms);
+    EXPECT_EQ(monitor.read().health.state, MonitoringState::Operating);
+    notifyPower(detail::PowerEvent::Suspend);
+    pollAt(4100ms);
+    EXPECT_EQ(steps, 2);
+}
+
+TEST_F(MonitoringTest, PackingWithNothingLeftToDoLooksAgainAMinuteLater) {
+    int steps = 0;
+    packing = [&](auto, const auto&) { ++steps; return false; };
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    for (int second = 0; second < 61; ++second) {
+        now = std::chrono::steady_clock::time_point{std::chrono::seconds(second)};
+        monitor.poll();
+        now += 20ms;
+        monitor.poll();
+        EXPECT_EQ(steps, second < 60 ? 1 : 2);
+    }
+}
+
+TEST_F(MonitoringTest, ASlowPackingStepIsToldToStopWellBeforeTheNextPassAndIsFollowedByALongerRest) {
+    std::chrono::milliseconds stoppedAfter{};
+    int steps = 0;
+    packing = [&](auto, const std::function<bool()>& shouldStop) {
+        ++steps;
+        for (stoppedAfter = 0ms; !shouldStop(); stoppedAfter += 10ms) now += 10ms;
+        now += 100ms; // Its last commit cannot be stopped.
+        return true;
+    };
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    monitor.poll();
+    now += 20ms;
+    monitor.poll();
+    ASSERT_EQ(steps, 1);
+    EXPECT_GE(stoppedAfter, 100ms);
+    EXPECT_LE(stoppedAfter, 500ms);
+    // It took at least 200 ms, so the next step is at least 2 seconds later.
+    for (int second = 1; second <= 2; ++second) {
+        now = std::chrono::steady_clock::time_point{std::chrono::seconds(second)};
+        monitor.poll();
+        now += 20ms;
+        monitor.poll();
+        EXPECT_EQ(steps, 1);
+    }
+    EXPECT_EQ(saved.size(), 3u);
+}
+
+TEST_F(MonitoringTest, AStopCutsPackingShort) {
+    std::promise<void> isPacking;
+    packing = [&](auto, const std::function<bool()>& shouldStop) {
+        isPacking.set_value();
+        while (!shouldStop()) std::this_thread::sleep_for(1ms);
+        return true;
+    };
+    // The monitor's clock stands still, so only the stop can end this step.
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    std::jthread worker([&](std::stop_token token) { monitor.run(token); });
+    isPacking.get_future().get();
+    worker.request_stop();
+    worker.join();
+    EXPECT_EQ(monitor.read().health.state, MonitoringState::Stopped);
+}
+
+TEST_F(MonitoringTest, ASuspendCutsPackingShort) {
+    bool isStopped = false;
+    packing = [&](auto, const std::function<bool()>& shouldStop) {
+        EXPECT_FALSE(shouldStop());
+        notifyPower(detail::PowerEvent::Suspend);
+        isStopped = shouldStop();
+        return true;
+    };
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    monitor.poll();
+    monitor.poll();
+    EXPECT_TRUE(isStopped);
+}
+
+TEST_F(MonitoringTest, APackingFailureIsReportedOnceADayAndRetriedWithoutInterruptingMonitoring) {
+    std::vector<std::int64_t> attempts;
+    const auto utcSeconds = [](std::chrono::system_clock::time_point time) {
+        return std::chrono::duration_cast<std::chrono::seconds>(time.time_since_epoch()).count();
+    };
+    std::function<bool()> attempt = []() -> bool { throw sentinel::storage::SQLiteError(SQLITE_IOERR, "disk I/O error"); };
+    packing = [&](std::chrono::system_clock::time_point time, const auto&) {
+        attempts.push_back(utcSeconds(time));
+        return attempt();
+    };
+    Monitor monitor({}, directory / "diagnostics.log", inputs());
+    const auto runUntil = [&](int second) {
+        for (; now < std::chrono::steady_clock::time_point{std::chrono::seconds(second)}; now += 980ms) {
+            monitor.poll();
+            now += 20ms;
+            monitor.poll();
+        }
+    };
+    const auto reported = [&] {
+        std::vector<Diagnostic> found;
+        for (const Diagnostic& item : monitor.read().diagnostics) {
+            if (item.operation == "packing") found.push_back(item);
+        }
+        return found;
+    };
+    runUntil(3600);
+    EXPECT_EQ((std::vector(attempts.begin(), attempts.begin() + 6)), (std::vector<std::int64_t>{0, 1, 3, 7, 15, 31}));
+    EXPECT_EQ(attempts.back() - attempts.at(attempts.size() - 2), 600);
+    ASSERT_EQ(reported().size(), 1u);
+    EXPECT_EQ(reported().front().source, "persistence");
+    EXPECT_EQ(reported().front().code, SQLITE_IOERR);
+    EXPECT_EQ(monitor.read().health.lastFailure->operation, "packing");
+    EXPECT_EQ(monitor.read().health.state, MonitoringState::Operating);
+    EXPECT_EQ(monitor.read().generation, 1u);
+    EXPECT_EQ(monitor.read().snapshot->sequence, 3600u);
+
+    // Another failure is news; then packing works, and the first failure comes back.
+    attempt = []() -> bool { throw std::runtime_error("Cannot compress data"); };
+    runUntil(4300);
+    ASSERT_EQ(reported().size(), 2u);
+    EXPECT_FALSE(reported().back().code);
+    attempt = [] { return true; };
+    runUntil(5000);
+    const std::size_t before = attempts.size();
+    runUntil(5010);
+    EXPECT_EQ(attempts.size(), before + 10);
+    attempt = []() -> bool { throw sentinel::storage::SQLiteError(SQLITE_IOERR, "disk I/O error"); };
+    runUntil(6000);
+    EXPECT_EQ(reported().size(), 2u);
+    now += 24h;
+    runUntil(6000 + 24 * 3600 + 700);
+    EXPECT_EQ(reported().size(), 3u);
 }
 
 TEST_F(MonitoringTest, MaintenanceFailuresPublishButUnresolvedCommitsDoNot) {
@@ -1022,6 +1255,7 @@ TEST_F(MonitoringTest, MaintenanceFailureExposesAvailableCodeWithoutLosingSavedT
             return store.saveTick(tick.identity, tick.utc, tick.system, tick.processes, tick.anomalies);
         }
         void applyRetention(std::chrono::system_clock::time_point) override {}
+        bool packHistory(std::chrono::system_clock::time_point, const std::function<bool()>&) override { return false; }
         void recordOwnerStart(std::chrono::system_clock::time_point time) override { store.recordOwnerStart(time); }
         void recordCleanStop(std::chrono::system_clock::time_point time) override { store.recordCleanStop(time); }
     };
@@ -1430,6 +1664,58 @@ TEST_F(MonitoringTest, ProductionCliArchiveAddWhileOwnerSavesKeepsOwnerOperating
     }
     EXPECT_GT(std::filesystem::file_size(directory / "investigations" / "live" / "samples.jsonl"), 0u);
 
+    ChildProcess interrupt(quote(executableDirectory() / "sentinel_test_owner.exe") + L" --interrupt " +
+        std::to_wstring(owner.getId()));
+    EXPECT_EQ(interrupt.wait(), 0u);
+    EXPECT_EQ(owner.wait(), 0u);
+}
+
+TEST_F(MonitoringTest, ProductionCliArchiveAddGivesTheSameRecordsBeforeWhileAndAfterTheOwnerPacks) {
+    const auto database = directory / "sentinel.db";
+    const std::int64_t end = std::chrono::duration_cast<std::chrono::milliseconds>(
+        (std::chrono::system_clock::now() - 2h).time_since_epoch()).count();
+    std::vector<SavedGroupTick> ticks;
+    for (int second = 0; second < 1200; ++second) {
+        ticks.push_back({end - 1'200'000 + second * 1000, {{L"Cursor", second % 40 / 3.0, 1000u + second, 500, 3, 2}}});
+    }
+    saveGroupTicks(database, ticks);
+    const CliChannel cliChannel(channel);
+    const SharedCliDataDirectory shared(directory);
+    const auto format = [](std::int64_t utcMs) {
+        const std::chrono::sys_time<std::chrono::seconds> time{std::chrono::seconds(utcMs / 1000)};
+        return std::format(L"{:%Y-%m-%dT%H:%M:%SZ}", time);
+    };
+    // Both ends cut through a block.
+    const std::wstring selection = L" --from " + format(end - 1'100'000) + L" --to " + format(end - 50'000) + L" --include-samples";
+    const auto add = [&](const std::wstring& project) {
+        EXPECT_EQ(runCli(L"archive add " + project + selection), 0u);
+        return readFile(directory / "investigations" / project / "samples.jsonl");
+    };
+    const auto addToNew = [&](const std::wstring& project) {
+        EXPECT_EQ(runCli(L"archive create " + project + L" --name Copy"), 0u);
+        return add(project);
+    };
+    const std::string unpacked = addToNew(L"before");
+    ASSERT_EQ(std::ranges::count(unpacked, '\n'), 1050);
+
+    ChildProcess owner(quote(executableDirectory() / "sentinel_test_cli.exe") + L" start", true);
+    const auto deadline = std::chrono::steady_clock::now() + 30s;
+    int copies = 0;
+    while (countTicksInRows(database, end) != 0 && std::chrono::steady_clock::now() < deadline) {
+        EXPECT_TRUE(addToNew(L"while-" + std::to_wstring(copies++)) == unpacked);
+    }
+    EXPECT_GT(copies, 1);
+    EXPECT_EQ(countTicksInRows(database, end), 0);
+    EXPECT_TRUE(addToNew(L"after") == unpacked);
+    // What was added before packing is not added again.
+    EXPECT_TRUE(add(L"before") == unpacked);
+    EXPECT_TRUE(add(L"while-0") == unpacked);
+
+    const MonitoringStatus status = MonitoringClient(channel).read();
+    EXPECT_EQ(status.health.state, MonitoringState::Operating);
+    for (const Diagnostic& diagnostic : status.diagnostics) {
+        EXPECT_NE(diagnostic.source, "persistence") << diagnostic.operation << ": " << diagnostic.message;
+    }
     ChildProcess interrupt(quote(executableDirectory() / "sentinel_test_owner.exe") + L" --interrupt " +
         std::to_wstring(owner.getId()));
     EXPECT_EQ(interrupt.wait(), 0u);
@@ -3112,6 +3398,9 @@ struct ProductionEngineWithFailingSaves final : detail::MonitoringEngine {
         return production->save(tick);
     }
     void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
+    bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
+        return production->packHistory(time, shouldStop);
+    }
     void recordOwnerStart(std::chrono::system_clock::time_point time) override { production->recordOwnerStart(time); }
     void recordCleanStop(std::chrono::system_clock::time_point time) override { production->recordCleanStop(time); }
 };
