@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include <sqlite3.h>
 #include <windows.h>
 
 #include <atomic>
@@ -115,6 +116,12 @@ protected:
     [[nodiscard]] std::chrono::system_clock::time_point utcNow() const {
         return std::chrono::system_clock::time_point{
             std::chrono::duration_cast<std::chrono::system_clock::duration>(now.time_since_epoch() + clockOffset)};
+    }
+    void executeSql(const char* sql) const {
+        sqlite3* opened = nullptr;
+        ASSERT_EQ(sqlite3_open16(database.c_str(), &opened), SQLITE_OK);
+        const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(opened, &sqlite3_close);
+        ASSERT_EQ(sqlite3_exec(opened, sql, nullptr, nullptr, nullptr), SQLITE_OK) << sqlite3_errmsg(opened);
     }
     /** Run the sampling pass of `second`, measuring these percentages. */
     void passAt(int second, double cpu, std::uint64_t memory = 50) {
@@ -388,6 +395,79 @@ TEST_F(AnomalyEpisodesTest, AnEpisodeWithoutAnObservedEndStopsBeforeTheNextGener
     ASSERT_EQ(gaps[0].at("cause"), "Suspension");
     EXPECT_EQ(outline(episodesIn(0, 10'000)), json::parse(R"([[100000, null, "NotObserved", 110000, 95.0]])"));
     EXPECT_EQ(episodesIn(1'000, 10'000), json::array());
+}
+
+TEST_F(AnomalyEpisodePagesTest, AnEpisodeWhoseStartIsNoLongerSavedSaysSoAndGivesNoTime) {
+    passesAt(100, 110, 95);
+    passAt(110, 99); // Deleted with the ticks before 115, so no peak any more.
+    passesAt(111, 120, 92);
+    passAt(120, 93.5);
+    passesAt(121, 130, 92);
+    passesAt(130, 140, 20);
+    passesAt(140, 150, 20, 95);
+    SQLiteStore(database).pruneBefore(std::chrono::system_clock::time_point{115s});
+
+    json episodes = episodesIn(0, 1'000);
+    ASSERT_EQ(episodes.size(), 2u) << episodes;
+    EXPECT_FALSE(episodes[0].at("endProcessContext").is_null());
+    episodes[0].erase("endProcessContext");
+    EXPECT_EQ(episodes[0], json::parse(R"({"type": "HighCpu", "startUtcMs": null, "startState": "NotSaved",
+        "endUtcMs": 130000, "endState": "Observed", "lastHeldUtcMs": null, "peak": {"percent": 93.5, "utcMs": 120000},
+        "startProcessContext": null})"));
+    EXPECT_EQ(episodes[1].at("startUtcMs"), 140'000);
+
+    EXPECT_EQ(episodesIn(120, 125).size(), 1u);
+    EXPECT_EQ(episodesIn(50, 116).size(), 1u);
+    EXPECT_EQ(episodesIn(130, 135), json::array());
+    EXPECT_EQ(episodesIn(50, 115), json::array()) << "nothing saved shows that it held then";
+    EXPECT_EQ(readAllPages({{"from", 0}, {"to", 1'000'000}}, 1), episodesIn(0, 1'000));
+}
+
+TEST_F(AnomalyEpisodePagesTest, EpisodesInProgressWhoseStartsAreNoLongerSavedAreStillReturned) {
+    passesAt(100, 110, 99, 99);
+    passesAt(110, 130, 95, 93);
+    SQLiteStore(database).pruneBefore(std::chrono::system_clock::time_point{115s});
+    const json episodes = episodesIn(0, 1'000);
+    ASSERT_EQ(episodes.size(), 2u) << episodes;
+    for (const json& episode : episodes) {
+        EXPECT_TRUE(episode.at("startUtcMs").is_null());
+        EXPECT_EQ(episode.at("startState"), "NotSaved");
+        EXPECT_EQ(episode.at("endState"), "InProgress");
+        EXPECT_EQ(episode.at("lastHeldUtcMs"), 129'000);
+        EXPECT_EQ(episode.at("peak"), json({{"percent", episode.at("type") == "HighCpu" ? 95.0 : 93.0}, {"utcMs", 115'000}}));
+    }
+    EXPECT_EQ(readAllPages({{"from", 0}, {"to", 1'000'000}}, 1), episodes);
+    EXPECT_EQ(answerTo({{"from", 0}, {"to", 1'000'000}, {"types", {"HighMemory"}}}).at("episodes").size(), 1u);
+
+    // Once the end is saved, that is how it is returned, once.
+    passesAt(130, 133, 20, 93);
+    const json ended = answerTo({{"from", 0}, {"to", 1'000'000}, {"types", {"HighCpu"}}}).at("episodes");
+    EXPECT_EQ(outline(ended), json::parse(R"([[null, 130000, "Observed", null, 95.0]])"));
+}
+
+TEST_F(AnomalyEpisodesTest, AnEndIsNeverJoinedToTheStartOfAnEarlierGeneration) {
+    passesAt(100, 110, 95);
+    startOwner();
+    passesAt(140, 150, 99);
+    passesAt(150, 155, 20);
+    // The second generation's start is lost, which leaves its end after the first one's start.
+    executeSql("DELETE FROM anomalies WHERE occurred_utc_ms=140000");
+    EXPECT_EQ(outline(episodesIn(0, 1'000)), json::parse(R"([[null, 150000, "Observed", null, 99.0],
+        [100000, null, "NotObserved", 109000, 95.0]])"));
+}
+
+TEST_F(AnomalyEpisodesTest, ThePeakIsAbsentNotZeroOnceTheTicksAreGone) {
+    passesAt(100, 110, 95);
+    passesAt(110, 115, 20);
+    passesAt(115, 120, 95);
+    startOwner();
+    passesAt(140, 145, 20);
+    passesAt(145, 150, 97);
+    executeSql("DELETE FROM ticks");
+    // The gap after the second one still tells when it was last seen.
+    EXPECT_EQ(outline(episodesIn(0, 1'000)), json::parse(R"([[100000, 110000, "Observed", null, null],
+        [115000, null, "NotObserved", 119000, null], [145000, null, "InProgress", null, null]])"));
+    EXPECT_EQ(episodesIn(119, 130).size(), 1u);
 }
 
 }  // namespace

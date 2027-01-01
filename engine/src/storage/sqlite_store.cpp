@@ -2485,14 +2485,14 @@ std::vector<StoredEpisode> SQLiteReader::readEpisodes(const EpisodeQuery& query)
     // it takes several sampling passes to start one and end it again.
     const LiveEpisodes liveBefore = query.readLive ? query.readLive() : LiveEpisodes{};
     const ReadSnapshot snapshot(db_);
-    EpisodeFinder finder(query, readAllGaps(db_));
+    EpisodeFinder finder(query, readAllGaps(db_), findFirstTickTime(db_));
     readEpisodeEvents(db_, query, finder);
     const LiveEpisodes liveAfter = query.readLive ? query.readLive() : LiveEpisodes{};
     std::vector<LiveEpisode> live;
     for (const auto* episodes : {&liveBefore.saved, &liveBefore.beingSaved, &liveAfter.saved, &liveAfter.beingSaved}) {
         live.insert(live.end(), episodes->begin(), episodes->end());
     }
-    std::vector<FoundEpisode> found = finder.finish(live);
+    std::vector<FoundEpisode> found = finder.finish(live, liveBefore.saved);
     const std::int64_t from = millis(query.from);
     const auto readTicksOf = [&](bool isOverlapUnsure) {
         std::vector<FoundEpisode*> episodes;

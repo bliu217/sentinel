@@ -70,29 +70,38 @@ struct FoundEpisode {
 /** Pairs events into the episodes that a query selects. */
 class EpisodeFinder {
 public:
-    /** `gaps` are all that are saved, in order of time. */
-    EpisodeFinder(const EpisodeQuery& query, const std::vector<MonitoringGap>& gaps);
+    /** `gaps` are all that are saved, in order of time, and `firstTick` is when the oldest saved tick was. */
+    EpisodeFinder(const EpisodeQuery& query, const std::vector<MonitoringGap>& gaps, std::optional<std::int64_t> firstTick);
     /** Take the next event of a type that the query selects, in the order they were saved. */
     void add(const EpisodeEvent& event);
     /**
      * The episodes after the query's cursor, in order of their position. `live` is what the owner saw in
-     * progress at any time around the reading of the events.
+     * progress at any time around the reading of the events, and `savedLive` what was in progress, with its
+     * Started event saved, before it.
      */
-    [[nodiscard]] std::vector<FoundEpisode> finish(const std::vector<LiveEpisode>& live);
+    [[nodiscard]] std::vector<FoundEpisode> finish(const std::vector<LiveEpisode>& live, const std::vector<LiveEpisode>& savedLive);
 
 private:
+    /** The first gap after which a later generation began, among those starting in the given time; null without any. */
+    [[nodiscard]] const TimeSpan* findGenerationGap(std::int64_t fromUtcMilliseconds, std::int64_t toUtcMilliseconds) const;
+    /** Keep an episode whose Started event is no longer saved. */
+    void keepUnstarted(const EpisodeEvent& stopped);
+    void keepUnstarted(const LiveEpisode& live);
     /** Keep an episode whose generation ended before its Stopped event, and before its type's next event. */
     void keepUnended(const EpisodeEvent& started, std::int64_t nextUtcMilliseconds);
     /** Keep `episode` if the query selects it. */
     void keep(FoundEpisode episode);
 
     const EpisodeQuery& query_;
+    std::optional<std::int64_t> firstTick_;
     /** The gaps that end a monitoring generation. */
     std::vector<TimeSpan> generationGaps_;
     /** The gaps that may hide the end of one, as a suspension while the owner was recovering does. */
     std::vector<TimeSpan> suspensions_;
     /** By type, the Started event whose end was not reached yet. */
     std::map<detection::EventType, EpisodeEvent> open_;
+    /** By type, when the latest event so far occurred. */
+    std::map<detection::EventType, std::int64_t> latest_;
     std::vector<FoundEpisode> found_;
 };
 
