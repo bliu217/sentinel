@@ -59,7 +59,7 @@ struct TickBlock {
     [[nodiscard]] bool operator==(const TickBlock&) const = default;
 };
 
-/** A block that is damaged, or in a newer format than this version reads. */
+/** A block that is damaged, in a newer format than this version reads, or for which memory ran out. */
 class TickBlockError : public SQLiteError {
 public:
     using SQLiteError::SQLiteError;
@@ -93,7 +93,8 @@ void sealTickBlock(EncodedTickBlock& block);
 [[nodiscard]] bool isIntact(const TickBlockHeader& header);
 /**
  * Compress `block`, which has at least one tick. Unpacks the result to check that nothing was lost,
- * because the original is deleted next. Throws std::runtime_error when Windows cannot compress it.
+ * because the original is deleted next. Throws std::runtime_error when Windows cannot compress it
+ * or it is far larger than 5 minutes of ticks.
  */
 [[nodiscard]] EncodedTickBlock encodeTickBlock(const TickBlock& block);
 /** Undo `encodeTickBlock`. Throws TickBlockError rather than return anything but the original ticks. */

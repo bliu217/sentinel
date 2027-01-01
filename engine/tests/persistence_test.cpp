@@ -9,6 +9,8 @@
 #include <gtest/gtest.h>
 #include <sqlite3.h>
 #include <windows.h>
+#include <compressapi.h>
+#include <psapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -306,6 +308,27 @@ void rewriteBlock(const std::filesystem::path& database, Change change) {
     }
     ASSERT_EQ(sqlite3_bind_blob64(update.get(), ++column, block.data.data(), block.data.size(), SQLITE_STATIC), SQLITE_OK);
     ASSERT_EQ(sqlite3_step(update.get()), SQLITE_DONE) << sqlite3_errmsg(db.get());
+}
+
+/** A block of `tickCount` ticks whose unpacked data is `layout`, with checksums that match. */
+[[nodiscard]] sentinel::storage::EncodedTickBlock craftBlock(const std::string& layout, std::int64_t tickCount) {
+    sentinel::storage::EncodedTickBlock block{.header = {.tickCount = tickCount, .formatVersion = 1}};
+    COMPRESSOR_HANDLE compressor{};
+    EXPECT_TRUE(CreateCompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, nullptr, &compressor));
+    SIZE_T size = layout.size() + 65'536;
+    block.data.resize(size);
+    EXPECT_TRUE(Compress(compressor, layout.data(), layout.size(), block.data.data(), size, &size));
+    CloseCompressor(compressor);
+    block.data.resize(size);
+    sentinel::storage::sealTickBlock(block);
+    return block;
+}
+
+/** `value` in the block layout's variable-length form. */
+[[nodiscard]] std::string variableLength(std::uint64_t value) {
+    std::string output;
+    for (; value >= 0x80; value >>= 7) output += static_cast<char>(value | 0x80);
+    return output + static_cast<char>(value);
 }
 
 /** Process groups as comparable JSON, with CPU as its exact bits. */
@@ -1681,6 +1704,72 @@ TEST(TickPacking, RefusesABlockInANewerFormat) {
     expectRefusedAsNewer([&] { static_cast<void>(reader.readTicks(at(0), at(2000))); });
     // Its time can be trusted, so it is no obstacle elsewhere.
     EXPECT_TRUE(reader.readTicks(at(1301), at(2000)).empty());
+}
+
+TEST(TickBlock, RefusesDataThatClaimsMoreThanABlockHolds) {
+    using sentinel::storage::decodeTickBlock;
+    using sentinel::storage::TickBlockError;
+    const std::string none(1, '\0');
+    // No names and no ticks: what the cases below start from does decode.
+    EXPECT_TRUE(decodeTickBlock(craftBlock(none + none, 0)).ticks.empty());
+
+    // The compressed data starts with a header that gives its unpacked size in bytes 8 to 15 and its
+    // chunk size, here 1 MiB, in bytes 16 to 23. Byte 6 is a check of the header: one of its values is right.
+    for (const std::uint64_t claimed : {1ULL << 30, 1ULL << 45, UINT64_MAX / 2, UINT64_MAX}) {
+        auto block = craftBlock(none + none, 0);
+        for (std::size_t index = 0; index < 8; ++index) {
+            block.data.at(8 + index) = static_cast<std::byte>(claimed >> (8 * index));
+            block.data.at(16 + index) = static_cast<std::byte>((1ULL << 20) >> (8 * index));
+        }
+        for (int check = 0; check < 256; ++check) {
+            SCOPED_TRACE(std::to_string(claimed) + " " + std::to_string(check));
+            block.data[6] = static_cast<std::byte>(check);
+            sentinel::storage::sealTickBlock(block);
+            EXPECT_THROW(static_cast<void>(decodeTickBlock(block)), TickBlockError);
+        }
+    }
+
+    const std::vector<std::pair<std::string, std::string>> layouts = {
+        {"more names than data", variableLength(1ULL << 60)},
+        {"a name longer than the data", variableLength(1) + variableLength(1ULL << 60)},
+        {"more ticks than data", none + variableLength(1ULL << 60)},
+        {"a number without an end", std::string(20, '\xFF')},
+        {"data after the last column", none + none + none},
+    };
+    for (const auto& [name, layout] : layouts) {
+        SCOPED_TRACE(name);
+        EXPECT_THROW(static_cast<void>(decodeTickBlock(craftBlock(layout, 1))), TickBlockError);
+    }
+}
+
+TEST(TickBlock, RefusesDataThatWouldTakeFarMoreMemoryThanItsSize) {
+    using sentinel::storage::decodeTickBlock;
+    using sentinel::storage::TickBlockError;
+    const auto peakMemory = [] {
+        PROCESS_MEMORY_COUNTERS counters{};
+        EXPECT_TRUE(GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)));
+        return counters.PeakPagefileUsage;
+    };
+    // No names, and 100 ticks without system samples.
+    constexpr int ticks = 100;
+    const std::string absent(ticks, '\0');
+    const std::string present(ticks, '\1');
+    const std::string start = std::string(1, '\0') + variableLength(ticks) + absent + absent + absent;
+    // Every tick claims the same 200,000 bytes as its own process groups.
+    constexpr int groups = 200'000;
+    std::string manyGroups = start + present + absent + absent;
+    for (int tick = 0; tick < ticks; ++tick) manyGroups += variableLength(groups);
+    manyGroups += std::string(groups, '\0');
+    // Every identity repeats the first one, of 8 MB.
+    constexpr std::size_t length = 8'000'000;
+    std::string longIdentities = start + absent + present + variableLength(0) + variableLength(length) + std::string(length, 'x');
+    for (int tick = 1; tick < ticks; ++tick) longIdentities += variableLength(length) + variableLength(0);
+    for (const std::string& layout : {manyGroups, longIdentities}) {
+        const auto block = craftBlock(layout, ticks);
+        const SIZE_T before = peakMemory();
+        EXPECT_THROW(static_cast<void>(decodeTickBlock(block)), TickBlockError);
+        EXPECT_LT(peakMemory() - before, 250'000'000u);
+    }
 }
 
 TEST(SQLiteStore, RefusesADatabaseInANewerFormatWithoutChangingIt) {

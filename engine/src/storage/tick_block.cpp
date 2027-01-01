@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <bit>
 #include <memory>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <type_traits>
@@ -17,6 +18,13 @@ namespace {
 
 /** The layout `transferBlock` describes. Reading older layouts stays possible; a newer one is refused. */
 constexpr std::int64_t FORMAT_VERSION = 1;
+
+/**
+ * The most a block takes unpacked, and its replay identities together in full: hundreds of times what
+ * 5 minutes of ticks take. Compressed data can claim any size, and a little of it can become a lot, so
+ * without a limit a damaged block could take all memory.
+ */
+constexpr std::size_t MAX_UNPACKED_BYTES = 64 * 1024 * 1024;
 
 /** Appends values to the uncompressed form of a block. */
 class BlockWriter {
@@ -34,7 +42,7 @@ public:
         bytes_.insert(bytes_.end(), characters.begin(), characters.end());
     }
     template<class Container>
-    void transferCount(Container& container) {
+    void transferCount(Container& container, std::size_t = 0) {
         std::uint64_t count = container.size();
         transferUnsigned(count);
     }
@@ -68,12 +76,15 @@ public:
         transferCount(text);
         std::ranges::transform(take(text.size()), text.begin(), [](std::byte value) { return static_cast<char>(value); });
     }
-    /** Resize `container` to its saved size. Every element takes at least one byte, which bounds it. */
+    /**
+     * Resize `container` to its saved size. Every element takes at least one byte of what follows, which
+     * bounds it, as do the `pending` elements counted before it whose bytes also still follow.
+     */
     template<class Container>
-    void transferCount(Container& container) {
+    void transferCount(Container& container, std::size_t pending = 0) {
         std::uint64_t count{};
         transferUnsigned(count);
-        if (count > rest_.size()) throw std::runtime_error("more elements than data");
+        if (pending > rest_.size() || count > rest_.size() - pending) throw std::runtime_error("more elements than data");
         container.resize(static_cast<std::size_t>(count));
     }
     /** Make `value` present if it was, to be set by a later column. */
@@ -181,6 +192,7 @@ void transferGroups(Stream& stream, const std::vector<PackedProcessGroup*>& grou
 template<class Stream>
 void transferIdentities(Stream& stream, const std::vector<PackedTick*>& ticks) {
     std::string previous;
+    std::size_t totalLength = 0;
     for (PackedTick* tick : ticks) {
         std::string& identity = *tick->replayIdentity;
         std::uint64_t shared = std::ranges::mismatch(previous, identity).in1 - previous.begin();
@@ -190,6 +202,8 @@ void transferIdentities(Stream& stream, const std::vector<PackedTick*>& ticks) {
         stream.transferText(rest);
         identity = previous.substr(0, static_cast<std::size_t>(shared)) + rest;
         previous = identity;
+        totalLength += identity.size();
+        if (totalLength > MAX_UNPACKED_BYTES) throw std::runtime_error("identities too long");
     }
 }
 
@@ -222,7 +236,7 @@ void transferBlock(Stream& stream, TickBlock& block) {
     for (PackedTick* tick : withProcesses) transferDifference(stream, *tick->processUtcMilliseconds, tick->utcMilliseconds);
     std::vector<PackedProcessGroup*> groups;
     for (PackedTick* tick : withProcesses) {
-        stream.transferCount(tick->groups);
+        stream.transferCount(tick->groups, groups.size());
         for (PackedProcessGroup& group : tick->groups) groups.push_back(&group);
     }
     transferGroups(stream, groups, block.groupNames.size());
@@ -263,6 +277,7 @@ using DecompressorHandle = std::unique_ptr<std::remove_pointer_t<DECOMPRESSOR_HA
     // The compressed data starts with its original size.
     if (!Decompress(decompressor.get(), data.data(), data.size(), nullptr, 0, &size) &&
             GetLastError() != ERROR_INSUFFICIENT_BUFFER) throwWindowsError("Cannot size decompressed data");
+    if (size > MAX_UNPACKED_BYTES) throw std::runtime_error("too large unpacked");
     std::vector<std::byte> output(size);
     if (!Decompress(decompressor.get(), data.data(), data.size(), output.data(), output.size(), &size)) {
         throwWindowsError("Cannot decompress data");
@@ -310,6 +325,7 @@ EncodedTickBlock encodeTickBlock(const TickBlock& block) {
     BlockWriter writer;
     TickBlock source = block;
     transferBlock(writer, source);
+    if (writer.bytes().size() > MAX_UNPACKED_BYTES) throw std::runtime_error("Too much history for one block");
     EncodedTickBlock encoded{.header = {.firstUtcMilliseconds = block.ticks.front().utcMilliseconds,
         .tickCount = static_cast<std::int64_t>(block.ticks.size()), .formatVersion = FORMAT_VERSION},
         .data = compress(writer.bytes())};
@@ -338,6 +354,8 @@ TickBlock decodeTickBlock(const EncodedTickBlock& encoded) {
         return block;
     } catch (const std::runtime_error& error) {
         throw TickBlockError(SQLITE_CORRUPT, std::string("A block of packed history is damaged: ") + error.what());
+    } catch (const std::bad_alloc&) {
+        throw TickBlockError(SQLITE_NOMEM, "Not enough memory to unpack a block of packed history");
     }
 }
 
