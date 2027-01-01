@@ -349,6 +349,12 @@ constexpr std::int64_t DELETED_AT_ONCE = 256;
 [[nodiscard]] std::optional<std::int64_t> findFirstTickTime(sqlite3* db);
 
 /**
+ * When the latest tick was saved, packed or not, or nothing when there is none. Of a block that
+ * cannot be read, only the time of its first tick is known.
+ */
+[[nodiscard]] std::optional<std::int64_t> findLastTickTime(sqlite3* db);
+
+/**
  * Delete the anomalies observed before `cutoffUtcMilliseconds` whose tick is already gone. An anomaly
  * whose tick is in a block that cannot be read counts as one of them.
  */
@@ -617,9 +623,7 @@ void SQLiteStore::recordOwnerStart(Clock::time_point now) {
             // Gap tracking begins here; history saved before it is never given gaps.
             writeMetadataInteger(db_, GAPS_RECORDED_SINCE, started);
         } else {
-            Statement lastTick(db_, "SELECT max(utc_ms) FROM ticks");
-            const bool hasTick = lastTick.stepRow() && sqlite3_column_type(lastTick.get(), 0) != SQLITE_NULL;
-            const std::int64_t last = hasTick ? sqlite3_column_int64(lastTick.get(), 0) : INT64_MIN;
+            const std::int64_t last = findLastTickTime(db_).value_or(INT64_MIN);
             insertRecordedGap(db_, last, started, readMetadataInteger(db_, CLEAN_STOP_UTC_MS)
                 ? GapCause::OwnerStopped : GapCause::OwnerInterrupted);
         }
@@ -1220,6 +1224,20 @@ std::optional<std::int64_t> findFirstTickTime(sqlite3* db) {
         first = std::min(first.value_or(firstPacked), firstPacked);
     }
     return first;
+}
+
+std::optional<std::int64_t> findLastTickTime(sqlite3* db) {
+    std::optional<std::int64_t> last = readTime(db, "SELECT max(utc_ms) FROM ticks");
+    TickBlockReader blocks(db);
+    std::vector<TickBlockEntry> entries = blocks.findIntact();
+    // Blocks can overlap, so the one that starts last need not hold the latest tick.
+    while (!entries.empty() && (!last || lastPossiblePosition(entries.back().header).first > *last)) {
+        const std::optional<TickBlock> block = blocks.readIfIntact(entries.back());
+        const std::int64_t packed = block ? block->ticks.back().utcMilliseconds : entries.back().header.firstUtcMilliseconds;
+        last = std::max(last.value_or(packed), packed);
+        entries.pop_back();
+    }
+    return last;
 }
 
 /**

@@ -275,8 +275,8 @@ public:
     /**
      * Record that a monitoring owner started at `now`. The first owner start on a database begins
      * gap tracking there: earlier history is never given gaps. Otherwise the time since the last
-     * saved tick is recorded as an OwnerStopped gap when the previous owner recorded a clean stop,
-     * and as OwnerInterrupted when it did not.
+     * saved tick, packed or not, is recorded as an OwnerStopped gap when the previous owner recorded a
+     * clean stop, and as OwnerInterrupted when it did not.
      */
     void recordOwnerStart(std::chrono::system_clock::time_point now);
     /** Record that the monitoring owner stopped cleanly, so the next owner start reads its downtime as OwnerStopped. */
@@ -303,7 +303,7 @@ public:
      * `before` is packed, so no tick from then on is, and repeated calls do not leave small blocks.
      * 0 means no such run is left. Packed ticks keep their ids and anomalies and read back unchanged.
      * A failure throws and leaves every tick as it was. Ticks with per-process rows from old versions
-     * are never packed. History queries and `recordOwnerStart` do not see packed ticks yet, so no owner may pack.
+     * are never packed. History queries do not see packed ticks yet, so no owner may pack.
      */
     [[nodiscard]] std::int64_t packOldestTicks(std::chrono::system_clock::time_point before);
     [[nodiscard]] std::vector<StoredTick> readTicks(

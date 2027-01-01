@@ -1837,6 +1837,55 @@ TEST(PackedHistoryDeletion, TheSizeCapAlwaysKeepsTheLatestTick) {
     EXPECT_EQ(allTicks(database), nlohmann::json::array({saved.back()}));
 }
 
+TEST(PackedHistoryDeletion, AnOwnerStartedWhenEveryTickIsPackedRecordsItsDowntimeAsAGap) {
+    using sentinel::storage::GapCause;
+    for (const bool isCleanStop : {true, false}) {
+        SCOPED_TRACE(isCleanStop);
+        TemporaryDirectory directory;
+        const auto database = directory.path / "sentinel.db";
+        const auto save = [](sentinel::storage::SQLiteStore& store, int first, int last) {
+            for (int second = first; second < last; second += 10) store.writeTick(at(second), system(second), std::nullopt, {});
+        };
+        {
+            sentinel::storage::SQLiteStore store(database);
+            store.recordOwnerStart(at(990));
+            save(store, 1000, 1260);
+            ASSERT_EQ(store.packOldestTicks(at(2000)), 26);
+            // The clock moved back: this block starts later than the first, but ends earlier.
+            save(store, 1100, 1200);
+            ASSERT_EQ(store.packOldestTicks(at(2000)), 10);
+            ASSERT_EQ(countRows(database, "ticks"), 0);
+            if (isCleanStop) store.recordCleanStop(at(1255));
+        }
+        sentinel::storage::SQLiteStore next(database);
+        next.recordOwnerStart(at(5000));
+        const auto gaps = sentinel::storage::SQLiteReader(database).readGaps({at(0), at(10'000), std::nullopt, 10});
+        ASSERT_EQ(gaps.size(), 1u);
+        EXPECT_EQ(gaps[0].gap.start, at(1250));
+        EXPECT_EQ(gaps[0].gap.end, at(5000));
+        EXPECT_EQ(gaps[0].gap.cause, isCleanStop ? GapCause::OwnerStopped : GapCause::OwnerInterrupted);
+    }
+}
+
+TEST(PackedHistoryDeletion, AnOwnerStartsAlsoWhenTheLastBlockCannotBeRead) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    {
+        sentinel::storage::SQLiteStore store(database);
+        store.recordOwnerStart(at(990));
+        saveVariedTicks(store, 1000, 1500);
+        packEverything(store, database);
+    }
+    executeSql(database, "UPDATE tick_blocks SET data=x'00' WHERE first_utc_ms>1200000");
+    sentinel::storage::SQLiteStore next(database);
+    next.recordOwnerStart(at(5000));
+    const auto gaps = sentinel::storage::SQLiteReader(database).readGaps({at(0), at(10'000), std::nullopt, 10});
+    ASSERT_EQ(gaps.size(), 1u);
+    // The block's first tick is the last whose time is still known.
+    EXPECT_EQ(gaps[0].gap.start, atMilliseconds(readInteger(database, "SELECT max(first_utc_ms) FROM tick_blocks")));
+    EXPECT_EQ(gaps[0].gap.end, at(5000));
+}
+
 TEST(PackedHistoryDeletion, AFailureWhileCuttingABlockLeavesAllHistoryOnceAndDeletingWorksAfterwards) {
     TemporaryDirectory directory;
     const auto database = directory.path / "sentinel.db";
