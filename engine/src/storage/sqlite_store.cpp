@@ -150,6 +150,8 @@ void addMeasuredProcessCount(sqlite3* db, const std::string& table) {
     "event_type INTEGER NOT NULL, state INTEGER NOT NULL, value REAL NOT NULL," \
     "occurred_utc_ms INTEGER NOT NULL, observed_utc_ms INTEGER NOT NULL)"
 
+#define ANOMALY_COLUMNS "id,tick_id,event_type,state,value,occurred_utc_ms,observed_utc_ms"
+
 /**
  * Replace an older version's anomaly table, whose foreign key deleted anomalies with their tick's
  * row, by one without it, keeping every row: SQLite cannot drop a foreign key in place. The caller
@@ -160,8 +162,7 @@ void addMeasuredProcessCount(sqlite3* db, const std::string& table) {
 void detachAnomaliesFromTicks(sqlite3* db) {
     if (scalar(db, "SELECT count(*) FROM pragma_foreign_key_list('anomalies')") == 0) return;
     execute(db, "CREATE TABLE anomalies_detached " ANOMALY_TABLE_DEFINITION ";"
-        "INSERT INTO anomalies_detached(id,tick_id,event_type,state,value,occurred_utc_ms,observed_utc_ms) "
-        "SELECT id,tick_id,event_type,state,value,occurred_utc_ms,observed_utc_ms FROM anomalies;"
+        "INSERT INTO anomalies_detached(" ANOMALY_COLUMNS ") SELECT " ANOMALY_COLUMNS " FROM anomalies;"
         // Ids already used by deleted anomalies must stay used: investigations know anomalies by id.
         "DELETE FROM sqlite_sequence WHERE name='anomalies_detached';"
         "INSERT INTO sqlite_sequence(name,seq) SELECT 'anomalies_detached',seq FROM sqlite_sequence "
