@@ -426,6 +426,8 @@ SQLiteStore::SQLiteStore(const std::filesystem::path& path, std::uint64_t maxByt
         }
         execute(db_, ("PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=" +
             std::to_string(WAL_SIZE_LIMIT_BYTES) + ";").c_str());
+        // Takes the place of SQLite's automatic checkpoint.
+        sqlite3_wal_hook(db_, finishCommit, this);
         execute(db_, "BEGIN IMMEDIATE");
         execute(db_, "CREATE TABLE IF NOT EXISTS ticks ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, utc_ms INTEGER NOT NULL, system_utc_ms INTEGER,"
@@ -1413,6 +1415,8 @@ public:
     }
     SizeLimitLift(const SizeLimitLift&) = delete;
     SizeLimitLift& operator=(const SizeLimitLift&) = delete;
+    /** The limit that is lifted. */
+    [[nodiscard]] std::int64_t pages() const noexcept { return pages_; }
 
 private:
     sqlite3* db_;
@@ -1636,15 +1640,18 @@ private:
     std::function<bool()> shouldStop_;
 };
 
-/** Swap the packable ticks saved in `[first, end)` for one block, and return how many they are. */
-[[nodiscard]] std::int64_t packRun(sqlite3* db, std::int64_t first, std::int64_t end, const StopCondition& stop) {
-    const TickBlock block = gatherTicks(db, first, end);
+/** Swap the packable ticks of `run` for one block, and return how many they are. */
+[[nodiscard]] std::int64_t packRun(sqlite3* db, const TickRun& run, const StopCondition& stop) {
+    const TickBlock block = gatherTicks(db, run.firstUtcMilliseconds, run.endUtcMilliseconds);
+    if (block.ticks.empty()) return 0;
     stop.check();
     const EncodedTickBlock encoded = encodeTickBlock(block);
     // The rows go first, so a database at its size cap has room for the block. Only the rows:
     // the ticks' anomalies stay, and no foreign key takes them along.
     Statement remove(db, "DELETE FROM ticks WHERE id=?1");
     for (const PackedTick& tick : block.ticks) {
+        // On a slow disk each can take long.
+        stop.check();
         remove.bind(1, tick.id);
         remove.stepDone();
         remove.reset();
@@ -1655,6 +1662,7 @@ private:
     Statement note(db, "INSERT INTO packed_anomaly_ticks(tick_id,block_id) "
         "SELECT DISTINCT tick_id,?2 FROM anomalies WHERE tick_id=?1");
     for (const PackedTick& tick : block.ticks) {
+        stop.check();
         note.bind(1, tick.id);
         note.bind(2, blockId);
         note.stepDone();
@@ -1664,10 +1672,25 @@ private:
     return encoded.header.tickCount;
 }
 
-/** How many pages to give back to the file between two stop checks: few, as a slow disk takes long to move them. */
-constexpr int PAGES_RETURNED_AT_ONCE = 32;
-/** More pages than packing a run of a few ticks, which frees hardly any, can add. */
-constexpr std::int64_t PAGES_NEAR_SIZE_CAP = 32;
+/** Thrown to roll back a block that takes the database past its size cap. */
+struct NoRoomForBlock {};
+
+/** While it exists, a flag is not set. */
+class FlagCleared {
+public:
+    explicit FlagCleared(bool& flag) : flag_(flag) { flag_ = false; }
+    ~FlagCleared() { flag_ = true; }
+    FlagCleared(const FlagCleared&) = delete;
+    FlagCleared& operator=(const FlagCleared&) = delete;
+
+private:
+    bool& flag_;
+};
+
+/** The write-ahead log pages at which a save empties the log, as SQLite does by default: about 4 MiB. */
+constexpr int LOG_PAGE_LIMIT = 1000;
+/** The write-ahead log pages from which packing empties the log: few, as on a slow disk that takes long. */
+constexpr int LONG_LOG_PAGES = 125;
 /** `PRAGMA auto_vacuum` of a database that gives pages back when asked. One from an old version may not. */
 constexpr std::int64_t INCREMENTAL_AUTO_VACUUM = 2;
 
@@ -1677,112 +1700,177 @@ constexpr std::chrono::hours RECENT_HISTORY{1};
 constexpr std::chrono::hours PASSED_OVER_INTERVAL{1};
 /** Packing that is cut short this many times in a row has failed. */
 constexpr int CUT_SHORT_LIMIT = 10;
+/** The most times a run is halved: to about 9 seconds. Shorter blocks would save little space. */
+constexpr int MOST_HALVINGS = 5;
+/** Packing this many runs in a row in time makes the next ones twice as long again. */
+constexpr int RUNS_BEFORE_LONGER = 2;
 
 }  // namespace
 
-std::int64_t SQLiteStore::packOldestTicks(Clock::time_point before, const std::function<bool()>& shouldStop) {
-    const NoLockWait noLockWait(db_);
-    failedRunEnd_.reset();
-    std::int64_t end{};
-    {
-        const StopCondition stop(db_, shouldStop);
-        Statement ticks(db_, ("SELECT utc_ms,id,1" + packableCondition(db_) + " FROM ticks WHERE (utc_ms,id)>=(?1,?2) "
-            "ORDER BY utc_ms,id").c_str());
-        ticks.bind(1, packFrom_.first);
-        ticks.bind(2, packFrom_.second);
-        do {
-            if (!ticks.stepRow()) return 0;
-            // Moved on at every row, so a long past of per-process rows is looked through only once, also
-            // when that is cut short.
-            packFrom_ = {sqlite3_column_int64(ticks.get(), 0), sqlite3_column_int64(ticks.get(), 1)};
-            end = packFrom_.first + TICK_BLOCK_LENGTH.count();
-            if (end > millis(before)) return 0;
-        } while (sqlite3_column_int(ticks.get(), 2) == 0);
+int SQLiteStore::finishCommit(void* store, sqlite3* db, const char*, int logPages) {
+    auto& self = *static_cast<SQLiteStore*>(store);
+    self.logPages_ = logPages;
+    // The commit is done, whatever becomes of this. What stays in the log is moved after a later one.
+    if (logPages >= LOG_PAGE_LIMIT && self.canCommitEmptyLog_) sqlite3_wal_checkpoint(db, nullptr);
+    return SQLITE_OK;
+}
+
+std::optional<TickRun> SQLiteStore::findPackableTicks(Clock::time_point before, std::chrono::milliseconds length,
+    const std::function<bool()>& shouldStop) {
+    const StopCondition stop(db_, shouldStop);
+    Statement ticks(db_, ("SELECT utc_ms,id,1" + packableCondition(db_) + " FROM ticks WHERE (utc_ms,id)>=(?1,?2) "
+        "ORDER BY utc_ms,id").c_str());
+    ticks.bind(1, packFrom_.first);
+    ticks.bind(2, packFrom_.second);
+    while (ticks.stepRow()) {
+        // Moved on at every row, so a long past of per-process rows is looked through only once, also
+        // when that is cut short.
+        packFrom_ = {sqlite3_column_int64(ticks.get(), 0), sqlite3_column_int64(ticks.get(), 1)};
+        if (packFrom_.first + TICK_BLOCK_LENGTH.count() > millis(before)) break;
+        if (sqlite3_column_int(ticks.get(), 2) != 0) return TickRun{packFrom_.first, packFrom_.first + length.count()};
     }
+    return std::nullopt;
+}
+
+std::optional<std::int64_t> SQLiteStore::packTicks(const TickRun& run, const std::function<bool()>& shouldStop) {
+    const NoLockWait noLockWait(db_);
+    const FlagCleared quickCommit(canCommitEmptyLog_);
+    // Lifted to tell a database at its cap from a full disk, which SQLite reports alike.
+    const SizeLimitLift lift(db_);
     std::int64_t packed = 0;
-    failedRunEnd_ = end;
-    inTransaction(db_, [&] {
-        // Gone before the transaction ends, which must not be cut short.
-        const StopCondition stop(db_, shouldStop);
-        packed = packRun(db_, packFrom_.first, end, stop);
-    });
-    failedRunEnd_.reset();
+    try {
+        inTransaction(db_, [&] {
+            // Gone before the transaction ends, which must not be cut short.
+            const StopCondition stop(db_, shouldStop);
+            packed = packRun(db_, run, stop);
+            if (scalar(db_, "PRAGMA page_count") > lift.pages()) throw NoRoomForBlock{};
+        });
+    } catch (const NoRoomForBlock&) {
+        return std::nullopt;
+    }
     return packed;
 }
 
-void SQLiteStore::passOverFailedTicks() {
-    if (failedRunEnd_) packFrom_ = {*std::exchange(failedRunEnd_, std::nullopt), INT64_MIN};
+void SQLiteStore::leaveUnpacked(const TickRun& run) {
+    packFrom_ = std::max(packFrom_, std::pair{run.endUtcMilliseconds, INT64_MIN});
 }
 
-void SQLiteStore::retryPassedOverTicks() { packFrom_ = {INT64_MIN, INT64_MIN}; }
-
 bool SQLiteStore::returnFreedSpace(const std::function<bool()>& shouldStop) {
+    if (scalar(db_, "PRAGMA auto_vacuum") != INCREMENTAL_AUTO_VACUUM || scalar(db_, "PRAGMA freelist_count") == 0) return true;
     const NoLockWait noLockWait(db_);
-    if (scalar(db_, "PRAGMA auto_vacuum") != INCREMENTAL_AUTO_VACUUM) return true;
-    const std::string shrink = "PRAGMA incremental_vacuum(" + std::to_string(PAGES_RETURNED_AT_ONCE) + ")";
-    while (scalar(db_, "PRAGMA freelist_count") != 0) {
-        if (shouldStop && shouldStop()) return false;
-        execute(db_, shrink.c_str());
-    }
+    const FlagCleared quickCommit(canCommitEmptyLog_);
+    // Returns one page each time it is stepped. Ending it before it is done keeps what it did.
+    Statement shrink(db_, "PRAGMA incremental_vacuum");
+    do {
+        if (shouldStop && shouldStop()) {
+            shrink.reset();
+            return false;
+        }
+    } while (shrink.stepRow());
     return true;
 }
 
-void SQLiteStore::emptyLog() { execute(db_, "PRAGMA wal_checkpoint(PASSIVE)"); }
-
-bool SQLiteStore::isNearSizeCap() const {
-    return maxBytes_ != 0 && scalar(db_, "PRAGMA page_count") + PAGES_NEAR_SIZE_CAP >= scalar(db_, "PRAGMA max_page_count");
+void SQLiteStore::emptyLog() {
+    int logged = 0;
+    int moved = 0;
+    const int result = sqlite3_wal_checkpoint_v2(db_, nullptr, SQLITE_CHECKPOINT_PASSIVE, &logged, &moved);
+    // Another connection is emptying it.
+    if (result == SQLITE_BUSY) return;
+    if (result != SQLITE_OK) throw SqliteError(db_, "empty the write-ahead log");
+    if (moved == logged) logPages_ = 0;
 }
 
+bool SQLiteStore::isLogLong() const noexcept { return logPages_ >= LONG_LOG_PAGES; }
+
 bool HistoryPacker::step(Clock::time_point now, const std::function<bool()>& shouldStop) {
-    // A clock that moved backwards says nothing about how long ago it was.
-    if (passedOverAt_ && (now < *passedOverAt_ || now - *passedOverAt_ >= PASSED_OVER_INTERVAL)) {
-        passedOverAt_.reset();
-        store_.retryPassedOverTicks();
+    // Left over from an earlier step, or from saves.
+    if (isCleanupDue_ || store_.isLogLong()) {
+        // Were it to fail for good, packing would still go on.
+        isCleanupDue_ = false;
+        isCleanupDue_ = !cleanUp(shouldStop);
+        // On a slow disk it has the step to itself: what time is left would not do for packing. While a reader
+        // keeps the log long, nothing is packed, which would make it longer still.
+        if (isCleanupDue_ || store_.isLogLong() || halvings_ != 0) return true;
     }
+    std::optional<TickRun> run;
     try {
-        // What an earlier call left goes first. Little may pile up: retention returns all free space at once,
-        // and a save that finds the log long empties it.
-        if (!finishStep(shouldStop)) return true;
-        const bool hasPacked = store_.packOldestTicks(now - RECENT_HISTORY, shouldStop) != 0;
-        cutShortCount_ = 0;
-        if (hasPacked) {
-            isStepUnfinished_ = true;
-            static_cast<void>(finishStep(shouldStop));
+        run = findRun(now, shouldStop);
+    } catch (const SQLiteError& error) {
+        // The next step looks on from there.
+        if (error.code() == SQLITE_INTERRUPT) return true;
+        throw;
+    }
+    if (!run) return false;
+    try {
+        if (!store_.packTicks(*run, shouldStop)) {
+            // A few ticks on their own can take more space packed, which a database at its cap does not have.
+            // Newer ticks make that space when they are packed, so this is no failure.
+            passOver(*run, now);
+            return true;
         }
-        return hasPacked;
     } catch (const SQLiteError& error) {
         // Another connection's lock says nothing about these ticks.
         if (error.code() == SQLITE_BUSY) throw;
         if (error.code() == SQLITE_INTERRUPT) {
-            // Cut short before it found ticks to pack, it goes on from there. After that it starts over, but
-            // what it read is then in memory, so it has less to do.
-            if (!store_.hasFailedTicks() || ++cutShortCount_ < CUT_SHORT_LIMIT) return true;
+            packedInTimeCount_ = 0;
+            halvings_ = std::min(halvings_ + 1, MOST_HALVINGS);
+            if (++cutShortCount_ < CUT_SHORT_LIMIT) return true;
             cutShortCount_ = 0;
-            passOverFailedTicks(now);
+            passOver(*run, now);
             throw SQLiteError(SQLITE_INTERRUPT, "Packing older history does not finish in the time between sampling passes");
         }
-        passOverFailedTicks(now);
-        // A few ticks on their own can take more space packed, which a full database may not have. Newer
-        // ticks make that space when they are packed, so this is no failure.
-        if (error.code() == SQLITE_FULL && store_.isNearSizeCap()) return true;
+        passOver(*run, now);
         throw;
     } catch (...) {
-        passOverFailedTicks(now);
+        passOver(*run, now);
         throw;
     }
-}
-
-bool HistoryPacker::finishStep(const std::function<bool()>& shouldStop) {
-    if (!isStepUnfinished_) return true;
-    if (!store_.returnFreedSpace(shouldStop) || (shouldStop && shouldStop())) return false;
-    store_.emptyLog();
-    isStepUnfinished_ = false;
+    removePassedOver(*run);
+    cutShortCount_ = 0;
+    if (halvings_ == 0) {
+        isCleanupDue_ = !cleanUp(shouldStop);
+    // On a slow disk cleaning up takes about as long after one short run as after several, so it waits until
+    // they have made the log long.
+    } else if (++packedInTimeCount_ == RUNS_BEFORE_LONGER) {
+        packedInTimeCount_ = 0;
+        --halvings_;
+    }
     return true;
 }
 
-void HistoryPacker::passOverFailedTicks(Clock::time_point now) {
-    store_.passOverFailedTicks();
-    if (!passedOverAt_) passedOverAt_ = now;
+std::optional<TickRun> HistoryPacker::findRun(Clock::time_point now, const std::function<bool()>& shouldStop) {
+    const std::chrono::milliseconds length = TICK_BLOCK_LENGTH / (1 << halvings_);
+    if (const auto found = store_.findPackableTicks(now - RECENT_HISTORY, length, shouldStop)) return found;
+    if (passedOver_.empty()) return std::nullopt;
+    const auto& [run, failedAt] = passedOver_.front();
+    // A clock that moved backwards says nothing about how long ago it was.
+    if (now >= failedAt && now - failedAt < PASSED_OVER_INTERVAL) return std::nullopt;
+    return TickRun{run.firstUtcMilliseconds, std::min(run.endUtcMilliseconds, run.firstUtcMilliseconds + length.count())};
+}
+
+void HistoryPacker::passOver(const TickRun& run, Clock::time_point now) {
+    removePassedOver(run);
+    store_.leaveUnpacked(run);
+    passedOver_.push_back({run, now});
+}
+
+void HistoryPacker::removePassedOver(const TickRun& run) {
+    for (PassedOverRun& item : passedOver_) {
+        if (item.run.firstUtcMilliseconds == run.firstUtcMilliseconds) item.run.firstUtcMilliseconds = run.endUtcMilliseconds;
+    }
+    std::erase_if(passedOver_, [](const PassedOverRun& item) {
+        return item.run.firstUtcMilliseconds >= item.run.endUtcMilliseconds;
+    });
+}
+
+bool HistoryPacker::cleanUp(const std::function<bool()>& shouldStop) {
+    const auto isStopped = [&shouldStop] { return shouldStop && shouldStop(); };
+    if (isStopped()) return false;
+    // First, as giving space back makes it longer.
+    if (store_.isLogLong()) store_.emptyLog();
+    if (!store_.returnFreedSpace(shouldStop) || isStopped()) return false;
+    store_.emptyLog();
+    return true;
 }
 
 std::vector<StoredTick> SQLiteStore::readTicks(

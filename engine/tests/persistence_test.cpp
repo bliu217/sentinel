@@ -1,3 +1,4 @@
+#include "database_query.h"
 #include "monitoring/runtime_inputs.h"
 #include "monitoring/wire_values.h"
 #include "sentinel/monitoring/history.h"
@@ -24,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -140,15 +142,11 @@ void executeSql(const std::filesystem::path& database, const char* sql) {
     ASSERT_EQ(sqlite3_exec(db.get(), sql, nullptr, nullptr, nullptr), SQLITE_OK) << sqlite3_errmsg(db.get());
 }
 
-/** The integer `sql` answers, or -1 when it answers none. */
-[[nodiscard]] std::int64_t readInteger(const std::filesystem::path& database, const std::string& sql) {
-    const Connection db = openConnection(database);
-    if (!db) return -1;
-    sqlite3_stmt* prepared = nullptr;
-    const int result = sqlite3_prepare_v2(db.get(), sql.c_str(), -1, &prepared, nullptr);
-    const PreparedStatement query(prepared);
-    if (result != SQLITE_OK || sqlite3_step(query.get()) != SQLITE_ROW) return -1;
-    return sqlite3_column_int64(query.get(), 0);
+/** Pack the oldest whole run of ticks, as the owner does, and return how many it packed: 0 when there is none. */
+std::int64_t packOldestTicks(sentinel::storage::SQLiteStore& store, std::chrono::system_clock::time_point before,
+    const std::function<bool()>& shouldStop = {}) {
+    const auto run = store.findPackableTicks(before, sentinel::storage::TICK_BLOCK_LENGTH, shouldStop);
+    return run ? store.packTicks(*run, shouldStop).value() : 0;
 }
 
 [[nodiscard]] std::int64_t countRows(const std::filesystem::path& database, const std::string& tableAndFilter) {
@@ -1395,7 +1393,7 @@ TEST(TickPacking, PackedTicksReadBackExactly) {
     const nlohmann::json saved = allTicks(database);
     ASSERT_EQ(saved.size(), 400u);
 
-    EXPECT_EQ(store.packOldestTicks(at(1301)), 300);
+    EXPECT_EQ(packOldestTicks(store, at(1301)), 300);
 
     EXPECT_EQ(countRows(database, "ticks"), 100);
     EXPECT_EQ(allTicks(database), saved);
@@ -1407,19 +1405,19 @@ TEST(TickPacking, PacksOnlyWholeRunsThatEndedInTime) {
     TemporaryDirectory directory;
     const auto database = directory.path / "sentinel.db";
     sentinel::storage::SQLiteStore store(database);
-    EXPECT_EQ(store.packOldestTicks(at(100'000)), 0);
+    EXPECT_EQ(packOldestTicks(store, at(100'000)), 0);
     // Saved at 1000, 1299.999, 1300 and 1700 seconds: the first five minutes hold the first two.
     for (const std::int64_t milliseconds : {1'000'000, 1'299'999, 1'300'000, 1'700'000}) {
         store.writeTick(atMilliseconds(milliseconds), std::nullopt, std::nullopt, {});
     }
     const nlohmann::json saved = allTicks(database);
-    EXPECT_EQ(store.packOldestTicks(atMilliseconds(1'299'999)), 0);
+    EXPECT_EQ(packOldestTicks(store, atMilliseconds(1'299'999)), 0);
     EXPECT_EQ(countRows(database, "ticks"), 4);
-    EXPECT_EQ(store.packOldestTicks(at(1300)), 2);
-    EXPECT_EQ(store.packOldestTicks(at(1599)), 0);
-    EXPECT_EQ(store.packOldestTicks(at(1600)), 1);
-    EXPECT_EQ(store.packOldestTicks(at(2000)), 1);
-    EXPECT_EQ(store.packOldestTicks(at(100'000)), 0);
+    EXPECT_EQ(packOldestTicks(store, at(1300)), 2);
+    EXPECT_EQ(packOldestTicks(store, at(1599)), 0);
+    EXPECT_EQ(packOldestTicks(store, at(1600)), 1);
+    EXPECT_EQ(packOldestTicks(store, at(2000)), 1);
+    EXPECT_EQ(packOldestTicks(store, at(100'000)), 0);
     EXPECT_EQ(allTicks(database), saved);
 }
 
@@ -1431,7 +1429,7 @@ TEST(TickPacking, RetryingASaveWhoseTickWasPackedSavesNothingMore) {
         sentinel::storage::SQLiteStore store(database);
         saveVariedTicks(store, 1000, 1020);
         saved = allTicks(database);
-        ASSERT_EQ(store.packOldestTicks(at(2000)), 20);
+        ASSERT_EQ(packOldestTicks(store, at(2000)), 20);
         saveVariedTicks(store, 1000, 1020);
         EXPECT_EQ(allTicks(database), saved);
     }
@@ -1457,9 +1455,9 @@ TEST(TickPacking, ARetryIsRecognisedInAnIntactBlockBesideADamagedOne) {
     constexpr auto committed = sentinel::storage::CommitOutcome::Committed;
     // The clock moves back, so two blocks cover the same time.
     for (int second = 1000; second < 1100; ++second) ASSERT_EQ(save("first:" + std::to_string(second), second), committed);
-    ASSERT_EQ(store.packOldestTicks(at(2000)), 100);
+    ASSERT_EQ(packOldestTicks(store, at(2000)), 100);
     for (int second = 1010; second < 1100; ++second) ASSERT_EQ(save("second:" + std::to_string(second), second), committed);
-    ASSERT_EQ(store.packOldestTicks(at(2000)), 90);
+    ASSERT_EQ(packOldestTicks(store, at(2000)), 90);
     executeSql(database, "CREATE TABLE intact AS SELECT * FROM tick_blocks");
     // The data alone, the time it is found by, and a time that hides it.
     for (const std::string damage : {"data=x'00'", "first_utc_ms=first_utc_ms+1", "first_utc_ms=5000000"}) {
@@ -1488,8 +1486,8 @@ TEST(TickPacking, TicksWithPerProcessRowsStayUnpacked) {
         "UPDATE ticks SET process_utc_ms=utc_ms WHERE id IN (1,5);"
         "INSERT INTO process_samples VALUES(1,4812,100,'Cursor.exe',20,1000,500),(5,4812,100,'Cursor.exe',18,2000,700);");
     const nlohmann::json saved = allTicks(database);
-    EXPECT_EQ(store.packOldestTicks(at(1000)), 6);
-    EXPECT_EQ(store.packOldestTicks(at(1000)), 0);
+    EXPECT_EQ(packOldestTicks(store, at(1000)), 6);
+    EXPECT_EQ(packOldestTicks(store, at(1000)), 0);
     EXPECT_EQ(countRows(database, "ticks WHERE id IN (1,5)"), 2);
     EXPECT_EQ(countRows(database, "process_samples"), 2);
     EXPECT_EQ(allTicks(database), saved);
@@ -1503,7 +1501,7 @@ TEST(TickPacking, HistorySavedByAnOlderVersionPacksUnchanged) {
     executeSql(database, "UPDATE ticks SET replay_identity=NULL WHERE id=3");
     const nlohmann::json saved = allTicks(database);
     sentinel::storage::SQLiteStore store(database);
-    EXPECT_EQ(store.packOldestTicks(at(1000)), 3);
+    EXPECT_EQ(packOldestTicks(store, at(1000)), 3);
     EXPECT_EQ(allTicks(database), saved);
     EXPECT_EQ(allAnomalies(database), releasedAnomalies());
     // Id 9 was used by a tick already deleted, so the next one is 10.
@@ -1521,10 +1519,10 @@ TEST(TickPacking, TicksStayInOrderWhenTheClockMovedBackwards) {
         }
     };
     save(1'000'000, 1'400'000, 2'000);
-    ASSERT_GT(store.packOldestTicks(at(1300)), 0);
+    ASSERT_GT(packOldestTicks(store, at(1300)), 0);
     // The clock moves back twice, into time that is already packed, and ticks share times.
     save(1'100'000, 1'500'000, 3'000);
-    ASSERT_GT(store.packOldestTicks(at(1400)), 0);
+    ASSERT_GT(packOldestTicks(store, at(1400)), 0);
     save(1'050'000, 1'450'000, 5'000);
     std::vector<std::pair<std::int64_t, std::int64_t>> expected;
     std::int64_t id = 0;
@@ -1539,7 +1537,7 @@ TEST(TickPacking, TicksStayInOrderWhenTheClockMovedBackwards) {
         EXPECT_EQ(read, expected);
     };
     for (const std::int64_t pageSize : {1, 10, 256, 1000}) expectInOrder(pageSize);
-    while (store.packOldestTicks(at(2000)) != 0) {}
+    while (packOldestTicks(store, at(2000)) != 0) {}
     ASSERT_EQ(countRows(database, "ticks"), 0);
     ASSERT_GT(countRows(database, "tick_blocks a JOIN tick_blocks b ON a.id<b.id "
         "AND abs(a.first_utc_ms-b.first_utc_ms)<100000"), 0);
@@ -1552,7 +1550,7 @@ TEST(TickPacking, AFailureWhilePackingLeavesEveryTickOnceAndPackingWorksAfterwar
     sentinel::storage::SQLiteStore store(database);
     saveVariedTicks(store, 1000, 1700);
     const nlohmann::json saved = allTicks(database);
-    ASSERT_EQ(store.packOldestTicks(at(1301)), 300);
+    ASSERT_EQ(packOldestTicks(store, at(1301)), 300);
     for (const char* failure : {
             "CREATE TRIGGER failure BEFORE DELETE ON ticks WHEN OLD.id=301 BEGIN SELECT RAISE(ABORT,'injected'); END",
             "CREATE TRIGGER failure BEFORE DELETE ON ticks WHEN OLD.id=450 BEGIN SELECT RAISE(ABORT,'injected'); END",
@@ -1561,12 +1559,12 @@ TEST(TickPacking, AFailureWhilePackingLeavesEveryTickOnceAndPackingWorksAfterwar
             "CREATE TRIGGER failure AFTER INSERT ON tick_blocks BEGIN SELECT RAISE(ABORT,'injected'); END"}) {
         SCOPED_TRACE(failure);
         executeSql(database, failure);
-        EXPECT_THROW(static_cast<void>(store.packOldestTicks(at(1700))), sentinel::storage::SQLiteError);
+        EXPECT_THROW(static_cast<void>(packOldestTicks(store, at(1700))), sentinel::storage::SQLiteError);
         EXPECT_EQ(countRows(database, "ticks"), 400);
         EXPECT_EQ(allTicks(database), saved);
         executeSql(database, "DROP TRIGGER failure");
     }
-    EXPECT_EQ(store.packOldestTicks(at(1700)), 300);
+    EXPECT_EQ(packOldestTicks(store, at(1700)), 300);
     EXPECT_EQ(allTicks(database), saved);
 }
 
@@ -1582,7 +1580,7 @@ TEST(TickPacking, PackingInterruptedAtAnyPointLeavesEveryTickOnce) {
     std::string log;
     {
         sentinel::storage::SQLiteStore packing(database);
-        ASSERT_EQ(packing.packOldestTicks(at(2000)), 60);
+        ASSERT_EQ(packOldestTicks(packing, at(2000)), 60);
         // Nothing is checkpointed yet, so everything packing wrote is in the log, in order.
         ASSERT_EQ(contents(database), original);
         log = contents(directory.path / "sentinel.db-wal");
@@ -1600,7 +1598,7 @@ TEST(TickPacking, PackingInterruptedAtAnyPointLeavesEveryTickOnce) {
         EXPECT_TRUE(rows == 0 || rows == 60) << rows;
         ++(rows == 0 ? packed : unpacked);
         sentinel::storage::SQLiteStore restarted(interrupted / "sentinel.db");
-        EXPECT_EQ(restarted.packOldestTicks(at(2000)), rows);
+        EXPECT_EQ(packOldestTicks(restarted, at(2000)), rows);
         EXPECT_EQ(allTicks(interrupted / "sentinel.db"), saved);
     });
     EXPECT_GT(unpacked, 0);
@@ -1650,7 +1648,7 @@ void saveNoisyTicks(sentinel::storage::SQLiteStore& store, int first, int last) 
 }
 
 void packEverything(sentinel::storage::SQLiteStore& store, const std::filesystem::path& database) {
-    while (store.packOldestTicks(at(1'000'000)) != 0) {}
+    while (packOldestTicks(store, at(1'000'000)) != 0) {}
     ASSERT_EQ(countRows(database, "ticks"), 0);
 }
 
@@ -1689,6 +1687,59 @@ void stepUntilDone(sentinel::storage::HistoryPacker& packer, std::chrono::system
     executeSql(database, "PRAGMA wal_checkpoint(TRUNCATE)");
     return std::filesystem::file_size(database);
 }
+
+[[nodiscard]] std::uintmax_t logSize(const std::filesystem::path& database) {
+    return std::filesystem::file_size(database.string() + "-wal");
+}
+
+/** A stop condition that holds from its `checks`th check on, as when that is how far a slow disk gets in time. */
+[[nodiscard]] std::function<bool()> stopAfter(int checks) {
+    // Shared, as whoever keeps a copy of the condition goes on counting.
+    return [left = std::make_shared<int>(checks)] { return (*left)-- <= 0; };
+}
+
+/** While this lives, connections that SQLite opens write to a disk that can be full. */
+class DiskThatFills {
+public:
+    DiskThatFills() {
+        isFull = false;
+        windows_ = sqlite3_vfs_find(nullptr);
+        vfs_ = *windows_;
+        vfs_.zName = "disk-that-fills";
+        vfs_.pAppData = windows_;
+        vfs_.xOpen = open;
+        EXPECT_EQ(sqlite3_vfs_register(&vfs_, 1), SQLITE_OK);
+    }
+    ~DiskThatFills() {
+        sqlite3_vfs_unregister(&vfs_);
+        sqlite3_vfs_register(windows_, 1);
+    }
+    DiskThatFills(const DiskThatFills&) = delete;
+    DiskThatFills& operator=(const DiskThatFills&) = delete;
+    static inline bool isFull = false;
+
+private:
+    /** Open as Windows does, and put `write` in between. */
+    static int open(sqlite3_vfs* vfs, const char* name, sqlite3_file* file, int flags, int* openedFlags) {
+        auto* const windows = static_cast<sqlite3_vfs*>(vfs->pAppData);
+        const int result = windows->xOpen(windows, name, file, flags, openedFlags);
+        if (result == SQLITE_OK) {
+            original_ = file->pMethods;
+            methods_ = *original_;
+            methods_.xWrite = write;
+            file->pMethods = &methods_;
+        }
+        return result;
+    }
+    /** SQLite's Windows VFS answers ERROR_DISK_FULL with SQLITE_FULL. */
+    static int write(sqlite3_file* file, const void* data, int size, sqlite3_int64 offset) {
+        return isFull ? SQLITE_FULL : original_->xWrite(file, data, size, offset);
+    }
+    static inline const sqlite3_io_methods* original_ = nullptr;
+    static inline sqlite3_io_methods methods_{};
+    sqlite3_vfs* windows_{};
+    sqlite3_vfs vfs_{};
+};
 
 }  // namespace
 
@@ -1751,6 +1802,175 @@ TEST(HistoryPacker, PassesOverTicksItCannotPackAndRetriesThemAnHourLater) {
     EXPECT_EQ(allTicks(database), saved);
 }
 
+TEST(HistoryPacker, TicksThatKeepFailingNeverKeepNewerOnesWaiting) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    // Each more than 5 minutes from the next, so a run of its own.
+    executeSql(database, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<60) "
+        "INSERT INTO ticks(utc_ms) SELECT i*400000 FROM n;"
+        "CREATE TABLE attempts(tick_id INTEGER);"
+        "CREATE TRIGGER failure BEFORE DELETE ON ticks WHEN OLD.id<=40 "
+        "BEGIN SELECT RAISE(FAIL,'injected'); END");
+    sentinel::storage::HistoryPacker packer(store);
+    auto now = at(1'000'000);
+    const auto runFor = [&](std::chrono::hours time) {
+        int failures = 0;
+        for (const auto end = now + time; now < end;) {
+            try {
+                now += packer.step(now) ? 1s : 60s;
+            } catch (const sentinel::storage::SQLiteError&) {
+                ++failures;
+                // The longest the owner waits after a failure.
+                now += 10min;
+            }
+        }
+        return failures;
+    };
+    runFor(8h);
+    EXPECT_EQ(countRows(database, "ticks WHERE id>40"), 0);
+    EXPECT_EQ(countRows(database, "ticks"), 40);
+    // Newer ticks go first while the others are tried again and again.
+    executeSql(database, "INSERT INTO ticks(utc_ms) VALUES(30000000)");
+    EXPECT_GT(runFor(1h), 0);
+    EXPECT_EQ(countRows(database, "ticks"), 40);
+    executeSql(database, "DROP TRIGGER failure");
+    EXPECT_EQ(runFor(2h), 0);
+    EXPECT_EQ(countRows(database, "ticks"), 0);
+}
+
+TEST(HistoryPacker, PacksFewerTicksAtATimeWhenCutShortAndThenWholeBlocksAgain) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    sentinel::storage::HistoryPacker packer(store);
+    saveVariedTicks(store, 1000, 1600);
+    nlohmann::json saved = allTicks(database);
+    // Enough checks for about 50 ticks, never for the 300 of a whole block.
+    for (int step = 0; packer.step(at(1'000'000), stopAfter(150)); ++step) ASSERT_LT(step, 200);
+    EXPECT_EQ(countRows(database, "ticks"), 0);
+    EXPECT_EQ(allTicks(database), saved);
+
+    saveVariedTicks(store, 2000, 5000);
+    saved = allTicks(database);
+    stepUntilDone(packer, at(1'000'000));
+    EXPECT_EQ(allTicks(database), saved);
+    // Only the first few blocks are still short. A block of 5 minutes holds a tick more or less than 300.
+    EXPECT_GE(countRows(database, "tick_blocks WHERE tick_count>=295"), 7);
+}
+
+TEST(HistoryPacker, KeepsTheLogShortWhileStepsAreCutShortSoNoSaveHasToEmptyIt) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    sentinel::storage::HistoryPacker packer(store);
+    std::uintmax_t largest = 0;
+    for (int second = 1000; second < 1600; ++second) {
+        saveVariedTicks(store, second, second + 1);
+        // Enough checks to empty the log, but not for any block.
+        try { static_cast<void>(packer.step(at(1'000'000), stopAfter(1))); } catch (const sentinel::storage::SQLiteError&) {}
+        largest = std::max(largest, logSize(database));
+    }
+    // A save would empty it at about 4 MiB.
+    EXPECT_LT(largest, 2u * 1024 * 1024);
+}
+
+TEST(HistoryPacker, DoesNotMakeTheLogLongerWhileAReaderKeepsItFromBeingEmptied) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    sentinel::storage::HistoryPacker packer(store);
+    saveNoisyTicks(store, 1000, 10'000);
+    {
+        const Connection reader = openConnection(database);
+        ASSERT_EQ(sqlite3_exec(reader.get(), "BEGIN; SELECT count(*) FROM ticks", nullptr, nullptr, nullptr), SQLITE_OK);
+        const std::uintmax_t before = logSize(database);
+        for (int step = 0; step < 60; ++step) static_cast<void>(packer.step(at(1'000'000)));
+        EXPECT_LT(logSize(database), before + 4u * 1024 * 1024);
+        EXPECT_GT(countRows(database, "ticks"), 0);
+    }
+    stepUntilDone(packer, at(1'000'000));
+    EXPECT_EQ(countRows(database, "ticks"), 0);
+}
+
+TEST(HistoryPacker, LeavesCleaningUpToTheNextStepWhenToldToStop) {
+    TemporaryDirectory directory;
+    const auto original = directory.path / "original.db";
+    {
+        sentinel::storage::SQLiteStore store(original);
+        // Two runs.
+        saveNoisyTicks(store, 1000, 1100);
+        saveNoisyTicks(store, 1400, 1410);
+    }
+    /** How many pages a step packed but told to stop left to return. */
+    std::set<std::int64_t> pagesLeft;
+    // Told at the first check, then at the second, and so on, until a step is done before it is told.
+    bool isTold = true;
+    for (int checks = 0; isTold; ++checks) {
+        ASSERT_LT(checks, 10'000);
+        const auto database = directory.path / ("sentinel" + std::to_string(checks) + ".db");
+        std::filesystem::copy_file(original, database);
+        sentinel::storage::SQLiteStore store(database);
+        sentinel::storage::HistoryPacker packer(store);
+        const std::string before = contents(database);
+        isTold = false;
+        const auto shouldStop = stopAfter(checks);
+        EXPECT_TRUE(packer.step(at(1'000'000), [&] { return isTold = shouldStop(); }));
+        if (!isTold) break;
+        EXPECT_TRUE(contents(database) == before) << "It emptied the log after being told to stop";
+        if (countRows(database, "ticks") == 110) continue;
+        ASSERT_EQ(countRows(database, "ticks"), 10);
+        pagesLeft.insert(readInteger(database, "PRAGMA freelist_count"));
+        EXPECT_TRUE(packer.step(at(1'000'000), [isFirst = true]() mutable { return std::exchange(isFirst, false); }));
+        EXPECT_EQ(countRows(database, "ticks"), 10) << "It went on packing before it had cleaned up";
+        EXPECT_TRUE(packer.step(at(1'000'000)));
+        EXPECT_EQ(countRows(database, "ticks"), 0);
+        EXPECT_EQ(readInteger(database, "PRAGMA freelist_count"), 0);
+        EXPECT_LT(std::filesystem::file_size(database), before.size());
+    }
+    // Told before returning any page, between two, and after the last.
+    EXPECT_GE(pagesLeft.size(), 3u);
+    EXPECT_TRUE(pagesLeft.contains(0));
+}
+
+TEST(HistoryPacker, DoesNotEmptyTheLogOnceItIsToldToStopAfterReturningFreedSpace) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    sentinel::storage::HistoryPacker packer(store);
+    saveNoisyTicks(store, 1000, 1100);
+    static_cast<void>(checkpointedSize(database));
+    const std::string before = contents(database);
+    // Another connection sees the block once it is committed, and then the free pages until all are returned.
+    const auto isAllReturned = [&] {
+        return countRows(database, "ticks") == 0 && readInteger(database, "PRAGMA freelist_count") == 0;
+    };
+    EXPECT_TRUE(packer.step(at(1'000'000), isAllReturned));
+    EXPECT_TRUE(isAllReturned());
+    EXPECT_TRUE(contents(database) == before);
+    EXPECT_FALSE(packer.step(at(1'000'000)));
+    EXPECT_FALSE(contents(database) == before);
+}
+
+TEST(HistoryPacker, CommittingABlockNeverEmptiesTheLogHoweverLongAndTheNextSaveDoes) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    // Five minutes of them make a block of over 4 MiB, as their names cannot be compressed.
+    executeSql(database, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000) "
+        "INSERT INTO ticks(id,utc_ms,process_utc_ms) SELECT i,1000000+i*20,1000000+i*20 FROM n;"
+        "INSERT INTO tick_process_groups(tick_id,group_order,group_name,working_set_bytes,private_bytes,process_count) "
+        "SELECT id,0,hex(randomblob(500)),1,1,1 FROM ticks;");
+    static_cast<void>(checkpointedSize(database));
+    const std::string before = contents(database);
+    const auto run = store.findPackableTicks(at(10'000), sentinel::storage::TICK_BLOCK_LENGTH);
+    ASSERT_EQ(store.packTicks(run.value()), 10'000);
+    EXPECT_GT(logSize(database), 4u * 1024 * 1024);
+    EXPECT_TRUE(contents(database) == before);
+    saveVariedTicks(store, 2000, 2001);
+    EXPECT_FALSE(contents(database) == before);
+}
+
 TEST(HistoryPacker, PacksTicksSavedAfterTheClockMovedBackwardsBeforeThoseItPassedOver) {
     TemporaryDirectory directory;
     const auto database = directory.path / "sentinel.db";
@@ -1780,7 +2000,7 @@ TEST(HistoryPacker, GivesUpWheneverItIsToldToStopAndLeavesEveryTickOnce) {
         ASSERT_LT(checks, 10'000);
         int left = checks;
         try {
-            packed = store.packOldestTicks(at(2000), [&left] { return left-- <= 0; });
+            packed = packOldestTicks(store, at(2000), [&left] { return left-- <= 0; });
         } catch (const sentinel::storage::SQLiteError& error) {
             ASSERT_EQ(error.code(), SQLITE_INTERRUPT) << error.what();
             ASSERT_EQ(countRows(database, "ticks"), 100);
@@ -1799,13 +2019,15 @@ TEST(HistoryPacker, ReportsTicksThatNeverGetPackedInTheTimeGivenAndGoesOnToNewer
     sentinel::storage::HistoryPacker packer(store);
     saveVariedTicks(store, 1000, 1600);
     const auto now = at(1'000'000);
-    const auto stopSoon = [] { return [left = 3]() mutable { return left-- <= 0; }; };
-    for (int time = 1; time < 10; ++time) EXPECT_TRUE(packer.step(now, stopSoon()));
-    EXPECT_THROW(static_cast<void>(packer.step(now, stopSoon())), sentinel::storage::SQLiteError);
+    for (int time = 1; time < 10; ++time) EXPECT_TRUE(packer.step(now, stopAfter(3)));
+    EXPECT_THROW(static_cast<void>(packer.step(now, stopAfter(3))), sentinel::storage::SQLiteError);
     EXPECT_EQ(countRows(database, "ticks"), 600);
-    EXPECT_TRUE(packer.step(now));
-    EXPECT_EQ(countRows(database, "ticks WHERE id<=300"), 300);
-    EXPECT_EQ(countRows(database, "ticks"), 300);
+    stepUntilDone(packer, now);
+    const std::int64_t passedOver = countRows(database, "ticks");
+    EXPECT_GT(passedOver, 0);
+    EXPECT_EQ(countRows(database, "ticks WHERE id<=" + std::to_string(passedOver)), passedOver);
+    stepUntilDone(packer, now + 1h);
+    EXPECT_EQ(countRows(database, "ticks"), 0);
     // Saving is never cut short.
     saveVariedTicks(store, 1600, 1610);
 }
@@ -1843,7 +2065,7 @@ TEST(HistoryPacker, LooksThroughALongPastOfPerProcessRowsAlsoWhenCutShort) {
     saveVariedTicks(store, 22'000, 22'010);
     const nlohmann::json saved = allTicks(database);
     sentinel::storage::HistoryPacker packer(store);
-    for (int step = 0; packer.step(at(1'000'000), [left = 20]() mutable { return left-- <= 0; }); ++step) {
+    for (int step = 0; packer.step(at(1'000'000), stopAfter(40)); ++step) {
         ASSERT_LT(step, 200) << "It looks through the same rows again and again";
     }
     EXPECT_EQ(countRows(database, "ticks"), 20'000);
@@ -1876,6 +2098,28 @@ TEST(HistoryPacker, PacksADatabaseAtItsSizeCapWithoutDeletingATick) {
     saveNoisyTicks(store, end, end + 500);
     EXPECT_EQ(allTicks(database).front(), first);
     EXPECT_LE(checkpointedSize(database), capBytes);
+}
+
+TEST(HistoryPacker, AFullDiskIsAFailureAlsoWhenTheDatabaseIsAtItsSizeCap) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    const DiskThatFills disk;
+    { sentinel::storage::SQLiteStore store(database); saveNoisyTicks(store, 1000, 1400); }
+    const nlohmann::json saved = allTicks(database);
+    sentinel::storage::SQLiteStore store(database, std::filesystem::file_size(database));
+    sentinel::storage::HistoryPacker packer(store);
+    DiskThatFills::isFull = true;
+    try {
+        static_cast<void>(packer.step(at(100'000)));
+        ADD_FAILURE() << "A full disk was not reported";
+    } catch (const sentinel::storage::SQLiteError& error) {
+        EXPECT_EQ(error.code(), SQLITE_FULL);
+    }
+    DiskThatFills::isFull = false;
+    EXPECT_EQ(allTicks(database), saved);
+    stepUntilDone(packer, at(100'000) + 1h);
+    EXPECT_EQ(countRows(database, "ticks"), 0);
+    EXPECT_EQ(allTicks(database), saved);
 }
 
 TEST(HistoryPacker, LoneTicksThatNeedMoreSpacePackedWaitForNewerOnesToMakeIt) {
@@ -1932,7 +2176,7 @@ TEST(PackedHistoryDeletion, RetentionLeavesTheSameHistoryAsWithUnpackedTicks) {
     sentinel::storage::SQLiteStore packed(blocks);
     sentinel::storage::SQLiteStore partly(halfPacked);
     packEverything(packed, blocks);
-    ASSERT_GT(partly.packOldestTicks(at(1301)), 0);
+    ASSERT_GT(packOldestTicks(partly, at(1301)), 0);
     ASSERT_EQ(allHistory(blocks), allHistory(rows));
     // Before the first tick, through a block, at its edges, past an anomaly, between blocks, and past everything.
     for (const std::int64_t cutoff : {999'000, 1'000'090, 1'150'000, 1'150'001, 1'299'000, 1'300'010, 1'350'500, 1'760'000, 2'000'000,
@@ -1967,7 +2211,7 @@ TEST(PackedHistoryDeletion, TheSizeCapHoldsForADatabaseMostlyOfBlocksAndDeletesT
     for (int second = 1000; second < end; second += batch) {
         save(uncapped, second, second + batch);
         save(store, second, second + batch);
-        while (store.packOldestTicks(at(second)) != 0) {}
+        while (packOldestTicks(store, at(second)) != 0) {}
         mostBlocks = std::max(mostBlocks, countRows(database, "tick_blocks"));
         EXPECT_EQ(store.readTicks(at(second + batch - 1), at(second + batch)).size(), 1u);
     }
@@ -2046,7 +2290,7 @@ TEST(PackedHistoryDeletion, CuttingABlockOfAFullDatabaseSucceedsAlsoWhenTheRestT
                     sentinel::storage::CommitOutcome::Committed);
                 ++time;
             }
-            ASSERT_EQ(store.packOldestTicks(at(2000)), 3);
+            ASSERT_EQ(packOldestTicks(store, at(2000)), 3);
             // More than the smallest cap.
             executeSql(database, "CREATE TABLE filler AS SELECT randomblob(150000)");
         }
@@ -2102,10 +2346,10 @@ TEST(PackedHistoryDeletion, AnOwnerStartedWhenEveryTickIsPackedRecordsItsDowntim
             sentinel::storage::SQLiteStore store(database);
             store.recordOwnerStart(at(990));
             save(store, 1000, 1260);
-            ASSERT_EQ(store.packOldestTicks(at(2000)), 26);
+            ASSERT_EQ(packOldestTicks(store, at(2000)), 26);
             // The clock moved back: this block starts later than the first, but ends earlier.
             save(store, 1100, 1200);
-            ASSERT_EQ(store.packOldestTicks(at(2000)), 10);
+            ASSERT_EQ(packOldestTicks(store, at(2000)), 10);
             ASSERT_EQ(countRows(database, "ticks"), 0);
             if (isCleanStop) store.recordCleanStop(at(1255));
         }
@@ -2144,8 +2388,8 @@ TEST(PackedHistoryDeletion, AFailureWhileCuttingABlockLeavesAllHistoryOnceAndDel
     sentinel::storage::SQLiteStore store(database);
     store.recordOwnerStart(at(990));
     saveVariedTicks(store, 1000, 1700);
-    ASSERT_EQ(store.packOldestTicks(at(1301)), 300);
-    ASSERT_EQ(store.packOldestTicks(at(1601)), 300);
+    ASSERT_EQ(packOldestTicks(store, at(1301)), 300);
+    ASSERT_EQ(packOldestTicks(store, at(1601)), 300);
     const nlohmann::json saved = allHistory(database);
     for (const char* failure : {
             "CREATE TRIGGER failure BEFORE DELETE ON anomalies WHEN OLD.tick_id=351 BEGIN SELECT RAISE(ABORT,'injected'); END",
@@ -2232,10 +2476,10 @@ TEST(PackedHistoryDeletion, RetentionDeletesABlockWhoseDescriptionIsDamagedOnceA
         const auto database = directory.path / "sentinel.db";
         sentinel::storage::SQLiteStore store(database);
         store.writeTick(at(5000), system(5000), std::nullopt, {event(5000, 5000)});
-        ASSERT_EQ(store.packOldestTicks(at(10'000)), 1);
+        ASSERT_EQ(packOldestTicks(store, at(10'000)), 1);
         // The clock moved back, so a block packed later holds earlier ticks.
         store.writeTick(at(1000), system(1000), std::nullopt, {event(1000, 1000)});
-        ASSERT_EQ(store.packOldestTicks(at(10'000)), 1);
+        ASSERT_EQ(packOldestTicks(store, at(10'000)), 1);
         store.writeTick(at(6000), system(6000), std::nullopt, {event(6000, 6000)});
         // Unreadable data too, or retention would know each tick of the block.
         damageDescriptions(database, damaged, std::string("data=x'00',") + damage + " WHERE id=1");
@@ -2375,7 +2619,7 @@ TEST(TickPacking, ADamagedBlockIsAnErrorAndTicksOutsideItStillRead) {
     const auto database = directory.path / "sentinel.db";
     sentinel::storage::SQLiteStore store(database);
     saveVariedTicks(store, 1000, 1400);
-    ASSERT_EQ(store.packOldestTicks(at(1301)), 300);
+    ASSERT_EQ(packOldestTicks(store, at(1301)), 300);
     sentinel::storage::ArchiveManager archive(directory.path / "archive");
     archive.createProject("incident", "Incident");
     executeSql(database, "CREATE TABLE intact AS SELECT * FROM tick_blocks");
@@ -2412,8 +2656,8 @@ TEST(TickPacking, ABlockWhoseDescriptionIsDamagedFailsEveryRead) {
     const auto database = directory.path / "sentinel.db";
     sentinel::storage::SQLiteStore store(database);
     saveVariedTicks(store, 1000, 1700);
-    ASSERT_EQ(store.packOldestTicks(at(1301)), 300);
-    ASSERT_EQ(store.packOldestTicks(at(1601)), 300);
+    ASSERT_EQ(packOldestTicks(store, at(1301)), 300);
+    ASSERT_EQ(packOldestTicks(store, at(1601)), 300);
     executeSql(database, "CREATE TABLE intact AS SELECT * FROM tick_blocks");
     std::vector<std::string> damages = {"first_utc_ms=5000000", "first_utc_ms=first_utc_ms+1000", "first_utc_ms=first_utc_ms-1000000",
         "first_utc_ms=-first_utc_ms", "tick_count=tick_count-1", "format_version=0", "format_version=2", "data_checksum=data_checksum+1",
@@ -2445,8 +2689,8 @@ TEST(TickPacking, ABlockThatTheIndexAndTheTableDescribeDifferentlyIsNeverReadWro
     {
         sentinel::storage::SQLiteStore store(database);
         saveVariedTicks(store, 1000, 1700);
-        ASSERT_EQ(store.packOldestTicks(at(1301)), 300);
-        ASSERT_EQ(store.packOldestTicks(at(1601)), 300);
+        ASSERT_EQ(packOldestTicks(store, at(1301)), 300);
+        ASSERT_EQ(packOldestTicks(store, at(1601)), 300);
     }
     damageDescriptions(database, Damaged::Row, "first_utc_ms=5000000 WHERE id=1");
     ASSERT_EQ(readInteger(database, "SELECT max(first_utc_ms) FROM tick_blocks NOT INDEXED"), 5'000'000);
@@ -2463,7 +2707,7 @@ TEST(TickPacking, RefusesABlockInANewerFormat) {
     const auto database = directory.path / "sentinel.db";
     sentinel::storage::SQLiteStore store(database);
     saveVariedTicks(store, 1000, 1020);
-    ASSERT_EQ(store.packOldestTicks(at(2000)), 20);
+    ASSERT_EQ(packOldestTicks(store, at(2000)), 20);
     rewriteBlock(database, [](auto& block) { ++block.header.formatVersion; });
     const sentinel::storage::SQLiteReader reader(database);
     expectRefusedAsNewer([&] { static_cast<void>(reader.readTicks(at(0), at(2000))); });
@@ -2560,7 +2804,7 @@ TEST(SQLiteReader, ReadsEachTickOnceWhileTicksArePacked) {
     std::atomic<bool> isPacked{false};
     std::thread packer([&] {
         try {
-            while (store.packOldestTicks(at(1'000'000)) != 0) {}
+            while (packOldestTicks(store, at(1'000'000)) != 0) {}
         } catch (const std::exception& error) {
             ADD_FAILURE() << error.what();
         }
@@ -2615,10 +2859,10 @@ TEST(ArchiveManager, AddsTheSameRecordsFromUnpackedHalfPackedAndPackedHistory) {
     EXPECT_EQ(lines(directory.path / "archive" / "unpacked-1" / "samples.jsonl").size(), 654u);
     EXPECT_EQ(lines(directory.path / "archive" / "unpacked-0" / "anomalies.jsonl").size(), 36u);
 
-    ASSERT_EQ(store.packOldestTicks(at(1301)), 300);
+    ASSERT_EQ(packOldestTicks(store, at(1301)), 300);
     addAll("half-packed");
     expectSameAsUnpacked("half-packed");
-    while (store.packOldestTicks(at(3000)) != 0) {}
+    while (packOldestTicks(store, at(3000)) != 0) {}
     ASSERT_EQ(countRows(database, "ticks"), 0);
     addAll("packed");
     expectSameAsUnpacked("packed");
@@ -2721,12 +2965,12 @@ void saveQueriedTicks(sentinel::storage::SQLiteStore& store, int first, int last
     for (const std::string state : {"unpacked", "half-packed", "interleaved", "packed"}) {
         const auto database = databases[state] = directory / (state + ".db");
         sentinel::storage::SQLiteStore store(database);
-        const auto packAll = [&store] { while (store.packOldestTicks(at(10'000)) != 0) {} };
+        const auto packAll = [&store] { while (packOldestTicks(store, at(10'000)) != 0) {} };
         saveQueriedTicks(store, 1000, 1900, 0ms);
         if (state == "interleaved" || state == "packed") packAll();
         saveQueriedTicks(store, 1150, 1400, 500ms);
         if (state == "packed") packAll();
-        if (state == "half-packed") EXPECT_GT(store.packOldestTicks(at(1301)), 300);
+        if (state == "half-packed") EXPECT_GT(packOldestTicks(store, at(1301)), 300);
         EXPECT_EQ(countRows(database, "ticks") == 0, state == "packed");
     }
     EXPECT_GT(countRows(databases["packed"], "tick_blocks a JOIN tick_blocks b ON a.id<b.id "
@@ -2867,7 +3111,7 @@ TEST(PackedHistory, QueriesGiveUpAtTheirTimeLimitWhileUnpacking) {
     const auto database = directory.path / "sentinel.db";
     sentinel::storage::SQLiteStore store(database);
     saveSparseTicks(store, 200);
-    while (store.packOldestTicks(at(1'000'000)) != 0) {}
+    while (packOldestTicks(store, at(1'000'000)) != 0) {}
     // The query clock advances by 25 ms each time the query looks at it, so 80 looks reach the limit.
     std::int64_t readings = 0;
     const auto ask = [&](const std::string& method, const nlohmann::json& params) {
@@ -2898,7 +3142,7 @@ TEST(PackedHistory, QueriesThatNeedADamagedBlockAreUnavailableAsUnreadable) {
     const auto database = directory.path / "sentinel.db";
     sentinel::storage::SQLiteStore store(database);
     saveSparseTicks(store, 4);
-    for (int block = 0; block < 3; ++block) ASSERT_EQ(store.packOldestTicks(at(1'000)), 3);
+    for (int block = 0; block < 3; ++block) ASSERT_EQ(packOldestTicks(store, at(1'000)), 3);
     executeSql(database, "CREATE TABLE intact AS SELECT * FROM tick_blocks");
     const nlohmann::json unreadable{{"error", "Unavailable"}, {"reason", "Unreadable"}};
     const auto expectFromEachQuery = [&](int from, int to, const nlohmann::json& expected) {
@@ -2933,11 +3177,11 @@ TEST(PackedHistory, QueriesCountEachTickOnceWhileTicksArePacked) {
         const auto database = directory.path / "sentinel.db";
         sentinel::storage::SQLiteStore store(database);
         saveSparseTicks(store, runs);
-        for (int run = 0; run < runs / 2; ++run) ASSERT_EQ(store.packOldestTicks(at(1'000'000)), 3);
+        for (int run = 0; run < runs / 2; ++run) ASSERT_EQ(packOldestTicks(store, at(1'000'000)), 3);
         // The query looks at its clock while it reads, each time here to find that more ticks were packed meanwhile.
         int packedMeanwhile = 0;
         const nlohmann::json answer = askHistory(database, method, params, {.steadyNow = [&] {
-            if (store.packOldestTicks(at(1'000'000)) != 0) ++packedMeanwhile;
+            if (packOldestTicks(store, at(1'000'000)) != 0) ++packedMeanwhile;
             return std::chrono::steady_clock::time_point{};
         }});
         EXPECT_EQ(countedTicks(method, answer), 3 * runs);

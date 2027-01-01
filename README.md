@@ -188,9 +188,13 @@ process groups captured with them. [ADR 0009](docs/adr/0009-lossless-compression
   its next start. Ticks with per-process rows from old versions stay as they are.
 - **Packing gives way** to sampling passes, saves and a stop. The space it frees goes back to the file, also when the database
   has reached its size cap, and no tick is deleted to make room for packing.
-  The write that ends a step cannot be cut short, so on a very slow disk it can still cause a sampling delay.
+  On a disk too slow to pack 5 minutes in the time between two passes, it packs fewer ticks at a time, at least about
+  9 seconds of them, and then longer runs again. Such short blocks take more space, and stay as they are.
+  Moving what was written from the write-ahead log into the database cannot be cut short. Packing does so often, to keep
+  it quick, but on a very slow disk it can still cause a sampling delay.
 - **A failure** leaves the ticks as they were and is reported in the diagnostics as `persistence` / `packing`, the same one
-  at most once a day. Packing goes on with newer ticks, and tries again within about an hour. Monitoring continues.
+  at most once a day. Packing goes on with newer ticks, and tries those that failed again after an hour, once it has
+  packed the newer ones. Monitoring continues. A full disk is such a failure; a database at its size cap is not.
 
 > **Older versions of Sentinel do not see packed history, and give no warning.** An owner or `archive add` from before this
 > version reads the same database as if everything older than about an hour were missing. Use one version for
