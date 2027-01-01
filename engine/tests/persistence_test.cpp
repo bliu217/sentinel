@@ -2054,8 +2054,8 @@ TEST(PackedHistory, TopProcessGroupsAnswersTheSameHoweverMuchIsPacked) {
             }
         }
     }
-    // One range after another, for ties between rows, packed or not, at different places in a block.
-    for (int from = 1'100'000; from < 1'500'000; from += 23'000) {
+    // Short ranges where equal ticks compete to name a group, some starting with a tick from after the clock went back.
+    for (int from = 1'100'500; from < 1'500'000; from += 23'000) {
         questions.emplace_back("topProcessGroups",
             nlohmann::json{{"from", from}, {"to", from + 2'000}, {"metric", "Memory"}, {"limit", 100}});
     }
@@ -2166,29 +2166,23 @@ TEST(PackedHistory, QueriesThatNeedADamagedBlockAreUnavailableAsUnreadable) {
 }
 
 TEST(PackedHistory, QueriesCountEachTickOnceWhileTicksArePacked) {
-    TemporaryDirectory directory;
-    const auto database = directory.path / "sentinel.db";
-    sentinel::storage::SQLiteStore store(database);
-    constexpr int runs = 150;
-    saveSparseTicks(store, runs);
-    std::atomic<bool> isPacked{false};
-    std::thread packer([&] {
-        try {
-            while (store.packOldestTicks(at(1'000'000)) != 0) {}
-        } catch (const std::exception& error) {
-            ADD_FAILURE() << error.what();
-        }
-        isPacked = true;
-    });
-    bool wasPacked = false;
-    while (!wasPacked) {
-        wasPacked = isPacked;
-        for (const auto& [method, params] : askEverythingOf(0, 100'000)) {
-            EXPECT_EQ(countedTicks(method, askHistory(database, method, params)), 3 * runs) << method;
-        }
+    constexpr int runs = 400;
+    for (const auto& [method, params] : askEverythingOf(0, 1'000'000)) {
+        SCOPED_TRACE(method);
+        TemporaryDirectory directory;
+        const auto database = directory.path / "sentinel.db";
+        sentinel::storage::SQLiteStore store(database);
+        saveSparseTicks(store, runs);
+        for (int run = 0; run < runs / 2; ++run) ASSERT_EQ(store.packOldestTicks(at(1'000'000)), 3);
+        // The query looks at its clock while it reads, each time here to find that more ticks were packed meanwhile.
+        int packedMeanwhile = 0;
+        const nlohmann::json answer = askHistory(database, method, params, {.steadyNow = [&] {
+            if (store.packOldestTicks(at(1'000'000)) != 0) ++packedMeanwhile;
+            return std::chrono::steady_clock::time_point{};
+        }});
+        EXPECT_EQ(countedTicks(method, answer), 3 * runs);
+        EXPECT_GT(packedMeanwhile, 10);
     }
-    packer.join();
-    EXPECT_EQ(countRows(database, "ticks"), 0);
 }
 
 TEST(ArchiveManager, WritesFilteredJsonlAndDeduplicatesRepeatedAdds) {
