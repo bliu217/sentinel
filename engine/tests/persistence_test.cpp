@@ -908,26 +908,28 @@ TEST(SQLiteStore, SizeCapDeletesAnomaliesWithTheirTicksAndLeavesNoOrphans) {
     expectNoOrphans(database);
 }
 
-TEST(SQLiteStore, AnomaliesThatOutlivedTheirTicksRowStillExpire) {
+TEST(SQLiteStore, AnomaliesThatOutlivedTheirTicksRowSurviveTheSizeCapAndExpireByRetention) {
     TemporaryDirectory directory;
     const auto database = directory.path / "sentinel.db";
     sentinel::storage::SQLiteStore store(database, 128 * 1024);
     for (const int second : {10, 20, 30}) {
         store.writeTick(at(second), system(second), std::nullopt, {attributedEvent(second, second)});
     }
+    const nlohmann::json saved = allAnomalies(database);
+    ASSERT_EQ(saved.size(), 3u);
     executeSql(database, "DELETE FROM ticks");
-    store.pruneBefore(at(20));
-    const nlohmann::json kept = allAnomalies(database);
-    ASSERT_EQ(kept.size(), 2u);
-    EXPECT_EQ(kept[0]["observed"], 20'000);
-    EXPECT_EQ(countRows(database, "anomaly_process_groups"), 4);
 
+    // The size cap removes ticks far newer than these anomalies, which are still inside retention.
     for (int second = 101; second <= 500; ++second) {
         store.writeTick(at(second), system(second), selectedProcessGroups(second), {});
     }
     ASSERT_LT(store.countTicks(), 400);
-    EXPECT_TRUE(allAnomalies(database).empty());
-    expectNoOrphans(database);
+    EXPECT_EQ(allAnomalies(database), saved);
+
+    store.pruneBefore(at(20));
+    EXPECT_EQ(allAnomalies(database), nlohmann::json::array({saved[1], saved[2]}));
+    EXPECT_EQ(countRows(database, "anomaly_process_context"), 2);
+    EXPECT_EQ(countRows(database, "anomaly_process_groups"), 4);
 }
 
 TEST(SQLiteStore, ExistingDatabaseConvertsWithEveryAnomalyIdAndCapturedGroupUnchanged) {

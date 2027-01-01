@@ -590,7 +590,7 @@ void SQLiteStore::forgetGapsBefore(std::int64_t cutoffUtcMilliseconds) {
 void SQLiteStore::pruneBefore(Clock::time_point cutoff) {
     inTransaction(db_, [&] {
         deleteTicks(db_, "SELECT id FROM ticks WHERE utc_ms<?1", millis(cutoff));
-        // What no longer has a tick row goes by time.
+        // What no longer has a tick row goes by its own time.
         deleteTicklessAnomaliesBefore(db_, millis(cutoff));
         forgetGapsBefore(millis(cutoff));
     });
@@ -608,8 +608,8 @@ bool SQLiteStore::deleteOldest(std::int64_t count) {
     }
     inTransaction(db_, [&] {
         deleteTicks(db_, "SELECT id FROM ticks ORDER BY utc_ms,id LIMIT ?1", count);
-        // Anomalies without a tick row, and gaps, go with the ticks around them.
-        deleteTicklessAnomaliesBefore(db_, cutoff);
+        // Anomalies whose tick's row is already gone stay until retention: the oldest row kept says
+        // nothing about their age limit. Gaps go with the ticks around them.
         forgetGapsBefore(cutoff);
     });
     return true;
