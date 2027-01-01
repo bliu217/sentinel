@@ -212,10 +212,10 @@ void transferIdentities(Stream& stream, const std::vector<PackedTick*>& ticks) {
 /**
  * The layout of a block, one column after another: group names; tick ids, times, and which data
  * each tick has; system samples; process groups; replay identities. A new measurement is a new column and a new
- * format version, under which blocks without it still read.
+ * format version, under which blocks without it still read. Columns beyond `extent` are not reached.
  */
 template<class Stream>
-void transferBlock(Stream& stream, TickBlock& block) {
+void transferBlock(Stream& stream, TickBlock& block, TickBlockExtent extent = TickBlockExtent::Everything) {
     stream.transferCount(block.groupNames);
     for (std::string& name : block.groupNames) stream.transferText(name);
     stream.transferCount(block.ticks);
@@ -235,6 +235,7 @@ void transferBlock(Stream& stream, TickBlock& block) {
         if (tick.replayIdentity) withIdentity.push_back(&tick);
     }
     transferSystemSamples(stream, withSystem);
+    if (extent == TickBlockExtent::SystemSamples) return;
     for (PackedTick* tick : withProcesses) transferDifference(stream, *tick->processUtcMilliseconds, tick->utcMilliseconds);
     std::vector<PackedProcessGroup*> groups;
     for (PackedTick* tick : withProcesses) {
@@ -242,6 +243,7 @@ void transferBlock(Stream& stream, TickBlock& block) {
         for (PackedProcessGroup& group : tick->groups) groups.push_back(&group);
     }
     transferGroups(stream, groups, block.groupNames.size());
+    if (extent == TickBlockExtent::ProcessGroups) return;
     transferIdentities(stream, withIdentity);
 }
 
@@ -336,7 +338,7 @@ EncodedTickBlock encodeTickBlock(const TickBlock& block) {
     return encoded;
 }
 
-TickBlock decodeTickBlock(const EncodedTickBlock& encoded) {
+TickBlock decodeTickBlock(const EncodedTickBlock& encoded, TickBlockExtent extent) {
     const TickBlockHeader& header = encoded.header;
     // Checked first: a version that only looks newer because it is damaged is damage.
     if (!isIntact(header)) throw TickBlockError(SQLITE_CORRUPT, "A block of packed history is damaged");
@@ -350,8 +352,8 @@ TickBlock decodeTickBlock(const EncodedTickBlock& encoded) {
         const std::vector<std::byte> bytes = decompress(encoded.data);
         BlockReader reader(bytes);
         TickBlock block;
-        transferBlock(reader, block);
-        if (!reader.isAtEnd()) throw std::runtime_error("data after the last column");
+        transferBlock(reader, block, extent);
+        if (extent == TickBlockExtent::Everything && !reader.isAtEnd()) throw std::runtime_error("data after the last column");
         return block;
     } catch (const std::runtime_error& error) {
         throw TickBlockError(SQLITE_CORRUPT, std::string("A block of packed history is damaged: ") + error.what());

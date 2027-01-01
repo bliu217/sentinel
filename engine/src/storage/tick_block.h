@@ -97,7 +97,21 @@ void sealTickBlock(EncodedTickBlock& block);
  * or it is far larger than 5 minutes of ticks.
  */
 [[nodiscard]] EncodedTickBlock encodeTickBlock(const TickBlock& block);
-/** Undo `encodeTickBlock`. Throws TickBlockError rather than return anything but the original ticks. */
-[[nodiscard]] TickBlock decodeTickBlock(const EncodedTickBlock& encoded);
+/** How far into a block's columns to unpack it: each value also unpacks what those before it do. */
+enum class TickBlockExtent {
+    /** Ids, times, and system samples. */
+    SystemSamples,
+    /** Process groups and when they were sampled. */
+    ProcessGroups,
+    /** Replay identities. */
+    Everything,
+};
+
+/**
+ * Undo `encodeTickBlock`. Throws TickBlockError rather than return anything but the original ticks.
+ * Damaged data is found whatever the `extent`; what lies beyond it has no meaning in the result.
+ */
+[[nodiscard]] TickBlock decodeTickBlock(const EncodedTickBlock& encoded,
+    TickBlockExtent extent = TickBlockExtent::Everything);
 
 }  // namespace sentinel::storage

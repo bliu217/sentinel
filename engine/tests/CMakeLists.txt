@@ -5,6 +5,7 @@ add_executable(sentinel_tests
     event_attribution_test.cpp
     text_encoding_test.cpp
     persistence_test.cpp
+    tick_block_unpacker_test.cpp
     monitoring_test.cpp
     settings_test.cpp
 )

@@ -305,7 +305,7 @@ public:
      * `before` is packed, so no tick from then on is, and repeated calls do not leave small blocks.
      * 0 means no such run is left. Packed ticks keep their ids and anomalies and read back unchanged.
      * A failure throws and leaves every tick as it was. Ticks with per-process rows from old versions
-     * are never packed. History queries do not see packed ticks yet, so no owner may pack.
+     * are never packed.
      */
     [[nodiscard]] std::int64_t packOldestTicks(std::chrono::system_clock::time_point before);
     [[nodiscard]] std::vector<StoredTick> readTicks(
@@ -348,9 +348,15 @@ class SQLiteReader {
 public:
     /**
      * Open `path` read-only. With `shouldStop`, every wait and read on this connection, opening
-     * included, gives up once it returns true: a lock wait throws an `SQLiteError` with code
-     * `SQLITE_BUSY`, and work in progress one with code `SQLITE_INTERRUPT`. Without it, a lock
+     * and unpacking included, gives up once it returns true: a lock wait throws an `SQLiteError` with
+     * code `SQLITE_BUSY`, and work in progress one with code `SQLITE_INTERRUPT`. Without it, a lock
      * is waited for up to five seconds.
+     *
+     * Whatever reads ticks reads them packed or not, each once even while ticks are being packed. It throws
+     * `SQLiteError` when a block it needs is damaged or in a newer format, or when any block is damaged so
+     * that the time of its ticks is unknown.
+     *
+     * Only one thread at a time may use a reader.
      */
     explicit SQLiteReader(const std::filesystem::path& path, std::function<bool()> shouldStop = {});
     ~SQLiteReader();
@@ -358,9 +364,7 @@ public:
     SQLiteReader& operator=(const SQLiteReader&) = delete;
 
     /**
-     * One page of the ticks saved in `[from, to)`, packed or not, in order of time, then id, after the
-     * given position. Throws `SQLiteError` when a block it needs is damaged or in a newer format, or when
-     * any block is damaged so that the time of its ticks is unknown.
+     * One page of the ticks saved in `[from, to)`, in order of time, then id, after the given position.
      */
     [[nodiscard]] std::vector<StoredTick> readTicks(
         std::chrono::system_clock::time_point from,
@@ -375,14 +379,14 @@ public:
     /**
      * The series of each of `groups`, in the order named and laid out as `readSystemSeries` lays them
      * out, from one read of the range however many groups are named. A group is any name of it,
-     * its canonical name or a known executable alias, in any case; rows saved under any of those
-     * names are the group's. The same read finds which groups the range saved.
+     * its canonical name or a known executable alias, in any case; what was saved under any of those
+     * names is the group's. The same read finds which groups the range saved.
      */
     [[nodiscard]] ProcessGroupSeriesResult readProcessGroupSeries(
         const BucketedRangeQuery& query, const std::vector<std::wstring>& groups) const;
     /**
-     * The highest-ranked process groups of the range, ties broken by name. Rows saved under any
-     * name of one group rank as that group.
+     * The highest-ranked process groups of the range, ties broken by name. Whatever was saved under
+     * any name of one group ranks as that group.
      */
     [[nodiscard]] std::vector<RankedProcessGroup> readTopProcessGroups(const ProcessGroupRankingQuery& query) const;
     /**
