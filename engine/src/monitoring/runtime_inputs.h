@@ -35,6 +35,12 @@ public:
     [[nodiscard]] virtual storage::WriteResult save(const PendingTick& tick) = 0;
     /** Remove saved history older than the retention period, measured back from `now`. */
     virtual void applyRetention(std::chrono::system_clock::time_point now) = 0;
+    /**
+     * Pack a little of the history older than an hour at `now`, and give up soon after `shouldStop` returns
+     * true. Returns whether there may be more to do. Throws on a failure, which leaves all history as it was.
+     */
+    [[nodiscard]] virtual bool packHistory(std::chrono::system_clock::time_point now,
+        const std::function<bool()>& shouldStop) = 0;
     /** Record that this owner started at `now`, with the downtime since the last saved tick as a gap. */
     virtual void recordOwnerStart(std::chrono::system_clock::time_point now) = 0;
     /** Record that this owner stopped cleanly at `now`. */

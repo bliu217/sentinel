@@ -1,6 +1,7 @@
 #include "sentinel/mcp/server.h"
 #include "sentinel/monitoring/history.h"
 #include "monitoring/runtime_inputs.h"
+#include "database_query.h"
 #include "test_support.h"
 
 #include <gtest/gtest.h>
@@ -15,6 +16,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -83,6 +85,9 @@ struct ControlledCollection final : detail::MonitoringEngine {
     detail::SamplingPass collect() override { return pass; }
     sentinel::storage::WriteResult save(const detail::PendingTick& tick) override { return production->save(tick); }
     void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
+    [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
+        return production->packHistory(time, shouldStop);
+    }
     void recordOwnerStart(std::chrono::system_clock::time_point time) override { production->recordOwnerStart(time); }
     void recordCleanStop(std::chrono::system_clock::time_point time) override { production->recordCleanStop(time); }
 };
@@ -259,6 +264,9 @@ private:
             return production->save(tick);
         }
         void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
+        [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
+            return production->packHistory(time, shouldStop);
+        }
         void recordOwnerStart(std::chrono::system_clock::time_point time) override { production->recordOwnerStart(time); }
         void recordCleanStop(std::chrono::system_clock::time_point time) override { production->recordCleanStop(time); }
     };
@@ -877,6 +885,57 @@ TEST_F(McpServerTest, TopProcessGroupsByCpuTimeGivesEachGroupsPercentOfTheRange)
     EXPECT_EQ(ranking.at("groups").at(0).at("cpuPercentOfRange"), 4.0);
     EXPECT_EQ(ranking.at("groups").at(1).at("name"), "WSL");
     EXPECT_EQ(ranking.at("groups").at(1).at("cpuPercentOfRange"), 0.5);
+}
+
+TEST_F(McpServerTest, EveryHistoryToolAnswersTheSameBeforeWhileAndAfterTheOwnerPacksTheHistory) {
+    const auto database = directory / "sentinel.db";
+    std::vector<SavedTick> ticks;
+    for (int second = 0; second < 1000; ++second) {
+        // Halves and whole numbers, so that averages have no rounding to differ by.
+        ticks.push_back({second, 0.5 * (second % 64), {{L"Cursor", 0.25 * (second % 32), 1000u + second, 500, 14, 11}}});
+        if (second % 3 != 0) ticks.back().groups.push_back({L"vmmemwsl", 0.5, 2000, 900u + second % 16, 1, 1});
+    }
+    saveTicks(database, ticks);
+    saveAnomalies(database, {{100, EventType::HighCpu, EventState::Started, 97, {L"Cursor"}},
+        {500, EventType::HighCpu, EventState::Stopped, 12, {}}});
+    const auto countUnpacked = [&] { return readInteger(database, "SELECT count(*) FROM ticks WHERE id<=1002"); };
+    HistoryOwner owner(channel, directory);
+    // Hardly more than an hour after the history began: nothing is old enough to pack.
+    owner.passAt(3700s);
+    static_cast<void>(initialize());
+    int id = 1;
+    const auto askAll = [&] {
+        // Both ends, and the edges of buckets, cut through blocks.
+        const json range{{"from", "2026-12-09T10:01:03Z"}, {"to", "2026-12-09T10:15:20Z"}};
+        const auto ask = [&](const char* tool, const json& more) {
+            json arguments = range;
+            arguments.update(more);
+            return withoutMonitoringState(toolJson(callTool(++id, tool, arguments)));
+        };
+        return json{ask("systemSeries", {{"bucketSeconds", 70}}),
+            ask("processGroupSeries", {{"bucketSeconds", 70}, {"groups", {"cursor.exe", "WSL", "none"}}}),
+            ask("topProcessGroups", {{"metric", "Cpu"}, {"limit", 5}}),
+            ask("topProcessGroups", {{"metric", "CpuTime"}, {"limit", 5}}),
+            ask("anomalies", json::object()), ask("gaps", json::object())};
+    };
+    const json unpacked = askAll();
+    ASSERT_EQ(unpacked.at(4).at("anomalies").size(), 2u);
+    ASSERT_EQ(countUnpacked(), 1002);
+    std::set<std::int64_t> states;
+    for (auto second = 4700s; second < 4710s; ++second) {
+        owner.passAt(second);
+        // The same second again: time between two passes, in which the owner packs.
+        owner.passAt(second);
+        states.insert(countUnpacked());
+        EXPECT_EQ(askAll(), unpacked);
+    }
+    EXPECT_GT(states.size(), 2u) << "The history was not packed a little at a time";
+    // The last run has not been over for an hour.
+    EXPECT_EQ(*states.begin(), 100);
+    owner.passAt(5000s);
+    owner.passAt(5000s);
+    EXPECT_EQ(countUnpacked(), 0);
+    EXPECT_EQ(askAll(), unpacked);
 }
 
 TEST_F(McpServerTest, MalformedSeriesAndRankingArgumentsAreRefusedBeforeAnyOwnerCall) {
