@@ -29,13 +29,38 @@ using Action = std::function<Json()>;
 /** The deepest nesting accepted. Encoding recurses, so without a limit one request could end the helper. */
 constexpr int MAX_DEPTH = 64;
 
-/** An error that the helper reports itself, with its `kind`; the owner's errors keep their own. */
+/** The kinds of error that the helper reports itself, which the README's "Desktop helper" section explains. */
+enum class HelperErrorKind {
+    NotRunning, ConnectionFailed, RequestTooLarge, AlreadyRunning, MissingExecutable, LaunchFailed, OwnerEnded,
+    NotAnswering, AutostartFailed, StopNotAllowed, InvalidRequest, UnknownCommand, InternalError
+};
+
+/** The name of `kind` in replies, on which the desktop app relies. */
+[[nodiscard]] const char* nameOf(HelperErrorKind kind) {
+    switch (kind) {
+    case HelperErrorKind::NotRunning: return "NotRunning";
+    case HelperErrorKind::ConnectionFailed: return "ConnectionFailed";
+    case HelperErrorKind::RequestTooLarge: return "RequestTooLarge";
+    case HelperErrorKind::AlreadyRunning: return "AlreadyRunning";
+    case HelperErrorKind::MissingExecutable: return "MissingExecutable";
+    case HelperErrorKind::LaunchFailed: return "LaunchFailed";
+    case HelperErrorKind::OwnerEnded: return "OwnerEnded";
+    case HelperErrorKind::NotAnswering: return "NotAnswering";
+    case HelperErrorKind::AutostartFailed: return "AutostartFailed";
+    case HelperErrorKind::StopNotAllowed: return "StopNotAllowed";
+    case HelperErrorKind::InvalidRequest: return "InvalidRequest";
+    case HelperErrorKind::UnknownCommand: return "UnknownCommand";
+    default: return "InternalError";
+    }
+}
+
+/** An error that the helper reports itself; the owner's errors keep their own kinds. */
 class HelperError : public std::runtime_error {
 public:
-    HelperError(const char* kind, const std::string& message) : std::runtime_error(message), kind_(kind) {}
-    [[nodiscard]] const char* kind() const noexcept { return kind_; }
+    HelperError(HelperErrorKind kind, const std::string& message) : std::runtime_error(message), kind_(kind) {}
+    [[nodiscard]] HelperErrorKind kind() const noexcept { return kind_; }
 private:
-    const char* kind_;
+    HelperErrorKind kind_;
 };
 
 /** An exception's message as UTF-8: one with a path or Windows's own text is in the ANSI code page. */
@@ -43,8 +68,8 @@ private:
     return text::toUtf8(text::fromAnsiCodePage(error.what()));
 }
 
-[[nodiscard]] Json errorReply(const char* kind, std::string message) {
-    return {{"error", {{"source", "helper"}, {"kind", kind}, {"message", std::move(message)}}}};
+[[nodiscard]] Json errorReply(HelperErrorKind kind, std::string message) {
+    return {{"error", {{"source", "helper"}, {"kind", nameOf(kind)}, {"message", std::move(message)}}}};
 }
 
 /** The reply that `action` returns, or else one for what it throws. */
@@ -54,13 +79,13 @@ private:
     } catch (const HelperError& error) {
         return errorReply(error.kind(), error.what());
     } catch (const monitoring::NoOwnerError&) {
-        return errorReply("NotRunning", "No Sentinel monitoring owner is running");
+        return errorReply(HelperErrorKind::NotRunning, "No Sentinel monitoring owner is running");
     } catch (const monitoring::ConnectionError& error) {
-        return errorReply("ConnectionFailed", describe(error));
+        return errorReply(HelperErrorKind::ConnectionFailed, describe(error));
     } catch (const std::exception& error) {
-        return errorReply("InternalError", describe(error));
+        return errorReply(HelperErrorKind::InternalError, describe(error));
     } catch (...) {
-        return errorReply("InternalError", "The helper failed for an unknown reason");
+        return errorReply(HelperErrorKind::InternalError, "The helper failed for an unknown reason");
     }
 }
 
@@ -75,7 +100,7 @@ void answer(const LineWriter& write, const Json& id, const Action& action) noexc
         send(write, id, run(action));
     } catch (...) {
         // Most likely out of memory for a large reply, where a small one may still do.
-        try { send(write, id, errorReply("InternalError", "The helper could not send the reply")); }
+        try { send(write, id, errorReply(HelperErrorKind::InternalError, "The helper could not send the reply")); }
         catch (...) {}
     }
 }
@@ -87,7 +112,7 @@ void answer(const LineWriter& write, const Json& id, const Action& action) noexc
     try {
         response = client.request(method, params);
     } catch (const std::invalid_argument& error) {
-        throw HelperError("RequestTooLarge", error.what());
+        throw HelperError(HelperErrorKind::RequestTooLarge, error.what());
     }
     if (!response.error) return {{"result", std::move(*response.result)}};
     // From the raw answer, so that a field or kind this helper predates reaches the app too.
@@ -103,15 +128,15 @@ void answer(const LineWriter& write, const Json& id, const Action& action) noexc
             launch::startBackgroundOwner(MonitoringConfig{}.maxDatabaseSizeMiB, launch::monitoringChannel());
         return {{"result", {{"mayEndWithCaller", lifetime == launch::OwnerLifetime::MayEndWithTerminal}}}};
     } catch (const monitoring::OwnerAlreadyRunningError& error) {
-        throw HelperError("AlreadyRunning", describe(error));
+        throw HelperError(HelperErrorKind::AlreadyRunning, describe(error));
     } catch (const launch::MissingBackgroundExecutableError& error) {
-        throw HelperError("MissingExecutable", describe(error));
+        throw HelperError(HelperErrorKind::MissingExecutable, describe(error));
     } catch (const launch::OwnerEndedError& error) {
-        throw HelperError("OwnerEnded", describe(error));
+        throw HelperError(HelperErrorKind::OwnerEnded, describe(error));
     } catch (const launch::OwnerNotAnsweringError& error) {
-        throw HelperError("NotAnswering", describe(error));
+        throw HelperError(HelperErrorKind::NotAnswering, describe(error));
     } catch (const std::runtime_error& error) {
-        throw HelperError("LaunchFailed", describe(error));
+        throw HelperError(HelperErrorKind::LaunchFailed, describe(error));
     }
 }
 
@@ -131,9 +156,9 @@ void answer(const LineWriter& write, const Json& id, const Action& action) noexc
         return {{"result", {{"entry", {{"command", text::toUtf8(entry->command)},
             {"hasExecutable", entry->hasExecutable}, {"startupApps", nameOf(entry->startupApps)}}}}}};
     } catch (const launch::MissingBackgroundExecutableError& error) {
-        throw HelperError("MissingExecutable", describe(error));
+        throw HelperError(HelperErrorKind::MissingExecutable, describe(error));
     } catch (const std::runtime_error& error) {
-        throw HelperError("AutostartFailed", describe(error));
+        throw HelperError(HelperErrorKind::AutostartFailed, describe(error));
     }
 }
 
@@ -190,13 +215,14 @@ private:
 [[nodiscard]] std::string requireText(const Json& request, const char* name) {
     const auto value = request.find(name);
     if (value == request.end() || !value->is_string()) {
-        throw HelperError("InvalidRequest", std::string("The request needs a `") + name + "`, which is text");
+        throw HelperError(HelperErrorKind::InvalidRequest,
+            std::string("The request needs a `") + name + "`, which is text");
     }
     return value->get<std::string>();
 }
 
 [[noreturn]] void refuseStop() {
-    throw HelperError("StopNotAllowed", "The desktop app cannot stop Sentinel; `sentinel stop` does");
+    throw HelperError(HelperErrorKind::StopNotAllowed, "The desktop app cannot stop Sentinel; `sentinel stop` does");
 }
 
 /** Carry out a request with a usable id, or start to. */
@@ -223,13 +249,13 @@ void dispatch(const Json& request, const LineWriter& write) {
     };
     if (command == "autostartStatus") return addAutostart(launch::readAutostart);
     if (command == "autostartEnable") {
-        return addAutostart([]() -> std::optional<launch::AutostartEntry> { return launch::enableAutostart(std::nullopt); });
+        return addAutostart([] { return std::optional(launch::enableAutostart(std::nullopt)); });
     }
     if (command == "autostartDisable") {
         return addAutostart([] { launch::disableAutostart(); return launch::readAutostart(); });
     }
     if (command == "stop") refuseStop();
-    throw HelperError("UnknownCommand", "Unknown command: " + command);
+    throw HelperError(HelperErrorKind::UnknownCommand, "Unknown command: " + command);
 }
 
 }  // namespace
@@ -239,11 +265,12 @@ void handleRequest(std::string_view line, const LineWriter& write) noexcept {
     try {
         const Json request = parse(line);
         if (!request.is_object()) {
-            throw HelperError("InvalidRequest", "A request is one JSON object on one line");
+            throw HelperError(HelperErrorKind::InvalidRequest, "A request is one JSON object on one line");
         }
         const auto given = request.find("id");
         if (given == request.end() || !(given->is_string() || given->is_number_integer())) {
-            throw HelperError("InvalidRequest", "A request needs an `id`, which is text or a whole number");
+            throw HelperError(HelperErrorKind::InvalidRequest,
+                "A request needs an `id`, which is text or a whole number");
         }
         id = *given;
         dispatch(request, write);
