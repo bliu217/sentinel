@@ -34,6 +34,18 @@ _Avoid_: merged latest values
 The saved record of one **Sampling pass**, together with the anomaly events detected on it.
 _Avoid_: sample row, snapshot (when meaning the saved record)
 
+**Pack**:
+To move older **Ticks** into a **Block**, where they take far less space and lose nothing. Packing never changes what history says, only how it is kept.
+_Avoid_: archive, compact, summarize
+
+**Packed tick**:
+A **Tick** kept in a **Block**. It is the same tick as before, with every measurement and its anomalies, and every question about history gets the same answer from it.
+_Avoid_: archived tick, compressed tick, old tick
+
+**Block**:
+A short run of consecutive **Ticks** that were packed together. Unlike a **History summary**, it holds the ticks themselves, not statistics made from them.
+_Avoid_: chunk, batch, segment
+
 **History summary**:
 The saved statistics of the system and of each **Process group** over one fixed, short stretch of time. It can outlive the **Ticks** it was made from, so a stretch with a summary but no ticks was recorded and has lost only its detail.
 _Avoid_: rollup, aggregate, total, compressed history
