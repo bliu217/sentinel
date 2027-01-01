@@ -475,9 +475,10 @@ public:
     explicit HistoryPacker(SQLiteStore& store) : store_(store) {}
     /**
      * Pack at most one block of the ticks older than an hour at `now`, all of one 5-minute stretch that a history
-     * summary covers, and give the space it freed back to the file. Soon after `shouldStop` returns true it gives up, to go on at the next call, and packs fewer
-     * ticks at a time until calls have been long enough for a while. Returns whether there may be more to do;
-     * otherwise a call is worth it once more ticks have aged or the write-ahead log has grown.
+     * summary covers, and give the space it freed back to the file. Soon after `shouldStop` returns true it gives
+     * up, to go on at the next call, and packs fewer ticks at a time until calls have been long enough for a while.
+     * Returns whether there may be more to do; otherwise a call is worth it once more ticks have aged or the
+     * write-ahead log has grown.
      *
      * Throws when packing fails or never gets done in the time given. Every tick is then still saved as it
      * was. The next calls go on with newer ticks. Ticks that failed are tried again after an hour, once there
