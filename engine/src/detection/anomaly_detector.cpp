@@ -8,7 +8,6 @@ namespace {
 
 constexpr double kHighCpuPercent = 90.0;
 constexpr double kHighMemoryPercent = 90.0;
-constexpr std::size_t kConfirmationSamples = 3;
 constexpr auto kSamplingDelayThreshold = std::chrono::milliseconds(1500);
 
 [[nodiscard]] double memoryUsagePercent(const telemetry::SystemSample& sample) noexcept {
@@ -22,12 +21,20 @@ constexpr auto kSamplingDelayThreshold = std::chrono::milliseconds(1500);
 
 }  // namespace
 
+double measureUsagePercent(EventType type, const telemetry::SystemSample& sample) noexcept {
+    return type == EventType::HighMemory ? memoryUsagePercent(sample) : sample.cpuUsagePercent;
+}
+
+bool isHighUsage(EventType type, double percent) noexcept {
+    return percent >= (type == EventType::HighMemory ? kHighMemoryPercent : kHighCpuPercent);
+}
+
 std::vector<DetectionEvent> AnomalyDetector::analyze(const telemetry::SystemSample& sample) {
     std::vector<DetectionEvent> events;
 
     updateEpisode(
         EventType::HighCpu,
-        sample.cpuUsagePercent >= kHighCpuPercent,
+        isHighUsage(EventType::HighCpu, sample.cpuUsagePercent),
         sample.cpuUsagePercent,
         sample.timestamp,
         sample.utcTimestamp,
@@ -37,7 +44,7 @@ std::vector<DetectionEvent> AnomalyDetector::analyze(const telemetry::SystemSamp
     const double memoryPercent = memoryUsagePercent(sample);
     updateEpisode(
         EventType::HighMemory,
-        memoryPercent >= kHighMemoryPercent,
+        isHighUsage(EventType::HighMemory, memoryPercent),
         memoryPercent,
         sample.timestamp,
         sample.utcTimestamp,
@@ -82,7 +89,7 @@ void AnomalyDetector::updateEpisode(
     }
 
     ++episode.consecutiveSamples;
-    if (episode.consecutiveSamples < kConfirmationSamples) {
+    if (episode.consecutiveSamples < CONFIRMATION_SAMPLES) {
         return;
     }
 

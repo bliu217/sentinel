@@ -51,6 +51,8 @@ NLOHMANN_JSON_SERIALIZE_ENUM(EventState, {
 
 namespace sentinel::storage {
 
+NLOHMANN_JSON_SERIALIZE_ENUM(EpisodeEnd, {
+    {EpisodeEnd::Observed, "Observed"}, {EpisodeEnd::InProgress, "InProgress"}, {EpisodeEnd::NotObserved, "NotObserved"}})
 NLOHMANN_JSON_SERIALIZE_ENUM(GapCause, {
     {GapCause::Recovery, "Recovery"}, {GapCause::OwnerStopped, "OwnerStopped"},
     {GapCause::OwnerInterrupted, "OwnerInterrupted"}, {GapCause::Suspension, "Suspension"}})

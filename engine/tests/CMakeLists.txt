@@ -7,6 +7,7 @@ add_executable(sentinel_tests
     persistence_test.cpp
     tick_block_unpacker_test.cpp
     monitoring_test.cpp
+    anomaly_episodes_test.cpp
     settings_test.cpp
 )
 set_target_properties(sentinel_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")

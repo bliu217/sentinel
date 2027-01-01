@@ -31,6 +31,13 @@ struct DetectionEvent {
     std::optional<std::chrono::system_clock::time_point> occurredAtUtc;
 };
 
+/** How many samples in a row, over or under its threshold, start or stop an episode. */
+inline constexpr std::size_t CONFIRMATION_SAMPLES = 3;
+/** The percentage that an episode of `type`, which is HighCpu or HighMemory, is about: of CPU or of memory in use. */
+[[nodiscard]] double measureUsagePercent(EventType type, const telemetry::SystemSample& sample) noexcept;
+/** Whether `percent` is high enough for an episode of `type`, which is HighCpu or HighMemory. */
+[[nodiscard]] bool isHighUsage(EventType type, double percent) noexcept;
+
 class AnomalyDetector {
 public:
     [[nodiscard]] std::vector<DetectionEvent> analyze(const telemetry::SystemSample& sample);

@@ -178,19 +178,18 @@ template<class Item, class CursorOf>
     return encodeCursor(cursorOf(found.back()));
 }
 
+/** The process groups captured with an anomaly, or null when there are none. */
+[[nodiscard]] Json encodeProcessContext(const std::optional<attribution::ProcessContext>& context) {
+    if (!context) return nullptr;
+    Json groups = Json::array();
+    for (const telemetry::ProcessGroup& group : context->groups) groups.push_back(detail::encodeProcessGroup(group));
+    return {{"sampledUtcMs", detail::millis(context->sampledAt.utc)}, {"groups", std::move(groups)}};
+}
+
 [[nodiscard]] Json encodeAnomaly(const storage::StoredAnomaly& anomaly) {
-    Json context = nullptr;
-    if (anomaly.processContext) {
-        Json groups = Json::array();
-        for (const telemetry::ProcessGroup& group : anomaly.processContext->groups) {
-            groups.push_back(detail::encodeProcessGroup(group));
-        }
-        context = {{"sampledUtcMs", detail::millis(anomaly.processContext->sampledAt.utc)},
-            {"groups", std::move(groups)}};
-    }
     return {{"type", anomaly.type}, {"state", anomaly.state}, {"value", anomaly.value},
         {"occurredUtcMs", anomaly.occurredUtcMilliseconds}, {"observedUtcMs", anomaly.observedUtcMilliseconds},
-        {"processContext", std::move(context)}};
+        {"processContext", encodeProcessContext(anomaly.processContext)}};
 }
 
 [[nodiscard]] Page<storage::AnomalyQuery> parseAnomalyQuery(const Json& params, std::int64_t pageSize) {
@@ -201,6 +200,32 @@ template<class Item, class CursorOf>
     query.types = parseTypes(params);
     query.groups = parseGroups(params);
     return selectPage(std::move(query), params, "anomalies", pageSize);
+}
+
+[[nodiscard]] Page<storage::EpisodeQuery> parseEpisodeQuery(const Json& params, std::int64_t pageSize) {
+    const UtcRange range = requireRange(params, {"types", "cursor", "limit"});
+    return selectPage(storage::EpisodeQuery{.from = range.from, .to = range.to, .types = parseTypes(params)},
+        params, "episodes", pageSize);
+}
+
+/** An episode, or a sampling delay, which has a moment and a length instead of a start, an end and a peak. */
+[[nodiscard]] Json encodeEpisode(const storage::StoredEpisode& episode) {
+    if (episode.type == detection::EventType::SamplingDelay) {
+        return {{"type", episode.type}, {"occurredUtcMs", episode.started->occurredUtcMilliseconds},
+            {"delayMilliseconds", episode.started->value},
+            {"processContext", encodeProcessContext(episode.started->processContext)}};
+    }
+    const auto timeOf = [](const std::optional<storage::StoredAnomaly>& event) {
+        return event ? Json(event->occurredUtcMilliseconds) : Json(nullptr);
+    };
+    const auto contextOf = [](const std::optional<storage::StoredAnomaly>& event) {
+        return event ? encodeProcessContext(event->processContext) : Json(nullptr);
+    };
+    return {{"type", episode.type}, {"startUtcMs", timeOf(episode.started)},
+        {"startState", episode.started ? "Observed" : "NotSaved"}, {"endUtcMs", timeOf(episode.stopped)},
+        {"endState", episode.end}, {"lastHeldUtcMs", detail::encodeOptional(episode.lastHeldUtcMilliseconds)},
+        {"peak", episode.peak ? Json{{"percent", episode.peak->percent}, {"utcMs", episode.peak->utcMilliseconds}} : Json(nullptr)},
+        {"startProcessContext", contextOf(episode.started)}, {"endProcessContext", contextOf(episode.stopped)}};
 }
 
 [[nodiscard]] Page<storage::GapQuery> parseGapQuery(const Json& params, std::int64_t pageSize) {
@@ -355,6 +380,15 @@ struct HistoryQueries::Impl {
         return {{"monitoringState", readState()}, {"anomalies", std::move(list)}, {"nextCursor", std::move(next)}};
     }
 
+    [[nodiscard]] Json episodes(const Json& params, SteadyClock::time_point deadline) const {
+        const auto page = parseEpisodeQuery(params, inputs.pageSize);
+        std::vector<storage::StoredEpisode> found = open(deadline)->readEpisodes(page.query);
+        Json next = endPage(found, page.size, [](const storage::StoredEpisode& episode) { return episode.position; });
+        Json list = Json::array();
+        for (const storage::StoredEpisode& episode : found) list.push_back(encodeEpisode(episode));
+        return {{"monitoringState", readState()}, {"episodes", std::move(list)}, {"nextCursor", std::move(next)}};
+    }
+
     [[nodiscard]] Json gaps(const Json& params, SteadyClock::time_point deadline) const {
         const auto page = parseGapQuery(params, inputs.pageSize);
         const auto reader = open(deadline);
@@ -439,7 +473,8 @@ HistoryQueries::~HistoryQueries() = default;
 std::optional<MethodAnswer> HistoryQueries::answer(const std::string& method, const Json& params) const {
     using Query = Json (Impl::*)(const Json&, SteadyClock::time_point) const;
     static const std::map<std::string, Query, std::less<>> queries{
-        {"anomalies", &Impl::anomalies}, {"systemSeries", &Impl::systemSeries},
+        {"anomalies", &Impl::anomalies}, {"episodes", &Impl::episodes},
+        {"systemSeries", &Impl::systemSeries},
         {"processGroupSeries", &Impl::processGroupSeries}, {"topProcessGroups", &Impl::topProcessGroups},
         {"gaps", &Impl::gaps}};
     const auto query = queries.find(method);
