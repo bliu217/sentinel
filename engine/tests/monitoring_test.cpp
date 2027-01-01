@@ -4609,7 +4609,11 @@ TEST_F(BackgroundOwnerTest, DamagedSettingsFileIsReportedAndMonitoringStartsWith
     EXPECT_NE(reported->message.find("settings.json is damaged"), std::string::npos) << reported->message;
     ASSERT_TRUE(status.health.lastFailure);
     EXPECT_EQ(status.health.lastFailure->source, "settings");
-    EXPECT_NE(readFile(directory / "diagnostics.log").find("settings.json is damaged"), std::string::npos);
+    // A second start, which is refused, does not report it again.
+    EXPECT_EQ(installedCli(L"start --background").first, 1u);
+    const std::string log = readFile(directory / "diagnostics.log");
+    EXPECT_NE(log.find("settings.json is damaged"), std::string::npos);
+    EXPECT_EQ(log.find("settings.json is damaged"), log.rfind("settings.json is damaged"));
     EXPECT_EQ(settings().at("maxDatabaseSizeMiB"), nlohmann::json({{"saved", nullptr}, {"inUse", 2048}, {"default", 2048}}));
 }
 
