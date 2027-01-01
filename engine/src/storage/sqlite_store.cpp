@@ -1846,6 +1846,9 @@ std::vector<SystemBucket> SQLiteReader::readSystemSeries(const BucketedRangeQuer
     std::vector<SystemBucket> output = layOutBuckets<SystemBucket>(query);
     std::vector<SystemTotal> totals(output.size());
     const ReadSnapshot snapshot(db_);
+    // First, so that helpers unpack while this thread reads the rows.
+    PackedTickReader packedTicks(db_, {.fromUtcMilliseconds = millis(query.from), .toUtcMilliseconds = millis(query.to),
+        .extent = TickBlockExtent::SystemSamples, .isReadToEnd = true}, shouldStop_.get());
     // Added up here: grouping the rows in SQLite takes longer than reading them.
     Statement rows(db_, (std::string("SELECT ") + BUCKET_OF_TICK + ",cpu_percent,memory_used_bytes "
         "FROM ticks t WHERE t.utc_ms>=:from AND t.utc_ms<:to").c_str());
@@ -1859,8 +1862,6 @@ std::vector<SystemBucket> SQLiteReader::readSystemSeries(const BucketedRangeQuer
         total.cpuUsagePercent.add(sqlite3_column_double(row, 1));
         total.memoryUsedBytes.add(sqlite3_column_int64(row, 2));
     }
-    PackedTickReader packedTicks(db_, {.fromUtcMilliseconds = millis(query.from), .toUtcMilliseconds = millis(query.to),
-        .extent = TickBlockExtent::SystemSamples, .isReadToEnd = true}, shouldStop_.get());
     while (const auto packed = packedTicks.takeBefore(END_OF_HISTORY)) {
         SystemTotal& total = totals.at(findBucket(query, packed->tick.utcMilliseconds));
         ++total.tickCount;

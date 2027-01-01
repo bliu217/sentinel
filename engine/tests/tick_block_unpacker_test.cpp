@@ -4,9 +4,8 @@
 #include <windows.h>
 
 #include <bit>
-#include <future>
+#include <chrono>
 #include <memory>
-#include <system_error>
 #include <vector>
 
 namespace {
@@ -26,13 +25,48 @@ using namespace sentinel::storage;
     return ids;
 }
 
-/** How many helpers this process may have. */
-[[nodiscard]] int helpersHere() {
+/** How many logical processors this process may use. */
+[[nodiscard]] int processorsHere() {
     DWORD_PTR usable{};
     DWORD_PTR present{};
     EXPECT_TRUE(GetProcessAffinityMask(GetCurrentProcess(), &usable, &present));
-    return limitHelpers(std::popcount(usable));
+    return std::popcount(usable);
 }
+
+/** A Windows thread pool whose only thread is busy until this is destroyed, so it has none to give. */
+class ExhaustedPool {
+public:
+    ExhaustedPool() {
+        SetThreadpoolThreadMaximum(pool_, 1);
+        InitializeThreadpoolEnvironment(&environment_);
+        SetThreadpoolCallbackPool(&environment_, pool_);
+        occupied_ = CreateThreadpoolWork([](PTP_CALLBACK_INSTANCE, void* self, PTP_WORK) {
+            auto& pool = *static_cast<ExhaustedPool*>(self);
+            SetEvent(pool.busy_);
+            WaitForSingleObject(pool.release_, INFINITE);
+        }, this, &environment_);
+        SubmitThreadpoolWork(occupied_);
+        WaitForSingleObject(busy_, INFINITE);
+    }
+    ~ExhaustedPool() {
+        SetEvent(release_);
+        WaitForThreadpoolWorkCallbacks(occupied_, FALSE);
+        CloseThreadpoolWork(occupied_);
+        CloseThreadpool(pool_);
+        CloseHandle(busy_);
+        CloseHandle(release_);
+    }
+    ExhaustedPool(const ExhaustedPool&) = delete;
+    ExhaustedPool& operator=(const ExhaustedPool&) = delete;
+    [[nodiscard]] PTP_CALLBACK_ENVIRON environment() { return &environment_; }
+
+private:
+    PTP_POOL pool_{CreateThreadpool(nullptr)};
+    TP_CALLBACK_ENVIRON environment_{};
+    HANDLE busy_{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    HANDLE release_{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    PTP_WORK occupied_{};
+};
 
 const std::vector<std::int64_t> ONE_TO_SIX{1, 2, 3, 4, 5, 6};
 
@@ -43,49 +77,50 @@ TEST(TickBlockUnpacker, GivesBlocksInOrderWithAndWithoutHelpers) {
     }
 }
 
-TEST(TickBlockUnpacker, UnpacksByItselfWhenNoThreadCanStart) {
-    int attempts = 0;
-    const auto failToStart = [&attempts](const std::function<void()>&) -> std::future<void> {
-        ++attempts;
-        throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
-    };
-    // More often than there are helpers: a failed start must not use one up.
-    for (int query = 0; query < 20; ++query) {
-        TickBlockUnpacker unpacker(TickBlockExtent::Everything, true, failToStart);
+TEST(TickBlockUnpacker, UnpacksByItselfWhenWindowsHasNoThreadToGive) {
+    ExhaustedPool pool;
+    {
+        TickBlockUnpacker unpacker(TickBlockExtent::Everything, true, pool.environment());
         EXPECT_EQ(unpackIds(unpacker, 6), ONE_TO_SIX);
+        // Asked for, as far as there are processors, but none came.
+        EXPECT_EQ(countHelpers(), limitHelpers(processorsHere(), 1));
     }
-    EXPECT_EQ(attempts >= 20, helpersHere() > 0);
+    // What never started is not waited for, and does not count against later queries.
+    EXPECT_EQ(countHelpers(), 0);
 }
 
 TEST(TickBlockUnpacker, LimitsTheHelpersOfAllQueriesTogether) {
-    int started = 0;
-    // Counts a helper and runs it only when it is waited for, so each keeps its place until then.
-    const auto startLater = [&started](std::function<void()> work) {
-        ++started;
-        return std::async(std::launch::deferred, std::move(work));
-    };
+    ExhaustedPool pool;
     std::vector<std::unique_ptr<TickBlockUnpacker>> queries;
-    for (int query = 0; query < 4; ++query) {
-        queries.push_back(std::make_unique<TickBlockUnpacker>(TickBlockExtent::Everything, true, startLater));
+    for (int query = 1; query <= 4; ++query) {
+        queries.push_back(std::make_unique<TickBlockUnpacker>(TickBlockExtent::Everything, true, pool.environment()));
         EXPECT_EQ(unpackIds(*queries.back(), 6), ONE_TO_SIX);
+        EXPECT_LE(countHelpers(), limitHelpers(processorsHere(), 1));
     }
-    const int limit = helpersHere();
-    EXPECT_EQ(started, limit);
-    // Their places are free again once the queries end.
     queries.clear();
-    TickBlockUnpacker next(TickBlockExtent::Everything, true, startLater);
-    EXPECT_EQ(unpackIds(next, 6), ONE_TO_SIX);
-    EXPECT_EQ(started > limit, limit > 0);
+    EXPECT_EQ(countHelpers(), 0);
 }
 
-TEST(TickBlockUnpacker, LeavesProcessorsToSamplingAndToEachQuery) {
-    // Four queries at once and sampling take five.
-    EXPECT_EQ(limitHelpers(0), 0);
-    EXPECT_EQ(limitHelpers(2), 0);
-    EXPECT_EQ(limitHelpers(5), 0);
-    EXPECT_EQ(limitHelpers(8), 3);
-    EXPECT_EQ(limitHelpers(16), 5);
-    EXPECT_EQ(limitHelpers(128), 5);
+TEST(TickBlockUnpacker, HelpersUnpackWhatNobodyHasTaken) {
+    if (limitHelpers(processorsHere(), 1) == 0) GTEST_SKIP() << "Too few processors for a helper";
+    TickBlockUnpacker unpacker(TickBlockExtent::Everything, true);
+    for (std::int64_t id = 1; id <= 6; ++id) unpacker.add(blockOf(id));
+    // Each helper leaves only when there is nothing more to begin.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (countHelpers() != 0 && std::chrono::steady_clock::now() < deadline) Sleep(1);
+    EXPECT_EQ(countHelpers(), 0);
+    EXPECT_EQ(unpacker.take().ticks.at(0).id, 1);
+}
+
+TEST(TickBlockUnpacker, LeavesAProcessorToSamplingAndToEachQuery) {
+    EXPECT_EQ(limitHelpers(0, 1), 0);
+    EXPECT_EQ(limitHelpers(2, 1), 0);
+    EXPECT_EQ(limitHelpers(4, 1), 2);
+    EXPECT_EQ(limitHelpers(4, 2), 1);
+    EXPECT_EQ(limitHelpers(4, 4), 0);
+    EXPECT_EQ(limitHelpers(8, 4), 3);
+    EXPECT_EQ(limitHelpers(16, 4), 5);
+    EXPECT_EQ(limitHelpers(128, 1), 5);
 }
 
 TEST(TickBlockUnpacker, ReportsADamagedBlockInItsTurn) {

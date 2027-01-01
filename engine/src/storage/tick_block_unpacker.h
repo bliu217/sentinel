@@ -2,40 +2,43 @@
 
 #include "storage/tick_block.h"
 
+#include <windows.h>
+
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
 #include <exception>
-#include <functional>
-#include <future>
 #include <memory>
 #include <mutex>
-#include <vector>
 
 namespace sentinel::storage {
 
 /**
- * How many helper threads all queries of this process have together, by how many logical processors it
- * may use. Only processors left over when each query the owner answers at once and sampling have one get
- * a helper, so that helpers never compete with a sampling pass or a save, which no reader may delay (ADR 0003).
+ * How many helper threads all queries of this process may have together, by how many logical processors it
+ * may use and how many queries are running. Only processors left over when each query and sampling have one
+ * get a helper, so that helpers do not compete with a sampling pass or a save, which no reader may delay
+ * (ADR 0003).
  */
-[[nodiscard]] int limitHelpers(int processorCount);
+[[nodiscard]] int limitHelpers(int processorCount, int queryCount);
 
-/** Runs `work` on another thread, or throws when it cannot. The result says when it is done. */
-using ThreadStarter = std::function<std::future<void>(std::function<void()> work)>;
-
-[[nodiscard]] std::future<void> startThread(std::function<void()> work);
+/** How many helpers were asked for and are not done. */
+[[nodiscard]] int countHelpers() noexcept;
 
 /**
  * Unpacks the blocks of one query in the order they were added. The thread that asks for them does its
- * share, and helper threads unpack those it has not reached. Without helpers, because others have them
- * all or none can start, it only takes longer.
+ * share, and helpers, threads of a Windows thread pool, unpack those it has not reached. It never waits for
+ * a helper to start, so without any, because others have them all or Windows has no thread to give, it only
+ * takes longer.
  */
 class TickBlockUnpacker {
 public:
-    /** With `mayUseHelpers` false, every block is unpacked when it is taken. */
-    TickBlockUnpacker(TickBlockExtent extent, bool mayUseHelpers, ThreadStarter starter = startThread);
-    /** Waits for the blocks being unpacked, but not for those not begun. */
+    /**
+     * With `mayUseHelpers` false, every block is unpacked when it is taken. Helpers come from the process's
+     * own pool, or from that of `pool`.
+     */
+    TickBlockUnpacker(TickBlockExtent extent, bool mayUseHelpers, PTP_CALLBACK_ENVIRON pool = nullptr);
+    /** Waits for the blocks being unpacked, but not for those not begun, nor for helpers that never started. */
     ~TickBlockUnpacker();
     TickBlockUnpacker(const TickBlockUnpacker&) = delete;
     TickBlockUnpacker& operator=(const TickBlockUnpacker&) = delete;
@@ -58,17 +61,22 @@ private:
 
     /** Unpack the first block nobody has begun, or return false when there is none. */
     bool unpackOne();
-    /** Start a helper unless this process has all it may. */
+    /** Ask for a helper unless this process has all it may. */
     void startHelper();
+    /** What a helper does: unpack blocks until none are left to begin or there are too many helpers. */
+    void help() noexcept;
+    static void CALLBACK runHelper(PTP_CALLBACK_INSTANCE, void* unpacker, PTP_WORK) noexcept;
 
     TickBlockExtent extent_;
     bool mayUseHelpers_;
-    ThreadStarter starter_;
+    /** Asks for helpers; null when there are to be none or Windows could not create it. */
+    PTP_WORK work_{};
+    /** Helpers asked for and not done, each of which counts toward the limit. */
+    std::atomic<int> helperCount_{0};
     /** Guards `blocks_`. Whoever set a block's `isBegun` alone unpacks it, until `isDone` is set. */
     mutable std::mutex mutex_;
     std::condition_variable blockDone_;
     std::deque<std::shared_ptr<Block>> blocks_;
-    std::vector<std::future<void>> helpers_;
 };
 
 }  // namespace sentinel::storage
