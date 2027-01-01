@@ -1,3 +1,4 @@
+#include "sentinel/monitoring/history.h"
 #include "sentinel/storage/archive_manager.h"
 #include "sentinel/storage/sqlite_store.h"
 #include "sentinel/telemetry/process_aggregator.h"
@@ -140,11 +141,73 @@ void expectNoOrphans(const std::filesystem::path& database) {
                     group.measuredProcessCount ? nlohmann::json(*group.measuredProcessCount) : nlohmann::json(nullptr)});
             }
         }
-        output.push_back({{"id", anomaly.id}, {"type", anomaly.type}, {"state", anomaly.state},
+        output.push_back({{"id", anomaly.id}, {"type", static_cast<int>(anomaly.type)}, {"state", static_cast<int>(anomaly.state)},
             {"value", anomaly.value}, {"occurred", anomaly.occurredUtcMilliseconds},
             {"observed", anomaly.observedUtcMilliseconds}, {"context", context}});
     }
     return output;
+}
+
+/**
+ * A database as the last release that deleted anomalies through their tick's foreign key left it,
+ * still unconverted. Its ids have holes, and both the newest tick and the newest anomaly ids ever
+ * used, 9 and 40, are already deleted.
+ */
+void createDatabaseWithCascadingAnomalies(const std::filesystem::path& database) {
+    executeSql(database,
+        "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL;"
+        "CREATE TABLE ticks (id INTEGER PRIMARY KEY AUTOINCREMENT, utc_ms INTEGER NOT NULL, system_utc_ms INTEGER,"
+        "cpu_percent REAL, memory_used_bytes INTEGER, memory_available_bytes INTEGER,"
+        "process_utc_ms INTEGER, replay_identity TEXT);"
+        "CREATE INDEX ticks_utc ON ticks(utc_ms,id);"
+        "CREATE UNIQUE INDEX ticks_identity ON ticks(replay_identity);"
+        "CREATE TABLE tick_process_groups (tick_id INTEGER NOT NULL REFERENCES ticks(id) ON DELETE CASCADE,"
+        "group_order INTEGER NOT NULL, group_name TEXT NOT NULL, cpu_percent REAL,"
+        "working_set_bytes INTEGER NOT NULL, private_bytes INTEGER NOT NULL,"
+        "process_count INTEGER NOT NULL, measured_process_count INTEGER, PRIMARY KEY(tick_id,group_order));"
+        "CREATE TABLE anomalies (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "tick_id INTEGER NOT NULL REFERENCES ticks(id) ON DELETE CASCADE,"
+        "event_type INTEGER NOT NULL, state INTEGER NOT NULL, value REAL NOT NULL,"
+        "occurred_utc_ms INTEGER NOT NULL, observed_utc_ms INTEGER NOT NULL);"
+        "CREATE INDEX anomalies_tick ON anomalies(tick_id);"
+        "CREATE TABLE anomaly_process_context (anomaly_id INTEGER PRIMARY KEY REFERENCES anomalies(id)"
+        " ON DELETE CASCADE, sampled_utc_ms INTEGER NOT NULL);"
+        "CREATE TABLE anomaly_process_groups (anomaly_id INTEGER NOT NULL REFERENCES anomalies(id) ON DELETE CASCADE,"
+        "group_order INTEGER NOT NULL, group_name TEXT NOT NULL, cpu_percent REAL,"
+        "working_set_bytes INTEGER NOT NULL, private_bytes INTEGER NOT NULL,"
+        "process_count INTEGER NOT NULL, measured_process_count INTEGER, PRIMARY KEY(anomaly_id,group_order));"
+        "CREATE TABLE monitoring_gaps (id INTEGER PRIMARY KEY AUTOINCREMENT, start_utc_ms INTEGER NOT NULL,"
+        "end_utc_ms INTEGER NOT NULL, cause INTEGER NOT NULL);"
+        "CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;"
+        "INSERT INTO metadata VALUES('store_id','released-store');"
+        "INSERT INTO ticks VALUES(3,12000,12000,97.2,73,27,12000,'owner:3'),(4,13000,13000,95,73,27,NULL,'owner:4'),"
+        "(7,14000,NULL,NULL,NULL,NULL,14000,'owner:7'),(9,15000,NULL,NULL,NULL,NULL,NULL,'owner:9');"
+        "INSERT INTO tick_process_groups VALUES(3,0,'Cursor',38,3000,2000,3,2),(7,0,'WSL',NULL,6000,5000,1,0);"
+        "INSERT INTO anomalies VALUES(5,3,0,0,97.2,10000,12000),(6,3,1,0,91.5,10000,12000),"
+        "(11,4,2,2,3.25,13000,13000),(12,7,0,1,12.5,13500,14000),(40,9,0,0,99,15000,15000);"
+        "INSERT INTO anomaly_process_context VALUES(5,11000),(12,14000);"
+        "INSERT INTO anomaly_process_groups VALUES(5,0,'Cursor',38,3000,2000,3,2),(5,1,'WSL',NULL,6000,5000,1,NULL),"
+        "(12,0,'Cursor',1.5,3100,2100,3,3);"
+        "DELETE FROM ticks WHERE id=9;");
+}
+
+/** What `allAnomalies` reads from that database. */
+[[nodiscard]] nlohmann::json releasedAnomalies() {
+    return nlohmann::json::parse(R"([
+        {"id":5,"type":0,"state":0,"value":97.2,"occurred":10000,"observed":12000,
+         "context":{"sampled":110000000,"groups":[["Cursor",38.0,3000,2000,3,2],["WSL",null,6000,5000,1,null]]}},
+        {"id":6,"type":1,"state":0,"value":91.5,"occurred":10000,"observed":12000,"context":null},
+        {"id":11,"type":2,"state":2,"value":3.25,"occurred":13000,"observed":13000,"context":null},
+        {"id":12,"type":0,"state":1,"value":12.5,"occurred":13500,"observed":14000,
+         "context":{"sampled":140000000,"groups":[["Cursor",1.5,3100,2100,3,3]]}}])");
+}
+
+/** That a started owner's database no longer loses anomalies with a tick's row, and never lost any. */
+void expectConverted(const std::filesystem::path& database) {
+    EXPECT_EQ(allAnomalies(database), releasedAnomalies());
+    EXPECT_EQ(countRows(database, "anomalies WHERE (id,tick_id) IN (VALUES(5,3),(6,3),(11,4),(12,7))"), 4);
+    executeSql(database, "DELETE FROM ticks");
+    EXPECT_EQ(allAnomalies(database), releasedAnomalies());
 }
 
 }  // namespace
@@ -865,6 +928,130 @@ TEST(SQLiteStore, AnomaliesThatOutlivedTheirTicksRowStillExpire) {
     ASSERT_LT(store.countTicks(), 400);
     EXPECT_TRUE(allAnomalies(database).empty());
     expectNoOrphans(database);
+}
+
+TEST(SQLiteStore, ExistingDatabaseConvertsWithEveryAnomalyIdAndCapturedGroupUnchanged) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    createDatabaseWithCascadingAnomalies(database);
+    { sentinel::storage::SQLiteStore converted(database); }
+    expectConverted(database);
+
+    // Starting again changes nothing, and ids stay unique forever, even those deleted before the conversion.
+    sentinel::storage::SQLiteStore store(database);
+    store.writeTick(at(20), system(20), selectedProcessGroups(20), {attributedEvent(20, 20)});
+    const auto saved = store.readTicks(at(20), at(21));
+    ASSERT_EQ(saved.size(), 1u);
+    EXPECT_EQ(saved[0].id, 10);
+    ASSERT_EQ(saved[0].anomalies.size(), 1u);
+    EXPECT_EQ(saved[0].anomalies[0].id, 41);
+    // Captured groups still go with their anomaly.
+    store.pruneBefore(at(20));
+    EXPECT_EQ(allAnomalies(database).size(), 1u);
+    expectNoOrphans(database);
+}
+
+TEST(SQLiteStore, ConversionInterruptedAtAnyPointIsFinishedByTheNextStart) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    createDatabaseWithCascadingAnomalies(database);
+    const std::string original = contents(database);
+    std::string log;
+    {
+        sentinel::storage::SQLiteStore converting(database);
+        // Nothing is checkpointed while the owner runs, so everything it wrote is in the log, in order.
+        ASSERT_EQ(contents(database), original);
+        log = contents(directory.path / "sentinel.db-wal");
+    }
+    // The log is a 32-byte header, then frames of a 24-byte header and a page. An owner that stops at
+    // any instant leaves some beginning of it.
+    const auto byteAt = [&log](std::size_t index) { return static_cast<unsigned char>(log.at(index)); };
+    const std::size_t pageSize = byteAt(8) << 24 | byteAt(9) << 16 | byteAt(10) << 8 | byteAt(11);
+    const std::size_t frameSize = 24 + pageSize;
+    const std::size_t frames = (log.size() - 32) / frameSize;
+    ASSERT_GT(frames, 3u);
+    for (std::size_t frame = 0; frame <= frames; ++frame) {
+        // Stopped after a whole frame, and halfway through the next.
+        for (const std::size_t torn : {std::size_t{0}, frameSize / 2}) {
+            SCOPED_TRACE(std::to_string(frame) + " frames and " + std::to_string(torn) + " bytes");
+            const auto interrupted = directory.path / "interrupted";
+            std::filesystem::remove_all(interrupted);
+            std::filesystem::create_directories(interrupted);
+            std::ofstream(interrupted / "sentinel.db", std::ios::binary) << original;
+            std::ofstream(interrupted / "sentinel.db-wal", std::ios::binary)
+                << log.substr(0, 32 + frame * frameSize + torn);
+            EXPECT_EQ(allAnomalies(interrupted / "sentinel.db"), releasedAnomalies());
+            { sentinel::storage::SQLiteStore restarted(interrupted / "sentinel.db"); }
+            expectConverted(interrupted / "sentinel.db");
+        }
+    }
+}
+
+TEST(SQLiteReader, ReadsADatabaseNotYetConvertedWithoutChangingIt) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    createDatabaseWithCascadingAnomalies(database);
+    const std::string before = contents(database);
+    EXPECT_EQ(allAnomalies(database), releasedAnomalies());
+    {
+        const sentinel::storage::SQLiteReader reader(database);
+        const auto ticks = reader.readTicks(at(0), at(100));
+        ASSERT_EQ(ticks.size(), 3u);
+        ASSERT_EQ(ticks[0].anomalies.size(), 2u);
+        EXPECT_EQ(ticks[0].anomalies[0].id, 5);
+        EXPECT_EQ(ticks[0].anomalies[1].id, 6);
+        EXPECT_EQ(ticks[1].anomalies.size(), 1u);
+        EXPECT_EQ(ticks[2].anomalies.size(), 1u);
+    }
+    EXPECT_EQ(contents(database), before);
+}
+
+TEST(SQLiteStore, AnomaliesQueriesAndArchivesAnswerTheSameBeforeAndAfterConversion) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    createDatabaseWithCascadingAnomalies(database);
+    const auto query = [&database](const nlohmann::json& params) {
+        const sentinel::monitoring::HistoryQueries history(database,
+            [] { return sentinel::monitoring::MonitoringState::Operating; }, 5s);
+        const auto answer = history.answer("anomalies", params);
+        return answer && std::holds_alternative<nlohmann::json>(*answer)
+            ? std::get<nlohmann::json>(*answer) : nlohmann::json();
+    };
+    const std::vector<nlohmann::json> questions = {
+        {{"from", 0}, {"to", 20'000}},
+        {{"from", 0}, {"to", 20'000}, {"limit", 1}},
+        {{"from", 0}, {"to", 20'000}, {"types", {"HighCpu"}}, {"groups", {"cursor.exe"}}},
+        {{"from", 10'000}, {"to", 13'500}}};
+    sentinel::storage::ArchiveManager archive(directory.path / "archive");
+    const auto addToArchive = [&](const std::string& project) {
+        archive.createProject(project, project);
+        const sentinel::storage::SQLiteReader history(database);
+        archive.addToProject(project, {.from = at(0), .to = at(100), .includeSamples = true}, history);
+    };
+    std::vector<nlohmann::json> before;
+    for (const auto& question : questions) before.push_back(query(question));
+    addToArchive("before");
+
+    { sentinel::storage::SQLiteStore converted(database); }
+
+    EXPECT_EQ(before[0].at("anomalies").size(), 4u);
+    EXPECT_FALSE(before[1].at("nextCursor").is_null());
+    EXPECT_EQ(before[2].at("anomalies").size(), 2u);
+    EXPECT_EQ(before[3].at("anomalies").size(), 3u);
+    for (std::size_t index = 0; index < questions.size(); ++index) {
+        EXPECT_EQ(query(questions[index]), before[index]) << questions[index];
+    }
+    addToArchive("after");
+    for (const char* file : {"anomalies.jsonl", "samples.jsonl"}) {
+        const std::string saved = contents(directory.path / "archive" / "before" / file);
+        EXPECT_FALSE(saved.empty());
+        EXPECT_EQ(contents(directory.path / "archive" / "after" / file), saved);
+    }
+    // Record ids survive too, so adding converted history again repeats nothing.
+    const sentinel::storage::SQLiteReader history(database);
+    archive.addToProject("before", {.from = at(0), .to = at(100), .includeSamples = true}, history);
+    EXPECT_EQ(lines(directory.path / "archive" / "before" / "anomalies.jsonl").size(), 4u);
+    EXPECT_EQ(lines(directory.path / "archive" / "before" / "samples.jsonl").size(), 3u);
 }
 
 TEST(SQLiteStore, KeepsCandidateUtcWhenWallClockChangesBeforeConfirmation) {

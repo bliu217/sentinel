@@ -144,6 +144,32 @@ void addMeasuredProcessCount(sqlite3* db, const std::string& table) {
     execute(db, sql.c_str());
 }
 
+/** No foreign key on `tick_id`: an anomaly outlives its tick's row (ADR 0009). */
+#define ANOMALY_TABLE_DEFINITION \
+    "(id INTEGER PRIMARY KEY AUTOINCREMENT, tick_id INTEGER NOT NULL," \
+    "event_type INTEGER NOT NULL, state INTEGER NOT NULL, value REAL NOT NULL," \
+    "occurred_utc_ms INTEGER NOT NULL, observed_utc_ms INTEGER NOT NULL)"
+
+/**
+ * Replace an older version's anomaly table, whose foreign key deleted anomalies with their tick's
+ * row, by one without it, keeping every row: SQLite cannot drop a foreign key in place. The caller
+ * runs this in a transaction, so an interruption leaves the old table to convert at the next start,
+ * and with foreign keys not enforced, so dropping the old table spares the captured process groups.
+ * It then recreates the table's index, which is dropped too.
+ */
+void detachAnomaliesFromTicks(sqlite3* db) {
+    if (scalar(db, "SELECT count(*) FROM pragma_foreign_key_list('anomalies')") == 0) return;
+    execute(db, "CREATE TABLE anomalies_detached " ANOMALY_TABLE_DEFINITION ";"
+        "INSERT INTO anomalies_detached(id,tick_id,event_type,state,value,occurred_utc_ms,observed_utc_ms) "
+        "SELECT id,tick_id,event_type,state,value,occurred_utc_ms,observed_utc_ms FROM anomalies;"
+        // Ids already used by deleted anomalies must stay used: investigations know anomalies by id.
+        "DELETE FROM sqlite_sequence WHERE name='anomalies_detached';"
+        "INSERT INTO sqlite_sequence(name,seq) SELECT 'anomalies_detached',seq FROM sqlite_sequence "
+        "WHERE name='anomalies';"
+        "DROP TABLE anomalies;"
+        "ALTER TABLE anomalies_detached RENAME TO anomalies;");
+}
+
 /** Bind one process group row; the owner id is a tick id or an anomaly id. */
 void bindProcessGroup(Statement& statement, std::int64_t ownerId, std::size_t order,
     const telemetry::ProcessGroup& group) {
@@ -300,7 +326,9 @@ SQLiteStore::SQLiteStore(const std::filesystem::path& path, std::uint64_t maxByt
     }
     try {
         execute(db_, ("PRAGMA busy_timeout=" + std::to_string(BUSY_TIMEOUT_MILLISECONDS) + ";").c_str());
-        execute(db_, "PRAGMA foreign_keys=ON; PRAGMA auto_vacuum=INCREMENTAL;");
+        // Foreign keys are enforced once the schema is current: SQLite ignores the setting inside a
+        // transaction, and replacing a table while they are enforced deletes what refers to it.
+        execute(db_, "PRAGMA foreign_keys=OFF; PRAGMA auto_vacuum=INCREMENTAL;");
         // Write-ahead logging lets readers run beside the owner's commits. Normal sync can lose the last
         // commits on power loss but never corrupts the database.
         // A lock fails as an SQLite error above; an unsupported filesystem instead keeps the old mode.
@@ -324,10 +352,8 @@ SQLiteStore::SQLiteStore(const std::filesystem::path& path, std::uint64_t maxByt
             "working_set_bytes INTEGER NOT NULL, private_bytes INTEGER NOT NULL,"
             "process_count INTEGER NOT NULL, PRIMARY KEY(tick_id,group_order));");
         addMeasuredProcessCount(db_, "tick_process_groups");
-        execute(db_, "CREATE TABLE IF NOT EXISTS anomalies ("
-            "id INTEGER PRIMARY KEY AUTOINCREMENT, tick_id INTEGER NOT NULL,"
-            "event_type INTEGER NOT NULL, state INTEGER NOT NULL, value REAL NOT NULL,"
-            "occurred_utc_ms INTEGER NOT NULL, observed_utc_ms INTEGER NOT NULL);");
+        execute(db_, "CREATE TABLE IF NOT EXISTS anomalies " ANOMALY_TABLE_DEFINITION);
+        detachAnomaliesFromTicks(db_);
         execute(db_, "CREATE INDEX IF NOT EXISTS anomalies_tick ON anomalies(tick_id);");
         execute(db_, "CREATE TABLE IF NOT EXISTS anomaly_process_context ("
             "anomaly_id INTEGER PRIMARY KEY REFERENCES anomalies(id) ON DELETE CASCADE,"
@@ -365,6 +391,7 @@ SQLiteStore::SQLiteStore(const std::filesystem::path& path, std::uint64_t maxByt
             insertId.stepDone();
         }
         execute(db_, "COMMIT");
+        execute(db_, "PRAGMA foreign_keys=ON");
         execute(db_, "PRAGMA incremental_vacuum");
         if (maxBytes_ != 0) {
             const std::uint64_t pages = maxBytes_ / static_cast<std::uint64_t>(scalar(db_, "PRAGMA page_size;"));
