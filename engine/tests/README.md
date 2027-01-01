@@ -184,7 +184,7 @@ held up while passes, saves and reads go on, and a change answered during a slow
 a new file cut short before it took the old one's place; damaged files of many kinds; a file that cannot be read or is from
 a newer version, which no change replaces; and changes sent at once. `BackgroundOwnerTest` checks the same
 file through the production entry points: each way to start with and without the size option, a quiet process of
-the test's own that is saved once tracked, the diagnostic of a damaged file, and owners killed while they save changes, which leave
+the test's own that is saved once tracked, the diagnostic of a damaged file, an owner held while it reads the file, which no other can then own or change, and owners killed while they save changes, which leave
 settings that are whole and no older than the last answered change. A power loss during a write is not tested.
 
 `AutostartTest` also checks that `enable --max-db-size-mib` has the running owner save the limit, that it changes

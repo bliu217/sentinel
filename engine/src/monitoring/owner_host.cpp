@@ -25,6 +25,9 @@ namespace {
 void runOwner(std::optional<std::uint64_t> maxDatabaseSizeMiB, const std::wstring& channel, HANDLE stopRequested) {
     // Before the endpoint exists, so that an owner which cannot do this never answers a client first.
     std::filesystem::create_directories(paths::localDataDirectory());
+    // Before the settings are read, which an earlier owner may change for as long as it runs, and before anything
+    // is written to the log, which is that owner's until then.
+    OwnershipClaim claim(channel);
     const std::filesystem::path settingsPath = paths::localDataDirectory() / "settings.json";
     const LoadedSettings loaded = loadSettings(settingsPath);
     MonitoringConfig config;
@@ -32,18 +35,17 @@ void runOwner(std::optional<std::uint64_t> maxDatabaseSizeMiB, const std::wstrin
     config.maxDatabaseSizeMiB =
         maxDatabaseSizeMiB.value_or(loaded.settings.maxDatabaseSizeMiB.value_or(config.maxDatabaseSizeMiB));
     Monitor monitor(config, paths::databasePath(), diagnosticLogPath());
+    if (loaded.problem) monitor.reportFailure("settings", "read", *loaded.problem);
     SettingsMethods settings(settingsPath, loaded, config.maxDatabaseSizeMiB,
         [&monitor](const std::vector<std::wstring>& groups) { monitor.trackProcessGroups(groups); });
     // History is answered on its own read-only connections, never the monitor's (ADR 0003).
     const HistoryQueries history(paths::databasePath(), [&monitor] { return monitor.state(); }, config.sampleInterval);
-    MonitoringOwner owner([&monitor] { return monitor.read(); }, channel,
+    MonitoringOwner owner([&monitor] { return monitor.read(); }, std::move(claim),
         [&history, &settings](const std::string& method, const nlohmann::json& params) {
             std::optional<MethodAnswer> answer = history.answer(method, params);
             return answer ? std::move(answer) : settings.answer(method, params);
         },
         [stopRequested] { SetEvent(stopRequested); });
-    // Not before this is known to be the only owner, whose log a start that is refused must not write to.
-    if (loaded.problem) monitor.reportFailure("settings", "read", *loaded.problem);
     // The endpoint goes before the history connections, the database, and the process do.
     const detail::ClosingNotice notice(channel);
     std::jthread worker([&monitor](std::stop_token stop) { monitor.run(stop); });

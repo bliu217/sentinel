@@ -321,24 +321,39 @@ struct ClosingProcesses {
 
 }  // namespace
 
-struct MonitoringOwner::Impl {
-    std::function<MonitoringStatus()> read;
-    MethodHandler methods;
-    std::function<void()> requestStop;
+struct OwnershipClaim::Impl {
+    std::wstring endpoint;
     Handle ownership;
-    Handle stop{createEvent()};
-    std::array<Handle, SERVER_COUNT> pipes;
-    std::vector<std::jthread> servers;
 
-    Impl(std::function<MonitoringStatus()> reader, const std::wstring& channel, MethodHandler handler,
-        std::function<void()> stopRequester)
-        : read(std::move(reader)), methods(std::move(handler)), requestStop(std::move(stopRequester)) {
-        const std::wstring endpoint = getEndpoint(channel);
+    explicit Impl(const std::wstring& channel) : endpoint(getEndpoint(channel)) {
         SameUserSecurity security;
         ownership = Handle(CreateMutexW(security.get(), FALSE, (L"Global\\" + endpoint).c_str()));
         const DWORD ownershipError = GetLastError();
         if (!ownership.isValid()) throw ConnectionError("Cannot acquire monitoring ownership");
         if (ownershipError == ERROR_ALREADY_EXISTS) throw OwnerAlreadyRunningError();
+    }
+};
+
+OwnershipClaim::OwnershipClaim(const std::wstring& channel) : impl_(std::make_unique<Impl>(channel)) {}
+OwnershipClaim::~OwnershipClaim() = default;
+OwnershipClaim::OwnershipClaim(OwnershipClaim&&) noexcept = default;
+OwnershipClaim& OwnershipClaim::operator=(OwnershipClaim&&) noexcept = default;
+
+struct MonitoringOwner::Impl {
+    std::function<MonitoringStatus()> read;
+    MethodHandler methods;
+    std::function<void()> requestStop;
+    OwnershipClaim claim;
+    Handle stop{createEvent()};
+    std::array<Handle, SERVER_COUNT> pipes;
+    std::vector<std::jthread> servers;
+
+    Impl(std::function<MonitoringStatus()> reader, OwnershipClaim owned, MethodHandler handler,
+        std::function<void()> stopRequester)
+        : read(std::move(reader)), methods(std::move(handler)), requestStop(std::move(stopRequester)),
+          claim(std::move(owned)) {
+        const std::wstring& endpoint = claim.impl_->endpoint;
+        SameUserSecurity security;
         for (DWORD index = 0; index < SERVER_COUNT; ++index) {
             pipes[index] = Handle(CreateNamedPipeW((L"\\\\.\\pipe\\" + endpoint).c_str(),
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (index == 0 ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
@@ -392,7 +407,10 @@ struct MonitoringOwner::Impl {
 
 MonitoringOwner::MonitoringOwner(std::function<MonitoringStatus()> read, std::wstring channel,
     MethodHandler methods, std::function<void()> requestStop)
-    : impl_(std::make_unique<Impl>(std::move(read), channel, std::move(methods), std::move(requestStop))) {}
+    : MonitoringOwner(std::move(read), OwnershipClaim(channel), std::move(methods), std::move(requestStop)) {}
+MonitoringOwner::MonitoringOwner(std::function<MonitoringStatus()> read, OwnershipClaim claim,
+    MethodHandler methods, std::function<void()> requestStop)
+    : impl_(std::make_unique<Impl>(std::move(read), std::move(claim), std::move(methods), std::move(requestStop))) {}
 MonitoringOwner::~MonitoringOwner() = default;
 
 detail::ClosingNotice::ClosingNotice(std::wstring channel) : channel_(std::move(channel)) {}

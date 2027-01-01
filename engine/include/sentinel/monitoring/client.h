@@ -7,6 +7,7 @@
 #include <chrono>
 #include <future>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -131,15 +132,34 @@ using MethodHandler = std::function<std::optional<MethodAnswer>(
     const std::string& method, const nlohmann::json& params)>;
 
 /**
+ * The right to be the one owner on `channel`, which ends with this or with the `MonitoringOwner` it is given to.
+ * It lets an owner prepare, such as by reading what an earlier one may have changed until it ended, before any
+ * client reaches it. The constructor throws `OwnerAlreadyRunningError` when the channel already has an owner.
+ */
+class OwnershipClaim {
+public:
+    explicit OwnershipClaim(const std::wstring& channel);
+    ~OwnershipClaim();
+    OwnershipClaim(OwnershipClaim&&) noexcept;
+    OwnershipClaim& operator=(OwnershipClaim&&) noexcept;
+private:
+    friend class MonitoringOwner;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+/**
  * Own one user-scoped endpoint until destruction; readers do not own monitoring. `requestStop` is
  * called on a pipe thread each time a client's `stop` has been answered, and must return without
- * waiting for the stop; without it, `stop` is refused as `UnknownMethod`. The constructor throws
- * `OwnerAlreadyRunningError` when the channel already has an owner.
+ * waiting for the stop; without it, `stop` is refused as `UnknownMethod`. Given a channel instead of a claim
+ * to one, the constructor claims it, and throws as `OwnershipClaim` does.
  */
 class MonitoringOwner {
 public:
     explicit MonitoringOwner(std::function<MonitoringStatus()> read,
         std::wstring channel = DEFAULT_CHANNEL, MethodHandler methods = {},
+        std::function<void()> requestStop = {});
+    MonitoringOwner(std::function<MonitoringStatus()> read, OwnershipClaim claim, MethodHandler methods = {},
         std::function<void()> requestStop = {});
     ~MonitoringOwner();
     MonitoringOwner(const MonitoringOwner&) = delete;

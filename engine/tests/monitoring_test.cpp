@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 #include <windows.h>
 #include <aclapi.h>
+#include <winioctl.h>
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
 
@@ -4615,6 +4616,52 @@ TEST_F(BackgroundOwnerTest, DamagedSettingsFileIsReportedAndMonitoringStartsWith
     EXPECT_NE(log.find("settings.json is damaged"), std::string::npos);
     EXPECT_EQ(log.find("settings.json is damaged"), log.rfind("settings.json is damaged"));
     EXPECT_EQ(settings().at("maxDatabaseSizeMiB"), nlohmann::json({{"saved", nullptr}, {"inUse", 2048}, {"default", 2048}}));
+}
+
+/** Makes whoever opens `file` to read it wait until this goes. */
+class HeldFile {
+public:
+    explicit HeldFile(const std::filesystem::path& file)
+        : broken_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+          file_(CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+              OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr)) {
+        operation_.hEvent = broken_.get();
+        // Windows holds up an open that breaks this lock until its holder answers, which this never does.
+        if (DeviceIoControl(file_.get(), FSCTL_REQUEST_OPLOCK_LEVEL_1, nullptr, 0, nullptr, 0, nullptr, &operation_) ||
+            GetLastError() != ERROR_IO_PENDING) throw std::runtime_error("Cannot hold the file");
+    }
+    ~HeldFile() {
+        file_.reset();
+        WaitForSingleObject(broken_.get(), 5000);
+    }
+    HeldFile(const HeldFile&) = delete;
+    HeldFile& operator=(const HeldFile&) = delete;
+private:
+    Handle broken_;
+    OVERLAPPED operation_{};
+    Handle file_;
+};
+
+TEST_F(BackgroundOwnerTest, OwnerReadsTheSettingsOnlyOnceNoOtherOwnerCanStillChangeThem) {
+    std::ofstream(directory / "settings.json")
+        << R"({"formatVersion": 1, "maxDatabaseSizeMiB": 512, "trackedProcessGroups": []})";
+    const std::wstring ownership = L"Global\\Sentinel-" + currentUserSid() + L"-" + channel;
+    std::unique_ptr<ChildProcess> owner;
+    {
+        const HeldFile settingsFile(directory / "settings.json");
+        owner = std::make_unique<ChildProcess>(quote(backgroundExecutable));
+        // The owner cannot get past reading the settings, so it is the only owner by then, or too late.
+        bool isOwner = false;
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (!isOwner && std::chrono::steady_clock::now() < deadline) {
+            isOwner = Handle(OpenMutexW(SYNCHRONIZE, FALSE, ownership.c_str())) != nullptr;
+            std::this_thread::sleep_for(10ms);
+        }
+        EXPECT_TRUE(isOwner) << "It reads settings that an earlier owner may still change";
+        EXPECT_THROW(static_cast<void>(MonitoringClient(channel).read()), NoOwnerError) << "The file was not held";
+    }
+    ASSERT_TRUE(waitUntilOperating());
+    EXPECT_EQ(settings().at("maxDatabaseSizeMiB").at("inUse"), 512);
 }
 
 TEST_F(BackgroundOwnerTest, OwnerKilledWhileItSavesSettingsLeavesTheOldOrTheNewOnesWhole) {
