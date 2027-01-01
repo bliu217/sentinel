@@ -15,12 +15,12 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 
 namespace sentinel::storage {
@@ -330,8 +330,7 @@ using TickPosition = std::pair<std::int64_t, std::int64_t>;
 /**
  * Delete the ticks up to and including position `last`, packed or not, and their anomalies. A block
  * that holds later ticks too is replaced by one without the deleted ticks. A block that cannot be
- * read goes once `last` is past every tick it could hold; its ticks are unknown, so their anomalies
- * stay until `deleteTicklessAnomaliesBefore`. The caller runs this in a transaction.
+ * read goes once `last` is past every tick it could hold. The caller runs this in a transaction.
  */
 void deleteTicksThrough(sqlite3* db, TickPosition last);
 
@@ -354,10 +353,7 @@ constexpr std::int64_t DELETED_AT_ONCE = 256;
  */
 [[nodiscard]] std::optional<std::int64_t> findLastTickTime(sqlite3* db);
 
-/**
- * Delete the anomalies observed before `cutoffUtcMilliseconds` whose tick is already gone. An anomaly
- * whose tick is in a block that cannot be read counts as one of them.
- */
+/** Delete the anomalies observed before `cutoffUtcMilliseconds` whose tick is gone, without unpacking any block. */
 void deleteTicklessAnomaliesBefore(sqlite3* db, std::int64_t cutoffUtcMilliseconds);
 
 /**
@@ -694,8 +690,6 @@ void SQLiteStore::enforceCap() {
     }
 }
 
-std::int64_t SQLiteStore::countTicks() const { return scalar(db_, "SELECT count(*) FROM ticks;"); }
-
 JournalSettings SQLiteStore::journalSettings() const {
     return {journalMode(db_, "PRAGMA journal_mode"),
         static_cast<Synchronous>(scalar(db_, "PRAGMA synchronous"))};
@@ -794,8 +788,7 @@ public:
     [[nodiscard]] std::vector<TickBlockEntry> find(std::int64_t fromUtcMilliseconds, std::int64_t toUtcMilliseconds) const {
         std::vector<TickBlockEntry> found;
         if (!data_) return found;
-        Statement entries(db_, "SELECT id," TICK_BLOCK_HEADER_COLUMNS " FROM tick_blocks "
-            "INDEXED BY tick_blocks_header ORDER BY first_utc_ms");
+        Statement entries = scanHeaders();
         while (entries.stepRow()) {
             const TickBlockEntry entry = readEntry(entries);
             if (!isIntact(entry.header)) throwDamaged();
@@ -809,8 +802,7 @@ public:
     [[nodiscard]] std::vector<TickBlockEntry> findUnverified(std::int64_t utcMilliseconds) const {
         std::vector<TickBlockEntry> found;
         if (!data_) return found;
-        Statement entries(db_, "SELECT id," TICK_BLOCK_HEADER_COLUMNS " FROM tick_blocks "
-            "INDEXED BY tick_blocks_header WHERE first_utc_ms>?1 AND first_utc_ms<=?2");
+        Statement entries = scanHeaders(" WHERE first_utc_ms>?1 AND first_utc_ms<=?2");
         entries.bind(1, utcMilliseconds - TICK_BLOCK_LENGTH.count());
         entries.bind(2, utcMilliseconds);
         while (entries.stepRow()) found.push_back(readEntry(entries));
@@ -818,19 +810,26 @@ public:
     }
 
     /**
-     * The blocks whose first tick was saved at or before `lastUtcMilliseconds`, in order of that tick,
-     * leaving out any whose header is damaged: nobody can tell how old it is.
+     * The blocks whose age is known, in order of their first tick. That of a block whose header is damaged
+     * comes from the copy of its header, so that it expires too; `read` still finds the block damaged.
      */
-    [[nodiscard]] std::vector<TickBlockEntry> findIntact(std::int64_t lastUtcMilliseconds = INT64_MAX) const {
+    [[nodiscard]] std::vector<TickBlockEntry> findDated() const {
         std::vector<TickBlockEntry> found;
         if (!data_) return found;
-        Statement entries(db_, "SELECT id," TICK_BLOCK_HEADER_COLUMNS " FROM tick_blocks "
-            "INDEXED BY tick_blocks_header WHERE first_utc_ms<=?1 ORDER BY first_utc_ms");
-        entries.bind(1, lastUtcMilliseconds);
+        Statement copies(db_, "SELECT " TICK_BLOCK_HEADER_COLUMNS " FROM tick_block_header_copies WHERE id=?1");
+        Statement entries = scanHeaders();
         while (entries.stepRow()) {
-            const TickBlockEntry entry = readEntry(entries);
-            if (isIntact(entry.header)) found.push_back(entry);
+            TickBlockEntry entry = readEntry(entries);
+            if (!isIntact(entry.header)) {
+                copies.reset();
+                copies.bind(1, entry.id);
+                if (!copies.stepRow()) continue;
+                entry.header = readTickBlockHeader(copies, 0);
+                if (!isIntact(entry.header)) continue;
+            }
+            found.push_back(entry);
         }
+        std::ranges::stable_sort(found, {}, [](const TickBlockEntry& entry) { return entry.header.firstUtcMilliseconds; });
         return found;
     }
 
@@ -847,8 +846,9 @@ public:
         encoded.data.assign(data, data + sqlite3_column_bytes(data_->get(), DATA));
         return decodeTickBlock(encoded);
     }
+
     /** As `read`, or nothing when the block is unreadable. Has at least one tick, as every saved block does. */
-    [[nodiscard]] std::optional<TickBlock> readIfIntact(const TickBlockEntry& entry) {
+    [[nodiscard]] std::optional<TickBlock> readIfReadable(const TickBlockEntry& entry) {
         try {
             TickBlock block = read(entry);
             return block.ticks.empty() ? std::nullopt : std::optional(std::move(block));
@@ -858,6 +858,11 @@ public:
     }
 
 private:
+    /** The index entries of the blocks that `filter` selects, in order of their first tick, for `readEntry`. */
+    [[nodiscard]] Statement scanHeaders(const std::string& filter = "") const {
+        return Statement(db_, ("SELECT id," TICK_BLOCK_HEADER_COLUMNS " FROM tick_blocks INDEXED BY tick_blocks_header" +
+            filter + " ORDER BY first_utc_ms").c_str());
+    }
     [[nodiscard]] static TickBlockEntry readEntry(const Statement& entries) {
         return {sqlite3_column_int64(entries.get(), 0), readTickBlockHeader(entries, 1)};
     }
@@ -1135,17 +1140,44 @@ private:
     return block;
 }
 
-/** Save `encoded` as a new block, or as block `id`, which must not exist. */
-void insertTickBlock(sqlite3* db, const EncodedTickBlock& encoded, std::optional<std::int64_t> id = std::nullopt) {
+/** Create the tables of packed history that do not exist yet. */
+void createTickBlockTables(sqlite3* db) {
+    execute(db, "CREATE TABLE IF NOT EXISTS tick_blocks ("
+        "id INTEGER PRIMARY KEY, first_utc_ms INTEGER NOT NULL, tick_count INTEGER NOT NULL,"
+        "format_version INTEGER NOT NULL, data_checksum INTEGER NOT NULL, header_checksum INTEGER NOT NULL,"
+        "data BLOB NOT NULL);"
+        // Holds whole headers, so a read can check every block's without touching the table.
+        "CREATE INDEX IF NOT EXISTS tick_blocks_header ON tick_blocks(" TICK_BLOCK_HEADER_COLUMNS ");"
+        // Says when a block whose own header is damaged expires. Nothing else does: after the clock moved
+        // backwards, a block packed later can hold earlier ticks. Reads of ticks do not use it.
+        "CREATE TABLE IF NOT EXISTS tick_block_header_copies ("
+        "id INTEGER PRIMARY KEY, first_utc_ms INTEGER NOT NULL, tick_count INTEGER NOT NULL,"
+        "format_version INTEGER NOT NULL, data_checksum INTEGER NOT NULL, header_checksum INTEGER NOT NULL);"
+        // The packed ticks that have anomalies, so that finding these never needs unpacking.
+        "CREATE TABLE IF NOT EXISTS packed_anomaly_ticks (tick_id INTEGER PRIMARY KEY, block_id INTEGER NOT NULL);");
+}
+
+/** Save `encoded` as a new block, or as block `id`, which must not exist. Returns its id. */
+std::int64_t insertTickBlock(sqlite3* db, const EncodedTickBlock& encoded, std::optional<std::int64_t> id = std::nullopt) {
+    const auto bindHeader = [&encoded](Statement& insert) {
+        insert.bind(1, encoded.header.firstUtcMilliseconds);
+        insert.bind(2, encoded.header.tickCount);
+        insert.bind(3, encoded.header.formatVersion);
+        insert.bind(4, encoded.header.dataChecksum);
+        insert.bind(5, encoded.header.headerChecksum);
+    };
     Statement insert(db, "INSERT INTO tick_blocks(" TICK_BLOCK_HEADER_COLUMNS ",data,id) VALUES(?1,?2,?3,?4,?5,?6,?7)");
-    insert.bind(1, encoded.header.firstUtcMilliseconds);
-    insert.bind(2, encoded.header.tickCount);
-    insert.bind(3, encoded.header.formatVersion);
-    insert.bind(4, encoded.header.dataChecksum);
-    insert.bind(5, encoded.header.headerChecksum);
+    bindHeader(insert);
     insert.bind(6, std::span(encoded.data));
     if (id) insert.bind(7, *id);
     insert.stepDone();
+    const std::int64_t blockId = id.value_or(sqlite3_last_insert_rowid(db));
+    Statement copy(db, "INSERT OR REPLACE INTO tick_block_header_copies(" TICK_BLOCK_HEADER_COLUMNS ",id) "
+        "VALUES(?1,?2,?3,?4,?5,?6)");
+    bindHeader(copy);
+    copy.bind(6, blockId);
+    copy.stepDone();
+    return blockId;
 }
 
 [[nodiscard]] TickPosition positionOf(const PackedTick& tick) { return {tick.utcMilliseconds, tick.id}; }
@@ -1173,41 +1205,50 @@ void removeTicksThrough(TickBlock& block, TickPosition last) {
     block.groupNames = std::move(names);
 }
 
-std::optional<TickPosition> findLastOfOldest(sqlite3* db, std::int64_t count) {
-    std::vector<TickPosition> positions;
-    /** The latest tick seen that can be read. */
+/** The latest tick that can be read, packed or not, or nothing when there is none. */
+[[nodiscard]] std::optional<TickPosition> findLatestReadable(sqlite3* db) {
     std::optional<TickPosition> latest;
-    {
-        Statement rows(db, "SELECT utc_ms,id FROM ticks ORDER BY utc_ms,id LIMIT ?1");
-        rows.bind(1, count + 1);
-        while (rows.stepRow()) {
-            positions.emplace_back(sqlite3_column_int64(rows.get(), 0), sqlite3_column_int64(rows.get(), 1));
+    Statement row(db, "SELECT utc_ms,id FROM ticks ORDER BY utc_ms DESC,id DESC LIMIT 1");
+    if (row.stepRow()) latest = {sqlite3_column_int64(row.get(), 0), sqlite3_column_int64(row.get(), 1)};
+    TickBlockReader blocks(db);
+    // Blocks can overlap, so the one that starts last need not hold the latest tick.
+    for (const TickBlockEntry& entry : blocks.findDated() | std::views::reverse) {
+        if (latest && lastPossiblePosition(entry.header) <= *latest) break;
+        if (const auto block = blocks.readIfReadable(entry)) {
+            latest = std::max(latest, std::optional(positionOf(block->ticks.back())));
         }
     }
-    if (!positions.empty()) latest = positions.back();
+    return latest;
+}
+
+std::optional<TickPosition> findLastOfOldest(sqlite3* db, std::int64_t count) {
+    const auto wanted = static_cast<std::size_t>(count);
+    std::vector<TickPosition> positions;
+    Statement rows(db, "SELECT utc_ms,id FROM ticks ORDER BY utc_ms,id LIMIT ?1");
+    rows.bind(1, count);
+    while (rows.stepRow()) {
+        positions.emplace_back(sqlite3_column_int64(rows.get(), 0), sqlite3_column_int64(rows.get(), 1));
+    }
+    std::ranges::sort(positions);
     TickBlockReader blocks(db);
-    for (const TickBlockEntry& entry : blocks.findIntact()) {
-        if (std::cmp_greater_equal(positions.size(), count)) {
-            std::ranges::sort(positions);
-            const TickPosition last = positions[static_cast<std::size_t>(count - 1)];
-            // Blocks come in order of time, so no other holds one of the oldest. The latest tick stays:
-            // one that can be read was seen after `last`, or none through `last` can be read.
-            if (entry.header.firstUtcMilliseconds > last.first && (!latest || *latest > last)) return last;
-        }
-        if (const std::optional<TickBlock> block = blocks.readIfIntact(entry)) {
+    const std::vector<TickBlockEntry> entries = blocks.findDated();
+    for (const TickBlockEntry& entry : entries) {
+        // Blocks come in order of time, so no other holds one of the oldest.
+        if (positions.size() >= wanted && entry.header.firstUtcMilliseconds > positions[wanted - 1].first) break;
+        if (const std::optional<TickBlock> block = blocks.readIfReadable(entry)) {
             for (const PackedTick& tick : block->ticks) positions.push_back(positionOf(tick));
-            latest = std::max(latest, std::optional(positionOf(block->ticks.back())));
         } else {
             positions.insert(positions.end(), static_cast<std::size_t>(std::clamp<std::int64_t>(entry.header.tickCount, 1, count)),
                 lastPossiblePosition(entry.header));
         }
+        std::ranges::sort(positions);
     }
     if (positions.empty()) return std::nullopt;
-    std::ranges::sort(positions);
-    const auto kept = std::ranges::lower_bound(positions, latest.value_or(positions.back()));
-    const std::int64_t deleted = std::min<std::int64_t>(count, kept - positions.begin());
-    if (deleted == 0) return std::nullopt;
-    return positions[static_cast<std::size_t>(deleted - 1)];
+    // The latest tick stays. When none can be read, that is the last block.
+    const TickPosition kept = findLatestReadable(db).value_or(
+        entries.empty() ? positions.back() : lastPossiblePosition(entries.back().header));
+    const std::size_t deleted = std::min<std::size_t>(wanted, std::ranges::lower_bound(positions, kept) - positions.begin());
+    return deleted == 0 ? std::nullopt : std::optional(positions[deleted - 1]);
 }
 
 /** The time `sql` answers, or nothing when it answers NULL. */
@@ -1218,7 +1259,7 @@ std::optional<TickPosition> findLastOfOldest(sqlite3* db, std::int64_t count) {
 
 std::optional<std::int64_t> findFirstTickTime(sqlite3* db) {
     std::optional<std::int64_t> first = readTime(db, "SELECT min(utc_ms) FROM ticks");
-    const std::vector<TickBlockEntry> blocks = TickBlockReader(db).findIntact();
+    const std::vector<TickBlockEntry> blocks = TickBlockReader(db).findDated();
     if (!blocks.empty()) {
         const std::int64_t firstPacked = blocks.front().header.firstUtcMilliseconds;
         first = std::min(first.value_or(firstPacked), firstPacked);
@@ -1227,16 +1268,11 @@ std::optional<std::int64_t> findFirstTickTime(sqlite3* db) {
 }
 
 std::optional<std::int64_t> findLastTickTime(sqlite3* db) {
-    std::optional<std::int64_t> last = readTime(db, "SELECT max(utc_ms) FROM ticks");
-    TickBlockReader blocks(db);
-    std::vector<TickBlockEntry> entries = blocks.findIntact();
-    // Blocks can overlap, so the one that starts last need not hold the latest tick.
-    while (!entries.empty() && (!last || lastPossiblePosition(entries.back().header).first > *last)) {
-        const std::optional<TickBlock> block = blocks.readIfIntact(entries.back());
-        const std::int64_t packed = block ? block->ticks.back().utcMilliseconds : entries.back().header.firstUtcMilliseconds;
-        last = std::max(last.value_or(packed), packed);
-        entries.pop_back();
-    }
+    const std::optional<TickPosition> latest = findLatestReadable(db);
+    std::optional<std::int64_t> last = latest ? std::optional(latest->first) : std::nullopt;
+    // Every block holds a tick saved when it starts, whether it can be read or not.
+    const std::vector<TickBlockEntry> blocks = TickBlockReader(db).findDated();
+    if (!blocks.empty()) last = std::max(last, std::optional(blocks.back().header.firstUtcMilliseconds));
     return last;
 }
 
@@ -1262,6 +1298,20 @@ private:
     std::int64_t pages_;
 };
 
+/**
+ * Rebuild the block index when it describes block `id` differently from the table, as after damage to
+ * either: SQLite refuses to delete such a block, and then nothing older could ever be deleted again.
+ */
+void repairIndexOf(sqlite3* db, std::int64_t id) {
+    Statement same(db, "SELECT 1 FROM tick_blocks t NOT INDEXED JOIN tick_blocks i INDEXED BY tick_blocks_header "
+        "ON i.id=t.id AND (i.first_utc_ms,i.tick_count,i.format_version,i.data_checksum,i.header_checksum)="
+        "(t.first_utc_ms,t.tick_count,t.format_version,t.data_checksum,t.header_checksum) WHERE t.id=?1");
+    same.bind(1, id);
+    if (same.stepRow()) return;
+    same.reset();
+    execute(db, "REINDEX tick_blocks_header");
+}
+
 void deleteTicksThrough(sqlite3* db, TickPosition last) {
     // An anomaly outlives its tick's row, so it is deleted by its tick's id; its captured process
     // groups follow it by foreign key.
@@ -1272,26 +1322,39 @@ void deleteTicksThrough(sqlite3* db, TickPosition last) {
         remove.bind(2, last.second);
         remove.stepDone();
     }
+    const auto deleteWhere = [db](const char* tableAndFilter, std::int64_t id) {
+        Statement remove(db, (std::string("DELETE FROM ") + tableAndFilter).c_str());
+        remove.bind(1, id);
+        remove.stepDone();
+    };
     /** What is left of the blocks that hold later ticks too, with their ids. */
     std::vector<std::pair<std::int64_t, EncodedTickBlock>> rests;
     TickBlockReader blocks(db);
-    for (const TickBlockEntry& entry : blocks.findIntact(last.first)) {
-        std::optional<TickBlock> block = blocks.readIfIntact(entry);
-        if (block ? positionOf(block->ticks.front()) > last : lastPossiblePosition(entry.header) > last) continue;
+    for (const TickBlockEntry& entry : blocks.findDated()) {
+        if (entry.header.firstUtcMilliseconds > last.first) break;
+        /** The block when it also holds later ticks; otherwise all of it goes. */
+        std::optional<TickBlock> block;
+        // Only a block that can hold later ticks needs unpacking.
+        if (lastPossiblePosition(entry.header) > last) {
+            block = blocks.readIfReadable(entry);
+            if (!block || positionOf(block->ticks.front()) > last) continue;
+            if (positionOf(block->ticks.back()) <= last) block.reset();
+        }
         if (block) {
-            Statement removeAnomalies(db, "DELETE FROM anomalies WHERE tick_id=?1");
             for (const PackedTick& tick : block->ticks) {
                 if (positionOf(tick) > last) break;
-                removeAnomalies.bind(1, tick.id);
-                removeAnomalies.stepDone();
-                removeAnomalies.reset();
+                deleteWhere("anomalies WHERE tick_id=?1", tick.id);
+                deleteWhere("packed_anomaly_ticks WHERE tick_id=?1", tick.id);
             }
             removeTicksThrough(*block, last);
+            rests.emplace_back(entry.id, encodeTickBlock(*block));
+        } else {
+            deleteWhere("anomalies WHERE tick_id IN (SELECT tick_id FROM packed_anomaly_ticks WHERE block_id=?1)", entry.id);
+            deleteWhere("packed_anomaly_ticks WHERE block_id=?1", entry.id);
         }
-        Statement remove(db, "DELETE FROM tick_blocks WHERE id=?1");
-        remove.bind(1, entry.id);
-        remove.stepDone();
-        if (block && !block->ticks.empty()) rests.emplace_back(entry.id, encodeTickBlock(*block));
+        repairIndexOf(db, entry.id);
+        deleteWhere("tick_block_header_copies WHERE id=?1", entry.id);
+        deleteWhere("tick_blocks WHERE id=?1", entry.id);
     }
     if (rests.empty()) return;
     // Saved last, into the space just freed. Updating the blocks instead would need space for both.
@@ -1300,29 +1363,14 @@ void deleteTicksThrough(sqlite3* db, TickPosition last) {
 }
 
 void deleteTicklessAnomaliesBefore(sqlite3* db, std::int64_t cutoffUtcMilliseconds) {
-    std::unordered_set<std::int64_t> tickIds;
-    {
-        Statement rowless(db, "SELECT DISTINCT tick_id FROM anomalies WHERE observed_utc_ms<?1 "
-            "AND NOT EXISTS (SELECT 1 FROM ticks t WHERE t.id=anomalies.tick_id)");
-        rowless.bind(1, cutoffUtcMilliseconds);
-        while (rowless.stepRow()) tickIds.insert(sqlite3_column_int64(rowless.get(), 0));
+    std::string sql = "DELETE FROM anomalies WHERE observed_utc_ms<?1 "
+        "AND NOT EXISTS (SELECT 1 FROM ticks t WHERE t.id=anomalies.tick_id)";
+    if (hasTable(db, "packed_anomaly_ticks")) {
+        sql += " AND NOT EXISTS (SELECT 1 FROM packed_anomaly_ticks p WHERE p.tick_id=anomalies.tick_id)";
     }
-    // An anomaly is observed about when its tick is saved, so the first blocks left usually hold the
-    // tick of any that is not tickless, and no others are unpacked.
-    TickBlockReader blocks(db);
-    for (const TickBlockEntry& entry : blocks.findIntact()) {
-        if (tickIds.empty()) return;
-        const std::optional<TickBlock> block = blocks.readIfIntact(entry);
-        if (!block) continue;
-        for (const PackedTick& tick : block->ticks) tickIds.erase(tick.id);
-    }
-    Statement remove(db, "DELETE FROM anomalies WHERE tick_id=?1 AND observed_utc_ms<?2");
-    for (const std::int64_t tickId : tickIds) {
-        remove.bind(1, tickId);
-        remove.bind(2, cutoffUtcMilliseconds);
-        remove.stepDone();
-        remove.reset();
-    }
+    Statement remove(db, sql.c_str());
+    remove.bind(1, cutoffUtcMilliseconds);
+    remove.stepDone();
 }
 
 /**
@@ -1436,13 +1484,16 @@ std::int64_t SQLiteStore::packOldestTicks(Clock::time_point before) {
             remove.reset();
         }
         // Created when first needed: a database without blocks gains no pages it may have no room for.
-        execute(db_, "CREATE TABLE IF NOT EXISTS tick_blocks ("
-            "id INTEGER PRIMARY KEY, first_utc_ms INTEGER NOT NULL, tick_count INTEGER NOT NULL,"
-            "format_version INTEGER NOT NULL, data_checksum INTEGER NOT NULL, header_checksum INTEGER NOT NULL,"
-            "data BLOB NOT NULL);"
-            // Holds whole headers, so a read can check every block's without touching the table.
-            "CREATE INDEX IF NOT EXISTS tick_blocks_header ON tick_blocks(" TICK_BLOCK_HEADER_COLUMNS ");");
-        insertTickBlock(db_, encoded);
+        createTickBlockTables(db_);
+        const std::int64_t blockId = insertTickBlock(db_, encoded);
+        Statement note(db_, "INSERT INTO packed_anomaly_ticks(tick_id,block_id) "
+            "SELECT DISTINCT tick_id,?2 FROM anomalies WHERE tick_id=?1");
+        for (const PackedTick& tick : block.ticks) {
+            note.bind(1, tick.id);
+            note.bind(2, blockId);
+            note.stepDone();
+            note.reset();
+        }
         packed = encoded.header.tickCount;
     });
     return packed;

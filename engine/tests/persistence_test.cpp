@@ -542,7 +542,7 @@ TEST(SQLiteStore, GapsBeforeRetentionDisappearWithTheirTicksAndRecordedSinceAdva
         // A day's retention, applied a day after 7s: ticks before 7s expire.
         sentinel::storage::RetentionManager retention(store, std::chrono::days(1));
         retention.apply(at(7) + std::chrono::days(1));
-        EXPECT_EQ(store.countTicks(), 1);
+        EXPECT_EQ(countRows(database, "ticks"), 1);
     }
     const sentinel::storage::SQLiteReader reader(database);
     EXPECT_EQ(reader.gapsRecordedSince(), at(7));
@@ -567,7 +567,7 @@ TEST(SQLiteStore, RetentionThatRemovesEveryTickRemovesItsGapsAndTheNextGapStarts
         // A day's retention, applied a day after 8s: every tick expires.
         sentinel::storage::RetentionManager retention(store, std::chrono::days(1));
         retention.apply(at(8) + std::chrono::days(1));
-        ASSERT_EQ(store.countTicks(), 0);
+        ASSERT_EQ(countRows(database, "ticks"), 0);
         store.recordOwnerStart(at(20));
     }
     const sentinel::storage::SQLiteReader reader(database);
@@ -594,7 +594,7 @@ TEST(SQLiteStore, GapsRemovedByTheSizeCapGoWithTheirTicksAndRecordedSinceAdvance
             if (second % 10 == 0) gap = MonitoringGap{at(second - 5), at(second), GapCause::Recovery};
             store.writeTick(at(second), system(second), selectedProcessGroups(second), {}, gap);
         }
-        ASSERT_LT(store.countTicks(), 400);
+        ASSERT_LT(countRows(database, "ticks"), 400);
     }
     const sentinel::storage::SQLiteReader reader(database);
     const auto oldest = reader.readTicks(at(0), at(500), INT64_MIN, 0, 1);
@@ -649,7 +649,7 @@ TEST(SQLiteStore, ReportsRollbackAndReconcilesFailureAfterCommit) {
         if (stage == sentinel::storage::WriteStage::Maintenance) EXPECT_FALSE(result.maintenanceError.empty());
     }
     sentinel::storage::SQLiteStore reopened(database);
-    EXPECT_EQ(reopened.countTicks(), 1);
+    EXPECT_EQ(countRows(database, "ticks"), 1);
     EXPECT_EQ(reopened.saveTick("tick", at(12), system(12), std::nullopt, {event(12, 10)}).outcome,
         sentinel::storage::CommitOutcome::Committed);
     EXPECT_EQ(reopened.readTicks(at(10), at(14)).front().anomalies.size(), 1u);
@@ -1098,7 +1098,7 @@ TEST(SQLiteStore, RetentionDeletesAnomaliesWithTheirTicksAndLeavesNoOrphans) {
     ASSERT_EQ(allAnomalies(database).size(), 4u);
 
     store.pruneBefore(at(30));
-    EXPECT_EQ(store.countTicks(), 1);
+    EXPECT_EQ(countRows(database, "ticks"), 1);
     const nlohmann::json kept = allAnomalies(database);
     ASSERT_EQ(kept.size(), 1u);
     EXPECT_EQ(kept[0]["observed"], 29000);
@@ -1115,7 +1115,7 @@ TEST(SQLiteStore, SizeCapDeletesAnomaliesWithTheirTicksAndLeavesNoOrphans) {
     for (int second = 1; second <= 400; ++second) {
         store.writeTick(at(second), system(second), selectedProcessGroups(second), {attributedEvent(second, second)});
     }
-    const std::int64_t ticks = store.countTicks();
+    const std::int64_t ticks = countRows(database, "ticks");
     ASSERT_LT(ticks, 400);
     // One anomaly was saved per tick, so as many are left, and they are the newest.
     const nlohmann::json kept = allAnomalies(database);
@@ -1142,7 +1142,7 @@ TEST(SQLiteStore, AnomaliesThatOutlivedTheirTicksRowSurviveTheSizeCapAndExpireBy
     for (int second = 101; second <= 500; ++second) {
         store.writeTick(at(second), system(second), selectedProcessGroups(second), {});
     }
-    ASSERT_LT(store.countTicks(), 400);
+    ASSERT_LT(countRows(database, "ticks"), 400);
     EXPECT_EQ(allAnomalies(database), saved);
 
     store.pruneBefore(at(20));
@@ -1337,7 +1337,7 @@ TEST(SQLiteStore, PrunesCompleteOldTicksAndRespectsHalfOpenQueries) {
     store.writeTick(at(1), system(1), selectedProcessGroups(1), {event(1, 1)});
     store.writeTick(at(2), system(2), selectedProcessGroups(2), {});
     store.pruneBefore(at(2));
-    EXPECT_EQ(store.countTicks(), 1);
+    EXPECT_EQ(countRows(directory.path / "sentinel.db", "ticks"), 1);
     EXPECT_TRUE(store.readTicks(at(1), at(2)).empty());
     const auto remaining = store.readTicks(at(2), at(3));
     ASSERT_EQ(remaining.size(), 1u);
@@ -1352,7 +1352,7 @@ TEST(SQLiteStore, AppliesThirtyDayRetention) {
     store.writeTick(now - 30 * 24h, system(2), std::nullopt, {});
     sentinel::storage::RetentionManager retention(store, std::chrono::days(30));
     retention.apply(now);
-    EXPECT_EQ(store.countTicks(), 1);
+    EXPECT_EQ(countRows(directory.path / "sentinel.db", "ticks"), 1);
 }
 
 TEST(SQLiteStore, UsesConfiguredRetention) {
@@ -1363,7 +1363,7 @@ TEST(SQLiteStore, UsesConfiguredRetention) {
     store.writeTick(now - 7 * 24h, system(2), std::nullopt, {});
     sentinel::storage::RetentionManager retention(store, std::chrono::days(7));
     retention.apply(now);
-    EXPECT_EQ(store.countTicks(), 1);
+    EXPECT_EQ(countRows(directory.path / "sentinel.db", "ticks"), 1);
 }
 
 TEST(SQLiteStore, SizeCapKeepsNewestAndRejectsOversizedTick) {
@@ -1373,7 +1373,7 @@ TEST(SQLiteStore, SizeCapKeepsNewestAndRejectsOversizedTick) {
         store.writeTick(at(second), system(second), selectedProcessGroups(second), {});
     }
     EXPECT_LE(std::filesystem::file_size(directory.path / "sentinel.db"), 128u * 1024u);
-    EXPECT_LT(store.countTicks(), 400);
+    EXPECT_LT(countRows(directory.path / "sentinel.db", "ticks"), 400);
     const auto latest = store.readTicks(at(400), at(401));
     ASSERT_EQ(latest.size(), 1u);
     auto huge = selectedProcessGroups(401);
@@ -1969,16 +1969,93 @@ TEST(PackedHistoryDeletion, RetentionDeletesAnUnreadableBlockOnceAllItsTicksMust
     EXPECT_EQ(allTicks(database), nlohmann::json(std::vector<nlohmann::json>(saved.begin() + 300, saved.end())));
     // The anomalies of its ticks went by the time they were observed.
     EXPECT_EQ(allAnomalies(database, 1290).size(), 0u);
+}
 
-    // Without a readable description, nobody can tell even whether a block is old.
-    executeSql(database, "UPDATE tick_blocks SET first_utc_ms=1 WHERE id=2");
-    store.pruneBefore(at(1650));
-    EXPECT_EQ(countRows(database, "tick_blocks"), 2);
+TEST(PackedHistoryDeletion, RetentionDeletesABlockWhoseDescriptionIsDamagedOnceAllItsTicksMustHaveExpired) {
+    for (const std::string damage : {"first_utc_ms=1", "first_utc_ms=9000000", "tick_count=2", "header_checksum=0"}) {
+        SCOPED_TRACE(damage);
+        TemporaryDirectory directory;
+        const auto database = directory.path / "sentinel.db";
+        sentinel::storage::SQLiteStore store(database);
+        store.writeTick(at(5000), system(5000), std::nullopt, {event(5000, 5000)});
+        ASSERT_EQ(store.packOldestTicks(at(10'000)), 1);
+        // The clock moved back, so a block packed later holds earlier ticks.
+        store.writeTick(at(1000), system(1000), std::nullopt, {event(1000, 1000)});
+        ASSERT_EQ(store.packOldestTicks(at(10'000)), 1);
+        store.writeTick(at(6000), system(6000), std::nullopt, {event(6000, 6000)});
+        executeSql(database, ("UPDATE tick_blocks SET " + damage + " WHERE id=1").c_str());
+        store.pruneBefore(atMilliseconds(5'299'999));
+        EXPECT_EQ(countRows(database, "tick_blocks WHERE id=2"), 0);
+        EXPECT_EQ(countRows(database, "tick_blocks WHERE id=1"), 1);
+        EXPECT_EQ(allAnomalies(database, 10'000).size(), 2u);
+        expectRefusedAs("damaged", [&] { static_cast<void>(store.readTicks(at(6000), at(6001))); });
+        store.pruneBefore(atMilliseconds(5'300'000));
+        EXPECT_EQ(countRows(database, "tick_blocks"), 0);
+        EXPECT_EQ(store.readTicks(at(0), at(10'000)).size(), 1u);
+        EXPECT_EQ(allAnomalies(database, 10'000).size(), 1u);
+    }
+}
+
+TEST(PackedHistoryDeletion, ABlockWhoseAgeIsNowhereIntactIsKept) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    saveVariedTicks(store, 1000, 1020);
+    packEverything(store, database);
+    executeSql(database, "UPDATE tick_blocks SET first_utc_ms=1; UPDATE tick_block_header_copies SET first_utc_ms=1");
+    store.pruneBefore(at(900'000));
+    EXPECT_EQ(countRows(database, "tick_blocks"), 1);
+}
+
+TEST(PackedHistoryDeletion, RetentionDeletesBlocksThatTheIndexAndTheTableDescribeDifferently) {
+    for (const bool isIndexDamaged : {false, true}) {
+        SCOPED_TRACE(isIndexDamaged);
+        TemporaryDirectory directory;
+        const auto database = directory.path / "sentinel.db";
+        {
+            sentinel::storage::SQLiteStore store(database);
+            saveVariedTicks(store, 1000, 1700);
+            packEverything(store, database);
+        }
+        executeSql(database, "CREATE TABLE intact AS SELECT * FROM tick_blocks");
+        const char* const damage = "UPDATE tick_blocks SET first_utc_ms=5000000 WHERE id=1";
+        if (isIndexDamaged) executeSql(database, damage);
+        // Hidden from SQLite, the index is not kept up with the table.
+        executeSql(database, "CREATE TABLE hidden AS SELECT * FROM sqlite_master WHERE name='tick_blocks_header';"
+            "PRAGMA writable_schema=ON; DELETE FROM sqlite_master WHERE name='tick_blocks_header'");
+        executeSql(database, isIndexDamaged
+            ? "UPDATE tick_blocks SET first_utc_ms=(SELECT first_utc_ms FROM intact WHERE id=1) WHERE id=1" : damage);
+        executeSql(database, "PRAGMA writable_schema=ON; INSERT INTO sqlite_master SELECT * FROM hidden");
+        sentinel::storage::SQLiteStore store(database);
+        store.pruneBefore(at(1650));
+        EXPECT_EQ(store.readTicks(at(0), at(10'000)).size(), 50u);
+        EXPECT_EQ(readInteger(database, "SELECT count(*) FROM pragma_integrity_check WHERE integrity_check<>'ok'"), 0);
+    }
+}
+
+TEST(PackedHistoryDeletion, RetentionTellsWhichAnomaliesHaveAPackedTickWithoutUnpackingIt) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    // Every anomaly was observed long before its tick's time, and the clock moved back between two of them.
+    for (const int second : {3000, 9000, 6000, 7000}) {
+        store.writeTick(at(second), system(second), std::nullopt, {event(second / 10, second / 10)});
+    }
+    executeSql(database, "DELETE FROM ticks WHERE utc_ms=7000000");
+    packEverything(store, database);
+    ASSERT_EQ(countRows(database, "tick_blocks"), 3);
+    // Now unpacking can tell nothing.
+    executeSql(database, "UPDATE tick_blocks SET data=x'00'");
+    store.pruneBefore(at(2000));
+    std::vector<std::int64_t> observed;
+    for (const auto& anomaly : allAnomalies(database)) observed.push_back(anomaly.at("observed"));
+    EXPECT_EQ(observed, (std::vector<std::int64_t>{300'000, 600'000, 900'000}));
 }
 
 TEST(PackedHistoryDeletion, TheSizeCapDeletesUnreadableBlocksInTheirTurn) {
-    for (const std::string damaged : {"id<=3", "id>0"}) {
-        SCOPED_TRACE(damaged);
+    for (const std::string damage : {"data=randomblob(length(data)) WHERE id<=3", "data=randomblob(length(data))",
+            "first_utc_ms=1 WHERE id<=3", "first_utc_ms=9000000"}) {
+        SCOPED_TRACE(damage);
         TemporaryDirectory directory;
         const auto database = directory.path / "sentinel.db";
         {
@@ -1986,7 +2063,7 @@ TEST(PackedHistoryDeletion, TheSizeCapDeletesUnreadableBlocksInTheirTurn) {
             saveNoisyTicks(store, 1000, 2500);
             packEverything(store, database);
         }
-        executeSql(database, ("UPDATE tick_blocks SET data=randomblob(length(data)) WHERE " + damaged).c_str());
+        executeSql(database, ("UPDATE tick_blocks SET " + damage).c_str());
         { const sentinel::storage::SQLiteStore trimmed(database); }
         sentinel::storage::SQLiteStore store(database, std::filesystem::file_size(database));
         // Too large for the space that is left.

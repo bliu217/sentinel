@@ -286,15 +286,16 @@ public:
      * whose tick is already gone, and the gaps that ended by then; a gap spanning the cutoff keeps only its
      * part from the cutoff on. Gaps are then recorded since no earlier than `cutoff`. A block that spans the
      * cutoff is packed again without the deleted ticks, which can take the database slightly past its cap
-     * until `enforceCap`. A block that cannot be read is deleted once every tick it could hold is before
-     * `cutoff`, or never when its description is damaged, since its age is then unknown.
+     * until `enforceCap`. A block that cannot be read is deleted with its anomalies once every tick it
+     * could hold is before `cutoff`. That is known even when its description is damaged, from a separate
+     * copy of that; only when the copy is damaged too is the block never deleted.
      */
     void pruneBefore(std::chrono::system_clock::time_point cutoff);
     /**
      * Delete the oldest ticks, packed or not, with their anomalies, and the gaps before the oldest one
      * kept, until the database fits its cap. Throws when it does not fit even with only the latest tick.
-     * Blocks that cannot be read go in their turn. Anomalies whose tick is already gone, or was in such a
-     * block, are left to retention.
+     * Blocks that cannot be read go in their turn, as `pruneBefore` describes. Anomalies whose tick is
+     * already gone are left to retention.
      */
     void enforceCap();
     /**
@@ -312,8 +313,6 @@ public:
         std::int64_t afterUtcMilliseconds = INT64_MIN,
         std::int64_t afterId = 0,
         std::int64_t limit = 256) const;
-    /** How many ticks are not packed. */
-    [[nodiscard]] std::int64_t countTicks() const;
     [[nodiscard]] const std::string& storeId() const noexcept { return storeId_; }
     /** Report how this owner connection journals and syncs its writes. */
     [[nodiscard]] JournalSettings journalSettings() const;
