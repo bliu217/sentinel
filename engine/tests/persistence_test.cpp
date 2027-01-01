@@ -9,11 +9,15 @@
 #include <sqlite3.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
+#include <bit>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
+#include <thread>
+#include <tuple>
 
 using namespace std::chrono_literals;
 
@@ -127,15 +131,39 @@ void executeSql(const std::filesystem::path& database, const char* sql) {
     ASSERT_EQ(sqlite3_exec(db.get(), sql, nullptr, nullptr, nullptr), SQLITE_OK) << sqlite3_errmsg(db.get());
 }
 
-[[nodiscard]] std::int64_t countRows(const std::filesystem::path& database, const std::string& tableAndFilter) {
+/** The integer `sql` answers, or -1 when it answers none. */
+[[nodiscard]] std::int64_t readInteger(const std::filesystem::path& database, const std::string& sql) {
     const Connection db = openConnection(database);
     if (!db) return -1;
     sqlite3_stmt* prepared = nullptr;
-    const int result = sqlite3_prepare_v2(
-        db.get(), ("SELECT count(*) FROM " + tableAndFilter).c_str(), -1, &prepared, nullptr);
+    const int result = sqlite3_prepare_v2(db.get(), sql.c_str(), -1, &prepared, nullptr);
     const PreparedStatement query(prepared);
     if (result != SQLITE_OK || sqlite3_step(query.get()) != SQLITE_ROW) return -1;
     return sqlite3_column_int64(query.get(), 0);
+}
+
+[[nodiscard]] std::int64_t countRows(const std::filesystem::path& database, const std::string& tableAndFilter) {
+    return readInteger(database, "SELECT count(*) FROM " + tableAndFilter);
+}
+
+/**
+ * Call `check` with each beginning of a write-ahead `log` that an owner stopped at some instant can
+ * leave: after a whole frame, and halfway through the next.
+ */
+template<class Check>
+void forEachInterruptedLog(const std::string& log, Check check) {
+    // The log is a 32-byte header, then frames of a 24-byte header and a page.
+    const auto byteAt = [&log](std::size_t index) { return static_cast<unsigned char>(log.at(index)); };
+    const std::size_t pageSize = byteAt(8) << 24 | byteAt(9) << 16 | byteAt(10) << 8 | byteAt(11);
+    const std::size_t frameSize = 24 + pageSize;
+    const std::size_t frames = (log.size() - 32) / frameSize;
+    ASSERT_GT(frames, 3u);
+    for (std::size_t frame = 0; frame <= frames; ++frame) {
+        for (const std::size_t torn : {std::size_t{0}, frameSize / 2}) {
+            SCOPED_TRACE(std::to_string(frame) + " frames and " + std::to_string(torn) + " bytes");
+            check(log.substr(0, 32 + frame * frameSize + torn));
+        }
+    }
 }
 
 /** That `open` refuses what it finds as written by a newer Sentinel. */
@@ -239,6 +267,107 @@ void expectConverted(const std::filesystem::path& database) {
     EXPECT_EQ(countRows(database, "anomalies WHERE (id,tick_id) IN (VALUES(5,3),(6,3),(11,4),(12,7))"), 4);
     executeSql(database, "DELETE FROM ticks");
     EXPECT_EQ(allAnomalies(database), releasedAnomalies());
+}
+
+[[nodiscard]] std::chrono::system_clock::time_point atMilliseconds(std::int64_t milliseconds) {
+    return std::chrono::system_clock::time_point{std::chrono::milliseconds(milliseconds)};
+}
+
+/** Process groups as comparable JSON, with CPU as its exact bits. */
+[[nodiscard]] nlohmann::json exactGroups(const std::vector<sentinel::telemetry::ProcessGroup>& groups) {
+    nlohmann::json output = nlohmann::json::array();
+    for (const auto& group : groups) {
+        output.push_back({sentinel::text::toUtf8(group.name),
+            group.cpuUsagePercent ? nlohmann::json(std::bit_cast<std::uint64_t>(*group.cpuUsagePercent)) : nlohmann::json(),
+            group.workingSetBytes, group.privateBytes, group.processCount,
+            group.measuredProcessCount ? nlohmann::json(*group.measuredProcessCount) : nlohmann::json()});
+    }
+    return output;
+}
+
+/** Everything read back of each tick, its anomalies included, as comparable JSON. */
+[[nodiscard]] nlohmann::json exactTicks(const std::vector<sentinel::storage::StoredTick>& ticks) {
+    nlohmann::json output = nlohmann::json::array();
+    for (const auto& tick : ticks) {
+        nlohmann::json record{{"id", tick.id}, {"utc", tick.utcMilliseconds}, {"anomalies", nlohmann::json::array()}};
+        if (tick.system) {
+            record["system"] = {std::bit_cast<std::uint64_t>(tick.system->cpuUsagePercent), tick.system->memoryUsedBytes,
+                tick.system->memoryAvailableBytes, tick.system->utcTimestamp.time_since_epoch().count()};
+        }
+        if (tick.processContext) {
+            record["processes"] = {tick.processContext->time.utc.time_since_epoch().count(),
+                exactGroups(tick.processContext->groups)};
+        }
+        for (const auto& anomaly : tick.anomalies) {
+            nlohmann::json event{anomaly.id, static_cast<int>(anomaly.type), static_cast<int>(anomaly.state),
+                std::bit_cast<std::uint64_t>(anomaly.value), anomaly.occurredUtcMilliseconds,
+                anomaly.observedUtcMilliseconds};
+            if (anomaly.processContext) {
+                event.push_back(anomaly.processContext->sampledAt.utc.time_since_epoch().count());
+                event.push_back(exactGroups(anomaly.processContext->groups));
+            }
+            record["anomalies"].push_back(event);
+        }
+        output.push_back(record);
+    }
+    return output;
+}
+
+/** Every tick of `database`, read one page after another through a read-only connection. */
+[[nodiscard]] nlohmann::json allTicks(const std::filesystem::path& database, std::int64_t pageSize = 256) {
+    const sentinel::storage::SQLiteReader reader(database);
+    nlohmann::json output = nlohmann::json::array();
+    std::int64_t afterUtc = INT64_MIN;
+    std::int64_t afterId = 0;
+    for (;;) {
+        const auto page = reader.readTicks(at(0), at(1'000'000), afterUtc, afterId, pageSize);
+        if (page.empty()) return output;
+        for (const auto& tick : exactTicks(page)) output.push_back(tick);
+        afterUtc = page.back().utcMilliseconds;
+        afterId = page.back().id;
+    }
+}
+
+/**
+ * Save one tick per second in `[first, last)`, with every kind of value a tick can hold or lack.
+ * The tick of second `n` has the identity `owner:n`, and every 50th has anomalies.
+ */
+void saveVariedTicks(sentinel::storage::SQLiteStore& store, int first, int last) {
+    for (int second = first; second < last; ++second) {
+        const auto number = static_cast<std::uint64_t>(second);
+        const auto utc = at(second) + std::chrono::milliseconds(second * 37 % 90);
+        std::optional<sentinel::telemetry::SystemSample> sample;
+        if (second % 7 != 0) {
+            sample = {.cpuUsagePercent = second % 5 == 0 ? 0.0 : 100.0 / (second % 11 + 3),
+                .memoryUsedBytes = 9'000'000'000ULL + number * 7'919 % 100'000 * 4096,
+                .memoryAvailableBytes = second % 13 == 0 ? UINT64_MAX : 8'000'000'000ULL,
+                .utcTimestamp = utc - std::chrono::milliseconds(second % 3)};
+        }
+        std::optional<sentinel::telemetry::ProcessGroupSnapshot> processes;
+        if (second % 11 != 0) {
+            processes.emplace();
+            processes->time.utc = utc + std::chrono::milliseconds(second % 4);
+            // A tick can save process data without any group.
+            if (second % 17 != 0) {
+                processes->groups = {
+                    {.name = L"Cursor", .cpuUsagePercent = 1.0 / 3 * (second % 9), .workingSetBytes = 3'000'000 + number,
+                        .privateBytes = UINT64_MAX - number, .processCount = 12, .measuredProcessCount = 11},
+                    {.name = L"\u8BB0\u4E8B\u672C.exe", .cpuUsagePercent = std::nullopt, .workingSetBytes = 5,
+                        .privateBytes = 0, .processCount = 1, .measuredProcessCount = 0},
+                    {.name = L"\u0421\u043F\u0443\u0442\u043D\u0438\u043A \U0001F680", .cpuUsagePercent = 5e-324,
+                        .workingSetBytes = 1ULL << 40, .privateBytes = 77, .processCount = 3,
+                        .measuredProcessCount = std::nullopt},
+                    {.name = L"", .cpuUsagePercent = 99.99999999999999, .workingSetBytes = 0, .privateBytes = 1,
+                        .processCount = 0, .measuredProcessCount = 0}};
+                std::ranges::rotate(processes->groups, processes->groups.begin() + second % 4);
+                if (second % 6 == 0) processes->groups.pop_back();
+            }
+        }
+        std::vector<sentinel::attribution::AnomalyEvent> anomalies;
+        if (second % 50 == 0) anomalies = {attributedEvent(second, second - 2), event(second, second - 1)};
+        const auto saved = store.saveTick("owner:" + std::to_string(second), utc, sample, processes, anomalies);
+        ASSERT_EQ(saved.outcome, sentinel::storage::CommitOutcome::Committed) << saved.error;
+    }
 }
 
 }  // namespace
@@ -1039,28 +1168,16 @@ TEST(SQLiteStore, ConversionInterruptedAtAnyPointIsFinishedByTheNextStart) {
         ASSERT_EQ(contents(database), original);
         log = contents(directory.path / "sentinel.db-wal");
     }
-    // The log is a 32-byte header, then frames of a 24-byte header and a page. An owner that stops at
-    // any instant leaves some beginning of it.
-    const auto byteAt = [&log](std::size_t index) { return static_cast<unsigned char>(log.at(index)); };
-    const std::size_t pageSize = byteAt(8) << 24 | byteAt(9) << 16 | byteAt(10) << 8 | byteAt(11);
-    const std::size_t frameSize = 24 + pageSize;
-    const std::size_t frames = (log.size() - 32) / frameSize;
-    ASSERT_GT(frames, 3u);
-    for (std::size_t frame = 0; frame <= frames; ++frame) {
-        // Stopped after a whole frame, and halfway through the next.
-        for (const std::size_t torn : {std::size_t{0}, frameSize / 2}) {
-            SCOPED_TRACE(std::to_string(frame) + " frames and " + std::to_string(torn) + " bytes");
-            const auto interrupted = directory.path / "interrupted";
-            std::filesystem::remove_all(interrupted);
-            std::filesystem::create_directories(interrupted);
-            std::ofstream(interrupted / "sentinel.db", std::ios::binary) << original;
-            std::ofstream(interrupted / "sentinel.db-wal", std::ios::binary)
-                << log.substr(0, 32 + frame * frameSize + torn);
-            EXPECT_EQ(allAnomalies(interrupted / "sentinel.db"), releasedAnomalies());
-            { sentinel::storage::SQLiteStore restarted(interrupted / "sentinel.db"); }
-            expectConverted(interrupted / "sentinel.db");
-        }
-    }
+    forEachInterruptedLog(log, [&](const std::string& written) {
+        const auto interrupted = directory.path / "interrupted";
+        std::filesystem::remove_all(interrupted);
+        std::filesystem::create_directories(interrupted);
+        std::ofstream(interrupted / "sentinel.db", std::ios::binary) << original;
+        std::ofstream(interrupted / "sentinel.db-wal", std::ios::binary) << written;
+        EXPECT_EQ(allAnomalies(interrupted / "sentinel.db"), releasedAnomalies());
+        { sentinel::storage::SQLiteStore restarted(interrupted / "sentinel.db"); }
+        expectConverted(interrupted / "sentinel.db");
+    });
 }
 
 TEST(SQLiteReader, ReadsADatabaseNotYetConvertedWithoutChangingIt) {
@@ -1206,6 +1323,248 @@ TEST(SQLiteStore, SizeCapKeepsNewestAndRejectsOversizedTick) {
     EXPECT_TRUE(store.readTicks(at(400), at(401)).size() == 1u);
 }
 
+TEST(TickPacking, PackedTicksReadBackExactly) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    saveVariedTicks(store, 1000, 1400);
+    const nlohmann::json saved = allTicks(database);
+    ASSERT_EQ(saved.size(), 400u);
+
+    EXPECT_EQ(store.packOldestTicks(at(1301)), 300);
+
+    EXPECT_EQ(countRows(database, "ticks"), 100);
+    EXPECT_EQ(allTicks(database), saved);
+    EXPECT_EQ(allTicks(database, 7), saved);
+    EXPECT_EQ(exactTicks(store.readTicks(at(0), at(2000), INT64_MIN, 0, 1000)), saved);
+}
+
+TEST(TickPacking, PacksOnlyWholeRunsThatEndedInTime) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    EXPECT_EQ(store.packOldestTicks(at(100'000)), 0);
+    // Saved at 1000, 1299.999, 1300 and 1700 seconds: the first five minutes hold the first two.
+    for (const std::int64_t milliseconds : {1'000'000, 1'299'999, 1'300'000, 1'700'000}) {
+        store.writeTick(atMilliseconds(milliseconds), std::nullopt, std::nullopt, {});
+    }
+    const nlohmann::json saved = allTicks(database);
+    EXPECT_EQ(store.packOldestTicks(atMilliseconds(1'299'999)), 0);
+    EXPECT_EQ(countRows(database, "ticks"), 4);
+    EXPECT_EQ(store.packOldestTicks(at(1300)), 2);
+    EXPECT_EQ(store.packOldestTicks(at(1599)), 0);
+    EXPECT_EQ(store.packOldestTicks(at(1600)), 1);
+    EXPECT_EQ(store.packOldestTicks(at(2000)), 1);
+    EXPECT_EQ(store.packOldestTicks(at(100'000)), 0);
+    EXPECT_EQ(allTicks(database), saved);
+}
+
+TEST(TickPacking, RetryingASaveWhoseTickWasPackedSavesNothingMore) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    nlohmann::json saved;
+    {
+        sentinel::storage::SQLiteStore store(database);
+        saveVariedTicks(store, 1000, 1020);
+        saved = allTicks(database);
+        ASSERT_EQ(store.packOldestTicks(at(2000)), 20);
+        saveVariedTicks(store, 1000, 1020);
+        EXPECT_EQ(allTicks(database), saved);
+    }
+    sentinel::storage::SQLiteStore reopened(database);
+    saveVariedTicks(reopened, 1000, 1020);
+    EXPECT_EQ(allTicks(database), saved);
+    EXPECT_EQ(countRows(database, "anomalies"), 2);
+    // Another tick of the same moment is not a retry, and no packed id is used again.
+    ASSERT_EQ(reopened.saveTick("other:1", at(1010), std::nullopt, std::nullopt, {}).outcome,
+        sentinel::storage::CommitOutcome::Committed);
+    const auto ticks = reopened.readTicks(at(0), at(2000));
+    ASSERT_EQ(ticks.size(), 21u);
+    EXPECT_EQ(std::ranges::max(ticks, {}, &sentinel::storage::StoredTick::id).id, 21);
+}
+
+TEST(TickPacking, TicksWithPerProcessRowsStayUnpacked) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    for (int second = 12; second < 20; ++second) store.writeTick(at(second), system(second), std::nullopt, {});
+    // As an old version saved them: the first and the fifth tick have per-process rows.
+    executeSql(database,
+        "CREATE TABLE process_samples (tick_id INTEGER NOT NULL REFERENCES ticks(id) ON DELETE CASCADE,"
+        "pid INTEGER NOT NULL, creation_time INTEGER NOT NULL, image_name TEXT NOT NULL,"
+        "cpu_percent REAL, working_set_bytes INTEGER NOT NULL, private_bytes INTEGER NOT NULL);"
+        "CREATE INDEX processes_tick ON process_samples(tick_id);"
+        "UPDATE ticks SET process_utc_ms=utc_ms WHERE id IN (1,5);"
+        "INSERT INTO process_samples VALUES(1,4812,100,'Cursor.exe',20,1000,500),(5,4812,100,'Cursor.exe',18,2000,700);");
+    const nlohmann::json saved = allTicks(database);
+    EXPECT_EQ(store.packOldestTicks(at(1000)), 6);
+    EXPECT_EQ(store.packOldestTicks(at(1000)), 0);
+    EXPECT_EQ(countRows(database, "ticks WHERE id IN (1,5)"), 2);
+    EXPECT_EQ(countRows(database, "process_samples"), 2);
+    EXPECT_EQ(allTicks(database), saved);
+}
+
+TEST(TickPacking, HistorySavedByAnOlderVersionPacksUnchanged) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    createDatabaseWithCascadingAnomalies(database);
+    // Saved before retries were recognised by identity.
+    executeSql(database, "UPDATE ticks SET replay_identity=NULL WHERE id=3");
+    const nlohmann::json saved = allTicks(database);
+    sentinel::storage::SQLiteStore store(database);
+    EXPECT_EQ(store.packOldestTicks(at(1000)), 3);
+    EXPECT_EQ(allTicks(database), saved);
+    EXPECT_EQ(allAnomalies(database), releasedAnomalies());
+    // Id 9 was used by a tick already deleted, so the next one is 10.
+    store.writeTick(at(500), std::nullopt, std::nullopt, {});
+    EXPECT_EQ(store.readTicks(at(500), at(501)).at(0).id, 10);
+}
+
+TEST(TickPacking, TicksStayInOrderWhenTheClockMovedBackwards) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    const auto save = [&store](std::int64_t first, std::int64_t last, std::int64_t step) {
+        for (std::int64_t time = first; time < last; time += step) {
+            store.writeTick(atMilliseconds(time), system(static_cast<int>(time / 1000)), std::nullopt, {});
+        }
+    };
+    save(1'000'000, 1'400'000, 2'000);
+    ASSERT_GT(store.packOldestTicks(at(1300)), 0);
+    // The clock moves back twice, into time that is already packed, and ticks share times.
+    save(1'100'000, 1'500'000, 3'000);
+    ASSERT_GT(store.packOldestTicks(at(1400)), 0);
+    save(1'050'000, 1'450'000, 5'000);
+    std::vector<std::pair<std::int64_t, std::int64_t>> expected;
+    std::int64_t id = 0;
+    for (const auto& [first, last, step] : {std::tuple{1'000'000, 1'400'000, 2'000}, {1'100'000, 1'500'000, 3'000},
+            {1'050'000, 1'450'000, 5'000}}) {
+        for (int time = first; time < last; time += step) expected.emplace_back(time, ++id);
+    }
+    std::ranges::sort(expected);
+    const auto expectInOrder = [&](std::int64_t pageSize) {
+        std::vector<std::pair<std::int64_t, std::int64_t>> read;
+        for (const auto& tick : allTicks(database, pageSize)) read.emplace_back(tick.at("utc"), tick.at("id"));
+        EXPECT_EQ(read, expected);
+    };
+    for (const std::int64_t pageSize : {1, 10, 256, 1000}) expectInOrder(pageSize);
+    while (store.packOldestTicks(at(2000)) != 0) {}
+    ASSERT_EQ(countRows(database, "ticks"), 0);
+    ASSERT_GT(countRows(database, "tick_blocks a JOIN tick_blocks b ON a.id<b.id "
+        "AND abs(a.first_utc_ms-b.first_utc_ms)<100000"), 0);
+    for (const std::int64_t pageSize : {1, 10, 256, 1000}) expectInOrder(pageSize);
+}
+
+TEST(TickPacking, AFailureWhilePackingLeavesEveryTickOnceAndPackingWorksAfterwards) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    saveVariedTicks(store, 1000, 1700);
+    const nlohmann::json saved = allTicks(database);
+    ASSERT_EQ(store.packOldestTicks(at(1301)), 300);
+    for (const char* failure : {
+            "CREATE TRIGGER failure BEFORE DELETE ON ticks WHEN OLD.id=301 BEGIN SELECT RAISE(ABORT,'injected'); END",
+            "CREATE TRIGGER failure BEFORE DELETE ON ticks WHEN OLD.id=450 BEGIN SELECT RAISE(ABORT,'injected'); END",
+            "CREATE TRIGGER failure AFTER DELETE ON ticks WHEN OLD.id=600 BEGIN SELECT RAISE(ROLLBACK,'injected'); END",
+            "CREATE TRIGGER failure BEFORE INSERT ON tick_blocks BEGIN SELECT RAISE(ABORT,'injected'); END",
+            "CREATE TRIGGER failure AFTER INSERT ON tick_blocks BEGIN SELECT RAISE(ABORT,'injected'); END"}) {
+        SCOPED_TRACE(failure);
+        executeSql(database, failure);
+        EXPECT_THROW(static_cast<void>(store.packOldestTicks(at(1700))), sentinel::storage::SQLiteError);
+        EXPECT_EQ(countRows(database, "ticks"), 400);
+        EXPECT_EQ(allTicks(database), saved);
+        executeSql(database, "DROP TRIGGER failure");
+    }
+    EXPECT_EQ(store.packOldestTicks(at(1700)), 300);
+    EXPECT_EQ(allTicks(database), saved);
+}
+
+TEST(TickPacking, PackingInterruptedAtAnyPointLeavesEveryTickOnce) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    {
+        sentinel::storage::SQLiteStore store(database);
+        saveVariedTicks(store, 1000, 1060);
+    }
+    const nlohmann::json saved = allTicks(database);
+    const std::string original = contents(database);
+    std::string log;
+    {
+        sentinel::storage::SQLiteStore packing(database);
+        ASSERT_EQ(packing.packOldestTicks(at(2000)), 60);
+        // Nothing is checkpointed yet, so everything packing wrote is in the log, in order.
+        ASSERT_EQ(contents(database), original);
+        log = contents(directory.path / "sentinel.db-wal");
+    }
+    int unpacked = 0;
+    int packed = 0;
+    forEachInterruptedLog(log, [&](const std::string& written) {
+        const auto interrupted = directory.path / "interrupted";
+        std::filesystem::remove_all(interrupted);
+        std::filesystem::create_directories(interrupted);
+        std::ofstream(interrupted / "sentinel.db", std::ios::binary) << original;
+        std::ofstream(interrupted / "sentinel.db-wal", std::ios::binary) << written;
+        EXPECT_EQ(allTicks(interrupted / "sentinel.db"), saved);
+        const std::int64_t rows = countRows(interrupted / "sentinel.db", "ticks");
+        EXPECT_TRUE(rows == 0 || rows == 60) << rows;
+        ++(rows == 0 ? packed : unpacked);
+        sentinel::storage::SQLiteStore restarted(interrupted / "sentinel.db");
+        EXPECT_EQ(restarted.packOldestTicks(at(2000)), rows);
+        EXPECT_EQ(allTicks(interrupted / "sentinel.db"), saved);
+    });
+    EXPECT_GT(unpacked, 0);
+    EXPECT_GT(packed, 0);
+}
+
+TEST(TickPacking, ADamagedBlockIsAnErrorAndTicksOutsideItStillRead) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    saveVariedTicks(store, 1000, 1400);
+    ASSERT_EQ(store.packOldestTicks(at(1301)), 300);
+    sentinel::storage::ArchiveManager archive(directory.path / "archive");
+    archive.createProject("incident", "Incident");
+    executeSql(database, "CREATE TABLE intact AS SELECT * FROM tick_blocks");
+    const std::int64_t size = readInteger(database, "SELECT length(data) FROM tick_blocks");
+    ASSERT_GT(size, 1000);
+    std::vector<std::string> damages = {"data=x''", "data=substr(data,1,length(data)-1)", "data=data||x'00'", "data=zeroblob(length(data))",
+        "data=(SELECT randomblob(length(data)))", "tick_count=tick_count-1", "first_utc_ms=first_utc_ms+1000",
+        "checksum=checksum+1", "format_version=0"};
+    for (std::int64_t offset = 1; offset <= size; offset += offset < 64 ? 1 : 211) {
+        // One byte changed.
+        const std::string position = std::to_string(offset);
+        damages.push_back("data=CAST(substr(data,1," + position + "-1)||CASE substr(data," + position + ",1) WHEN x'00' THEN x'01' "
+            "ELSE x'00' END||substr(data," + position + "+1) AS BLOB)");
+    }
+    for (const std::string& damage : damages) {
+        SCOPED_TRACE(damage);
+        executeSql(database, ("UPDATE tick_blocks SET " + damage).c_str());
+        const sentinel::storage::SQLiteReader reader(database);
+        EXPECT_THROW(static_cast<void>(reader.readTicks(at(1200), at(1202))), sentinel::storage::SQLiteError);
+        EXPECT_THROW(static_cast<void>(reader.readTicks(at(0), at(2000))), sentinel::storage::SQLiteError);
+        EXPECT_EQ(reader.readTicks(at(1302), at(1400)).size(), 98u);
+        executeSql(database, "DELETE FROM tick_blocks; INSERT INTO tick_blocks SELECT * FROM intact");
+    }
+    executeSql(database, "UPDATE tick_blocks SET data=x'00'");
+    const sentinel::storage::SQLiteReader reader(database);
+    EXPECT_THROW(archive.addToProject("incident", {.from = at(0), .to = at(2000), .includeSamples = true}, reader),
+        sentinel::storage::SQLiteError);
+    // Saving goes on even at a time the damaged block covers.
+    EXPECT_EQ(store.saveTick("later", at(1100), std::nullopt, std::nullopt, {}).outcome,
+        sentinel::storage::CommitOutcome::Committed);
+}
+
+TEST(TickPacking, RefusesABlockInANewerFormat) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    saveVariedTicks(store, 1000, 1020);
+    ASSERT_EQ(store.packOldestTicks(at(2000)), 20);
+    executeSql(database, "UPDATE tick_blocks SET format_version=format_version+1");
+    const sentinel::storage::SQLiteReader reader(database);
+    expectRefusedAsNewer([&] { static_cast<void>(reader.readTicks(at(0), at(2000))); });
+}
+
 TEST(SQLiteStore, RefusesADatabaseInANewerFormatWithoutChangingIt) {
     TemporaryDirectory directory;
     const auto database = directory.path / "sentinel.db";
@@ -1216,6 +1575,34 @@ TEST(SQLiteStore, RefusesADatabaseInANewerFormatWithoutChangingIt) {
     expectRefusedAsNewer([&] { sentinel::storage::SQLiteStore store(database); });
     expectRefusedAsNewer([&] { sentinel::storage::SQLiteReader reader(database); });
     EXPECT_EQ(contents(database), before);
+}
+
+TEST(SQLiteReader, ReadsEachTickOnceWhileTicksArePacked) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    constexpr int blocks = 150;
+    for (int block = 0; block < blocks; ++block) {
+        for (int tick = 0; tick < 3; ++tick) store.writeTick(at(block * 300 + tick), system(1), std::nullopt, {});
+    }
+    std::atomic<bool> isPacked{false};
+    std::thread packer([&] {
+        try {
+            while (store.packOldestTicks(at(1'000'000)) != 0) {}
+        } catch (const std::exception& error) {
+            ADD_FAILURE() << error.what();
+        }
+        isPacked = true;
+    });
+    const sentinel::storage::SQLiteReader reader(database);
+    bool wasPacked = false;
+    for (int read = 0; !wasPacked; ++read) {
+        wasPacked = isPacked;
+        const auto ticks = reader.readTicks(at(0), at(1'000'000), INT64_MIN, 0, 1000);
+        EXPECT_EQ(ticks.size(), 3u * blocks) << "read " << read;
+    }
+    packer.join();
+    EXPECT_EQ(countRows(database, "ticks"), 0);
 }
 
 TEST(ArchiveManager, WritesFilteredJsonlAndDeduplicatesRepeatedAdds) {

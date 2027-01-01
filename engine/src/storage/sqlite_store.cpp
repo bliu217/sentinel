@@ -1,4 +1,6 @@
 #include "sentinel/storage/sqlite_store.h"
+
+#include "storage/tick_block.h"
 #include "sentinel/telemetry/process_aggregator.h"
 #include "sentinel/text_encoding.h"
 
@@ -12,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -51,6 +54,11 @@ public:
             throw SqliteError(db_, "bind text");
         }
     }
+    void bind(std::int32_t index, std::span<const std::byte> value) {
+        if (sqlite3_bind_blob64(statement_, index, value.data(), value.size(), SQLITE_TRANSIENT) != SQLITE_OK) {
+            throw SqliteError(db_, "bind data");
+        }
+    }
     /** Bind a named parameter, such as `:from`, which the statement must have. */
     template<class Value>
     void bind(const char* name, const Value& value) {
@@ -65,6 +73,16 @@ public:
     [[nodiscard]] std::wstring readWideText(int column) const {
         const char* value = reinterpret_cast<const char*>(sqlite3_column_text(statement_, column));
         return text::fromUtf8(value != nullptr ? value : "");
+    }
+    /** An integer column of the current row, or nothing when it is NULL. */
+    [[nodiscard]] std::optional<std::int64_t> readOptionalInteger(int column) const {
+        if (sqlite3_column_type(statement_, column) == SQLITE_NULL) return std::nullopt;
+        return sqlite3_column_int64(statement_, column);
+    }
+    /** A UTF-8 text column of the current row; NULL reads as empty text. */
+    [[nodiscard]] std::string readText(int column) const {
+        const char* value = reinterpret_cast<const char*>(sqlite3_column_text(statement_, column));
+        return value != nullptr ? value : "";
     }
     [[nodiscard]] bool stepRow() {
         const int result = sqlite3_step(statement_);
@@ -119,7 +137,7 @@ constexpr int BUSY_TIMEOUT_MILLISECONDS = 5000;
 
 /**
  * The layout of the whole database, kept as its `user_version`. 0 is every database from before it was
- * recorded; 1 is the first recorded. Raise it for a change that older versions would misread.
+ * recorded; 1 may hold packed ticks. Raise it for a change that older versions would misread.
  */
 constexpr std::int64_t DATABASE_FORMAT_VERSION = 1;
 
@@ -316,6 +334,9 @@ void deleteTicklessAnomaliesBefore(sqlite3* db, std::int64_t cutoffUtcMillisecon
     remove.stepDone();
 }
 
+/** Whether the tick that `identity` was given to, saved at `tickUtc`, is in the database, packed or not. */
+[[nodiscard]] bool isTickSaved(sqlite3* db, const std::string& identity, Clock::time_point tickUtc);
+
 [[nodiscard]] std::string newStoreId() {
     std::random_device source;
     constexpr char digits[] = "0123456789abcdef";
@@ -448,9 +469,7 @@ WriteResult SQLiteStore::saveTick(const std::string& identity, Clock::time_point
     WriteResult result;
     try {
         if (identity.empty()) throw std::invalid_argument("Tick identity must not be empty");
-        Statement existing(db_, "SELECT id FROM ticks WHERE replay_identity=?1");
-        existing.bind(1, identity);
-        if (existing.stepRow()) {
+        if (isTickSaved(db_, identity, tickUtc)) {
             result.outcome = CommitOutcome::Committed;
         } else {
             std::uint64_t estimatedBytes = 512 + 128 * anomalies.size();
@@ -495,9 +514,7 @@ WriteResult SQLiteStore::saveTick(const std::string& identity, Clock::time_point
         try {
             // A failed COMMIT may still have committed. Reconcile the receipt before publishing.
             if (sqlite3_get_autocommit(db_) == 0) throw std::runtime_error("Rollback unresolved");
-            Statement receipt(db_, "SELECT id FROM ticks WHERE replay_identity=?1");
-            receipt.bind(1, identity);
-            result.outcome = receipt.stepRow() ? CommitOutcome::Committed : CommitOutcome::Uncommitted;
+            result.outcome = isTickSaved(db_, identity, tickUtc) ? CommitOutcome::Committed : CommitOutcome::Uncommitted;
         } catch (...) {
             result.outcome = CommitOutcome::Unresolved;
         }
@@ -728,29 +745,143 @@ private:
         .observedUtcMilliseconds = sqlite3_column_int64(row, 5)};
 }
 
-/** Read one page of ticks without writing, so it serves both the owner and read-only connections. */
-[[nodiscard]] std::vector<StoredTick> readStoredTicks(sqlite3* db,
-    Clock::time_point from, Clock::time_point to,
-    std::int64_t afterUtcMilliseconds, std::int64_t afterId, std::int64_t limit) {
-    std::vector<StoredTick> output;
-    Statement ticks(db, "SELECT id,utc_ms,system_utc_ms,cpu_percent,memory_used_bytes,"
-        "memory_available_bytes,process_utc_ms FROM ticks WHERE utc_ms>=?1 AND utc_ms<?2 "
-        "AND (utc_ms>?3 OR (utc_ms=?3 AND id>?4)) ORDER BY utc_ms,id LIMIT ?5");
-    ticks.bind(1, millis(from));
-    ticks.bind(2, millis(to));
-    ticks.bind(3, afterUtcMilliseconds);
-    ticks.bind(4, afterId);
-    ticks.bind(5, limit);
-    // A read-only connection cannot migrate, so tables later versions added may be missing.
-    const std::unique_ptr<Statement> tickGroups = prepareIfTableExists(db, "tick_process_groups",
-        processGroupQuery(db, "tick_process_groups", "tick_id"));
-    const std::unique_ptr<Statement> legacyProcesses = prepareIfTableExists(db, "process_samples",
-        "SELECT pid,creation_time,image_name,cpu_percent,working_set_bytes,private_bytes "
-        "FROM process_samples WHERE tick_id=?1 ORDER BY pid,creation_time");
-    Statement anomalies(db, "SELECT id,event_type,state,value,occurred_utc_ms,observed_utc_ms "
-        "FROM anomalies WHERE tick_id=?1 ORDER BY id");
-    AnomalyContextReader context(db);
-    while (ticks.stepRow()) {
+/**
+ * The blocks that may hold ticks in a range of time, in order of their first tick. Blocks can overlap,
+ * because the clock can move backwards.
+ */
+class TickBlockReader {
+public:
+    /** Blocks with ticks at or after `fromUtcMilliseconds` and before `toUtcMilliseconds`, and maybe one without. */
+    TickBlockReader(sqlite3* db, std::int64_t fromUtcMilliseconds, std::int64_t toUtcMilliseconds)
+        : blocks_(prepareIfTableExists(db, "tick_blocks", "SELECT first_utc_ms,tick_count,format_version,checksum,data FROM tick_blocks "
+              "WHERE first_utc_ms>?1 AND first_utc_ms<?2 ORDER BY first_utc_ms,id")) {
+        if (!blocks_) return;
+        blocks_->bind(1, fromUtcMilliseconds - TICK_BLOCK_LENGTH.count());
+        blocks_->bind(2, toUtcMilliseconds);
+        advance();
+    }
+    /** When the next block starts; absent after the last one. */
+    [[nodiscard]] std::optional<std::int64_t> nextFirstUtcMilliseconds() const noexcept { return nextFirstUtc_; }
+    /** Unpack the next block, which there must be, and move on. Throws TickBlockError when it is unreadable. */
+    [[nodiscard]] TickBlock read() {
+        sqlite3_stmt* const row = blocks_->get();
+        EncodedTickBlock encoded{.firstUtcMilliseconds = sqlite3_column_int64(row, 0),
+            .tickCount = sqlite3_column_int64(row, 1), .formatVersion = sqlite3_column_int64(row, 2),
+            .checksum = sqlite3_column_int64(row, 3)};
+        const auto* data = static_cast<const std::byte*>(sqlite3_column_blob(row, 4));
+        encoded.data.assign(data, data + sqlite3_column_bytes(row, 4));
+        TickBlock block = decodeTickBlock(encoded);
+        advance();
+        return block;
+    }
+
+private:
+    void advance() {
+        nextFirstUtc_ = blocks_->stepRow() ? std::optional(sqlite3_column_int64(blocks_->get(), 0)) : std::nullopt;
+    }
+
+    std::unique_ptr<Statement> blocks_;
+    std::optional<std::int64_t> nextFirstUtc_;
+};
+
+bool isTickSaved(sqlite3* db, const std::string& identity, Clock::time_point tickUtc) {
+    Statement row(db, "SELECT id FROM ticks WHERE replay_identity=?1");
+    row.bind(1, identity);
+    if (row.stepRow()) return true;
+    // A retry has its tick's time, so only blocks around that time can hold it. A tick just collected has none.
+    try {
+        TickBlockReader blocks(db, millis(tickUtc), millis(tickUtc) + 1);
+        while (blocks.nextFirstUtcMilliseconds()) {
+            const TickBlock block = blocks.read();
+            if (std::ranges::find(block.ticks, identity, &PackedTick::replayIdentity) != block.ticks.end()) return true;
+        }
+    } catch (const TickBlockError&) {
+        // Old history that cannot be read must not stop new history from being saved.
+    }
+    return false;
+}
+
+/** A tick's place in history: its time, then its id. */
+using TickPosition = std::pair<std::int64_t, std::int64_t>;
+
+[[nodiscard]] TickPosition positionOf(const StoredTick& tick) { return {tick.utcMilliseconds, tick.id}; }
+
+/** Take `tick` out of its block, whose group names are `names`. Its anomalies are not in the block. */
+[[nodiscard]] StoredTick unpackTick(const PackedTick& tick, const std::vector<std::wstring>& names) {
+    StoredTick output{.id = tick.id, .utcMilliseconds = tick.utcMilliseconds};
+    if (tick.system) {
+        output.system = telemetry::SystemSample{
+            .cpuUsagePercent = tick.system->cpuPercent,
+            .memoryUsedBytes = static_cast<std::uint64_t>(tick.system->memoryUsedBytes),
+            .memoryAvailableBytes = static_cast<std::uint64_t>(tick.system->memoryAvailableBytes),
+            .utcTimestamp = fromMillis(tick.system->utcMilliseconds)};
+    }
+    if (tick.processUtcMilliseconds) {
+        output.processContext.emplace();
+        output.processContext->time.utc = fromMillis(*tick.processUtcMilliseconds);
+        for (const PackedProcessGroup& group : tick.groups) {
+            output.processContext->groups.push_back({.name = names[group.name], .cpuUsagePercent = group.cpuPercent,
+                .workingSetBytes = static_cast<std::uint64_t>(group.workingSetBytes),
+                .privateBytes = static_cast<std::uint64_t>(group.privateBytes),
+                .processCount = static_cast<std::size_t>(group.processCount),
+                .measuredProcessCount = group.measuredProcessCount});
+        }
+    }
+    return output;
+}
+
+/** The packed ticks after one position and before one time, in order, unpacking each block only when its time comes. */
+class PackedTickReader {
+public:
+    PackedTickReader(sqlite3* db, std::int64_t fromUtcMilliseconds, std::int64_t toUtcMilliseconds, TickPosition after)
+        : blocks_(db, std::max(fromUtcMilliseconds, after.first), toUtcMilliseconds),
+          from_(fromUtcMilliseconds), to_(toUtcMilliseconds), after_(after) {}
+
+    /** The next tick if it comes before `position`, or nothing. It stays next until taken. */
+    [[nodiscard]] bool isNextBefore(TickPosition position) {
+        // A block that starts later than the next tick so far holds nothing that precedes it.
+        for (;;) {
+            const std::int64_t reached = unpacked_.empty() ? position.first
+                : std::min(position.first, unpacked_.begin()->first.first);
+            const std::optional<std::int64_t> nextFirst = blocks_.nextFirstUtcMilliseconds();
+            if (!nextFirst || *nextFirst > reached) break;
+            unpackNextBlock();
+        }
+        return !unpacked_.empty() && unpacked_.begin()->first < position;
+    }
+    [[nodiscard]] StoredTick take() { return std::move(unpacked_.extract(unpacked_.begin()).mapped()); }
+
+private:
+    void unpackNextBlock() {
+        const TickBlock block = blocks_.read();
+        std::vector<std::wstring> names;
+        for (const std::string& name : block.groupNames) names.push_back(text::fromUtf8(name));
+        for (const PackedTick& tick : block.ticks) {
+            const TickPosition position{tick.utcMilliseconds, tick.id};
+            if (tick.utcMilliseconds < from_ || tick.utcMilliseconds >= to_ || position <= after_) continue;
+            unpacked_.emplace(position, unpackTick(tick, names));
+        }
+    }
+
+    TickBlockReader blocks_;
+    std::int64_t from_;
+    std::int64_t to_;
+    TickPosition after_;
+    /** Ticks of the blocks unpacked so far that were not taken yet. */
+    std::map<TickPosition, StoredTick> unpacked_;
+};
+
+/** Reads the rows of ticks that are not packed. Read-only connections may lack tables later versions added. */
+class TickRowReader {
+public:
+    explicit TickRowReader(sqlite3* db)
+        : groups_(prepareIfTableExists(db, "tick_process_groups", processGroupQuery(db, "tick_process_groups", "tick_id"))),
+          legacyProcesses_(prepareIfTableExists(db, "process_samples",
+              "SELECT pid,creation_time,image_name,cpu_percent,working_set_bytes,private_bytes "
+              "FROM process_samples WHERE tick_id=?1 ORDER BY pid,creation_time")) {}
+
+    /** Read the current row of `ticks`, whose columns are TICK_COLUMNS, and its process groups. */
+    [[nodiscard]] StoredTick read(const Statement& ticks) {
         StoredTick tick;
         tick.id = sqlite3_column_int64(ticks.get(), 0);
         tick.utcMilliseconds = sqlite3_column_int64(ticks.get(), 1);
@@ -764,42 +895,146 @@ private:
         if (sqlite3_column_type(ticks.get(), 6) != SQLITE_NULL) {
             tick.processContext.emplace();
             tick.processContext->time.utc = fromMillis(sqlite3_column_int64(ticks.get(), 6));
-            if (tickGroups) {
-                tickGroups->bind(1, tick.id);
-                while (tickGroups->stepRow()) tick.processContext->groups.push_back(readProcessGroup(*tickGroups));
-                tickGroups->reset();
+            if (groups_) {
+                groups_->bind(1, tick.id);
+                while (groups_->stepRow()) tick.processContext->groups.push_back(readProcessGroup(*groups_));
+                groups_->reset();
             }
-            if (tick.processContext->groups.empty() && legacyProcesses) {
-                telemetry::ProcessSnapshot legacy;
-                legacy.time = tick.processContext->time;
-                legacyProcesses->bind(1, tick.id);
-                while (legacyProcesses->stepRow()) {
-                    telemetry::ProcessSample item;
-                    item.identity.processId = static_cast<std::uint32_t>(sqlite3_column_int64(legacyProcesses->get(), 0));
-                    item.identity.creationTime = static_cast<std::uint64_t>(sqlite3_column_int64(legacyProcesses->get(), 1));
-                    item.imageName = legacyProcesses->readWideText(2);
-                    if (sqlite3_column_type(legacyProcesses->get(), 3) != SQLITE_NULL) {
-                        item.cpuUsagePercent = sqlite3_column_double(legacyProcesses->get(), 3);
-                    }
-                    item.workingSetBytes = static_cast<std::uint64_t>(sqlite3_column_int64(legacyProcesses->get(), 4));
-                    item.privateBytes = static_cast<std::uint64_t>(sqlite3_column_int64(legacyProcesses->get(), 5));
-                    legacy.processes.push_back(std::move(item));
-                }
-                legacyProcesses->reset();
-                if (!legacy.processes.empty()) {
-                    *tick.processContext = telemetry::aggregateProcesses(legacy);
-                }
-            }
+            if (tick.processContext->groups.empty() && legacyProcesses_) readLegacyProcesses(tick);
         }
+        return tick;
+    }
+
+private:
+    /** Group the per-process rows an old version saved for `tick`, if any. */
+    void readLegacyProcesses(StoredTick& tick) {
+        telemetry::ProcessSnapshot legacy;
+        legacy.time = tick.processContext->time;
+        legacyProcesses_->bind(1, tick.id);
+        while (legacyProcesses_->stepRow()) {
+            sqlite3_stmt* const row = legacyProcesses_->get();
+            telemetry::ProcessSample item;
+            item.identity.processId = static_cast<std::uint32_t>(sqlite3_column_int64(row, 0));
+            item.identity.creationTime = static_cast<std::uint64_t>(sqlite3_column_int64(row, 1));
+            item.imageName = legacyProcesses_->readWideText(2);
+            if (sqlite3_column_type(row, 3) != SQLITE_NULL) item.cpuUsagePercent = sqlite3_column_double(row, 3);
+            item.workingSetBytes = static_cast<std::uint64_t>(sqlite3_column_int64(row, 4));
+            item.privateBytes = static_cast<std::uint64_t>(sqlite3_column_int64(row, 5));
+            legacy.processes.push_back(std::move(item));
+        }
+        legacyProcesses_->reset();
+        if (!legacy.processes.empty()) *tick.processContext = telemetry::aggregateProcesses(legacy);
+    }
+
+    std::unique_ptr<Statement> groups_;
+    std::unique_ptr<Statement> legacyProcesses_;
+};
+
+#define TICK_COLUMNS "id,utc_ms,system_utc_ms,cpu_percent,memory_used_bytes,memory_available_bytes,process_utc_ms"
+
+/**
+ * Makes every read on a connection see the database as it was at the first one, so a tick packed in
+ * between is neither missed nor read twice. Statements must be gone before it ends.
+ */
+class ReadSnapshot {
+public:
+    explicit ReadSnapshot(sqlite3* db) : db_(db) { execute(db, "BEGIN"); }
+    ~ReadSnapshot() {
+        // A failed read may have ended the transaction already.
+        if (sqlite3_get_autocommit(db_) == 0) sqlite3_exec(db_, "COMMIT", nullptr, nullptr, nullptr);
+    }
+    ReadSnapshot(const ReadSnapshot&) = delete;
+    ReadSnapshot& operator=(const ReadSnapshot&) = delete;
+
+private:
+    sqlite3* db_;
+};
+
+/** Read one page of ticks, packed or not, without writing, so it serves both the owner and read-only connections. */
+[[nodiscard]] std::vector<StoredTick> readStoredTicks(sqlite3* db,
+    Clock::time_point from, Clock::time_point to,
+    std::int64_t afterUtcMilliseconds, std::int64_t afterId, std::int64_t limit) {
+    std::vector<StoredTick> output;
+    const ReadSnapshot snapshot(db);
+    Statement ticks(db, "SELECT " TICK_COLUMNS " FROM ticks WHERE utc_ms>=?1 AND utc_ms<?2 "
+        "AND (utc_ms>?3 OR (utc_ms=?3 AND id>?4)) ORDER BY utc_ms,id LIMIT ?5");
+    ticks.bind(1, millis(from));
+    ticks.bind(2, millis(to));
+    ticks.bind(3, afterUtcMilliseconds);
+    ticks.bind(4, afterId);
+    ticks.bind(5, limit);
+    TickRowReader rows(db);
+    PackedTickReader packedTicks(db, millis(from), millis(to), {afterUtcMilliseconds, afterId});
+    Statement anomalies(db, "SELECT id,event_type,state,value,occurred_utc_ms,observed_utc_ms "
+        "FROM anomalies WHERE tick_id=?1 ORDER BY id");
+    AnomalyContextReader context(db);
+    bool hasRow = ticks.stepRow();
+    // As in SQLite, a negative limit means none.
+    while (limit < 0 || std::cmp_less(output.size(), limit)) {
+        const TickPosition row = hasRow
+            ? TickPosition{sqlite3_column_int64(ticks.get(), 1), sqlite3_column_int64(ticks.get(), 0)}
+            : TickPosition{INT64_MAX, INT64_MAX};
+        if (packedTicks.isNextBefore(row)) {
+            output.push_back(packedTicks.take());
+        } else if (hasRow) {
+            output.push_back(rows.read(ticks));
+            hasRow = ticks.stepRow();
+        } else {
+            break;
+        }
+        StoredTick& tick = output.back();
         anomalies.bind(1, tick.id);
         while (anomalies.stepRow()) {
             tick.anomalies.push_back(readAnomalyRow(anomalies));
             context.read(tick.anomalies.back());
         }
         anomalies.reset();
-        output.push_back(std::move(tick));
     }
     return output;
+}
+
+/**
+ * A condition on `ticks` that keeps those with per-process rows from an old version out of blocks, which
+ * hold process groups only. It is empty for a database without such rows.
+ */
+[[nodiscard]] std::string packableCondition(sqlite3* db) {
+    if (!hasTable(db, "process_samples")) return "";
+    return " AND NOT EXISTS (SELECT 1 FROM process_samples p WHERE p.tick_id=ticks.id)";
+}
+
+/** Gather into one block the packable ticks saved in `[fromUtcMilliseconds, toUtcMilliseconds)`. */
+[[nodiscard]] TickBlock gatherTicks(sqlite3* db, std::int64_t fromUtcMilliseconds, std::int64_t toUtcMilliseconds) {
+    TickBlock block;
+    std::unordered_map<std::string, std::uint32_t> names;
+    Statement ticks(db, ("SELECT " TICK_COLUMNS ",replay_identity FROM ticks WHERE utc_ms>=?1 AND utc_ms<?2" +
+        packableCondition(db) + " ORDER BY utc_ms,id").c_str());
+    ticks.bind(1, fromUtcMilliseconds);
+    ticks.bind(2, toUtcMilliseconds);
+    Statement groups(db, "SELECT " PROCESS_GROUP_COLUMNS " FROM tick_process_groups WHERE tick_id=?1 ORDER BY group_order");
+    while (ticks.stepRow()) {
+        sqlite3_stmt* const row = ticks.get();
+        PackedTick tick{.id = sqlite3_column_int64(row, 0), .utcMilliseconds = sqlite3_column_int64(row, 1)};
+        if (const auto systemUtc = ticks.readOptionalInteger(2)) {
+            tick.system = PackedSystemSample{*systemUtc, sqlite3_column_double(row, 3),
+                sqlite3_column_int64(row, 4), sqlite3_column_int64(row, 5)};
+        }
+        tick.processUtcMilliseconds = ticks.readOptionalInteger(6);
+        if (sqlite3_column_type(row, 7) != SQLITE_NULL) tick.replayIdentity = ticks.readText(7);
+        if (tick.processUtcMilliseconds) groups.bind(1, tick.id);
+        while (tick.processUtcMilliseconds && groups.stepRow()) {
+            sqlite3_stmt* const groupRow = groups.get();
+            const auto [name, isNew] = names.try_emplace(groups.readText(0), static_cast<std::uint32_t>(names.size()));
+            if (isNew) block.groupNames.push_back(name->first);
+            tick.groups.push_back({.name = name->second,
+                .cpuPercent = sqlite3_column_type(groupRow, 1) == SQLITE_NULL
+                    ? std::nullopt : std::optional(sqlite3_column_double(groupRow, 1)),
+                .workingSetBytes = sqlite3_column_int64(groupRow, 2), .privateBytes = sqlite3_column_int64(groupRow, 3),
+                .processCount = sqlite3_column_int64(groupRow, 4), .measuredProcessCount = groups.readOptionalInteger(5)});
+        }
+        groups.reset();
+        block.ticks.push_back(std::move(tick));
+    }
+    return block;
 }
 
 /**
@@ -889,6 +1124,46 @@ int retryUnlessStopped(void* shouldStop, int) {
 }
 
 }  // namespace
+
+std::int64_t SQLiteStore::packOldestTicks(Clock::time_point before) {
+    std::int64_t packed = 0;
+    inTransaction(db_, [&] {
+        std::int64_t first{};
+        {
+            Statement oldest(db_, ("SELECT utc_ms FROM ticks WHERE 1" + packableCondition(db_) +
+                " ORDER BY utc_ms,id LIMIT 1").c_str());
+            if (!oldest.stepRow()) return;
+            first = sqlite3_column_int64(oldest.get(), 0);
+        }
+        const std::int64_t end = first + TICK_BLOCK_LENGTH.count();
+        if (end > millis(before)) return;
+        const TickBlock block = gatherTicks(db_, first, end);
+        const EncodedTickBlock encoded = encodeTickBlock(block);
+        // The rows go first, so a database at its size cap has room for the block. Only the rows:
+        // the ticks' anomalies stay, and no foreign key takes them along.
+        Statement remove(db_, "DELETE FROM ticks WHERE id=?1");
+        for (const PackedTick& tick : block.ticks) {
+            remove.bind(1, tick.id);
+            remove.stepDone();
+            remove.reset();
+        }
+        // Created when first needed: a database without blocks gains no pages it may have no room for.
+        execute(db_, "CREATE TABLE IF NOT EXISTS tick_blocks ("
+            "id INTEGER PRIMARY KEY, first_utc_ms INTEGER NOT NULL, tick_count INTEGER NOT NULL,"
+            "format_version INTEGER NOT NULL, checksum INTEGER NOT NULL, data BLOB NOT NULL);"
+            "CREATE INDEX IF NOT EXISTS tick_blocks_utc ON tick_blocks(first_utc_ms);");
+        Statement insert(db_, "INSERT INTO tick_blocks(first_utc_ms,tick_count,format_version,checksum,data) "
+            "VALUES(?1,?2,?3,?4,?5)");
+        insert.bind(1, encoded.firstUtcMilliseconds);
+        insert.bind(2, encoded.tickCount);
+        insert.bind(3, encoded.formatVersion);
+        insert.bind(4, encoded.checksum);
+        insert.bind(5, std::span(encoded.data));
+        insert.stepDone();
+        packed = encoded.tickCount;
+    });
+    return packed;
+}
 
 std::vector<StoredTick> SQLiteStore::readTicks(
     Clock::time_point from, Clock::time_point to,
