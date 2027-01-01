@@ -94,7 +94,7 @@ void requireSuccess(LSTATUS result, const std::string& action) {
 
 AutostartEntry enableAutostart(std::optional<std::uint64_t> maxDatabaseSizeMiB) {
     const std::filesystem::path executable = backgroundExecutable();
-    if (!std::filesystem::is_regular_file(executable)) throw std::runtime_error(MISSING_BACKGROUND_EXECUTABLE);
+    if (!std::filesystem::is_regular_file(executable)) throw MissingBackgroundExecutableError();
     std::wstring command = L"\"" + executable.wstring() + L"\"";
     if (maxDatabaseSizeMiB) command += L" --max-db-size-mib " + std::to_wstring(*maxDatabaseSizeMiB);
     if (command.size() > MAX_COMMAND_CHARACTERS) {

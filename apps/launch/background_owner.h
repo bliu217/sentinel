@@ -2,13 +2,29 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <stdexcept>
 #include <string>
 
 namespace sentinel::launch {
 
-/** Why nothing can be launched or registered when `backgroundExecutable` is not there. */
-inline constexpr const char* MISSING_BACKGROUND_EXECUTABLE =
-    "sentinel-background.exe is missing; it must be in the same folder as this executable";
+/** Nothing can be launched or registered because `backgroundExecutable` is not there. */
+class MissingBackgroundExecutableError : public std::runtime_error {
+public:
+    MissingBackgroundExecutableError() : std::runtime_error(
+        "sentinel-background.exe is missing; it must be in the same folder as this executable") {}
+};
+
+/** The new owner ended before it answered, for the reason in `what()`. */
+class OwnerEndedError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+/** The new owner has not answered in the time allowed. It was left alone, so it may still start. */
+class OwnerNotAnsweringError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 /** The absolute path of the `sentinel-background.exe` beside this executable, whether or not it exists. */
 [[nodiscard]] std::filesystem::path backgroundExecutable();
@@ -18,6 +34,9 @@ inline constexpr const char* MISSING_BACKGROUND_EXECUTABLE =
  * it fails. Without it, the start is one at sign-in.
  */
 inline constexpr const wchar_t* LAUNCHED_BY_CLI = L"--launched-by-cli";
+
+/** Exit code of a `sentinel-background` launched that way when an owner is already running; others fail with 1. */
+inline constexpr int OWNER_ALREADY_RUNNING_EXIT_CODE = 2;
 
 /** What the life of a background owner depends on. */
 enum class OwnerLifetime {
@@ -30,8 +49,9 @@ enum class OwnerLifetime {
 /**
  * Start a monitoring owner on `channel` with the `sentinel-background.exe` beside this executable,
  * independent of this process and, where Windows allows it, of its terminal, keeping to a database
- * size cap already checked by `configWithDatabaseSizeCap`. Returns once that owner answers `status`;
- * throws with the reason when one is already running or it cannot be started or does not answer.
+ * size cap already checked by `configWithDatabaseSizeCap`. Returns once that owner answers `status`.
+ * Otherwise throws `OwnerAlreadyRunningError`, `MissingBackgroundExecutableError`, `OwnerEndedError`,
+ * `OwnerNotAnsweringError`, or, when Windows does not run the executable, another `std::runtime_error`.
  */
 [[nodiscard]] OwnerLifetime startBackgroundOwner(std::uint64_t maxDatabaseSizeMiB, const std::wstring& channel);
 

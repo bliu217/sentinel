@@ -2,7 +2,7 @@
 
 Tests cover the pure telemetry math, storage, anomaly detection, process grouping, text encoding, and the monitoring owner and client. Real-Windows smoke tests check that the process collector samples its own process with the same creation time as `GetProcessTimes`, reads substantially every running process without elevation, and reports the WSL virtual machine host as the WSL group when it runs (skipped otherwise).
 
-Framework: **GoogleTest** (v1.15.2 via CMake FetchContent) plus **CTest**. The test binary is `sentinel_tests`; it starts the helper executables `sentinel_test_owner`, `sentinel_test_cli`, and `sentinel_test_background` from the same build directory. It never runs the production `sentinel` or `sentinel-background`, which would reach your own monitoring owner.
+Framework: **GoogleTest** (v1.15.2 via CMake FetchContent) plus **CTest**. The test binary is `sentinel_tests`; it starts the helper executables `sentinel_test_owner`, `sentinel_test_cli`, and `sentinel_test_background` from the same build directory. It never runs the production `sentinel`, `sentinel-background`, or `sentinel-desktop-helper`, which would reach your own monitoring owner.
 
 `install_test.cpp` is built as `sentinel_install_tests`. It runs `cmake --install`, with and without
 `--prefix`, into temporary folders only. The command is given a build directory of the test's own, which sets
@@ -12,6 +12,15 @@ reaches, the user's owner. To let an owner start in the middle of an install, th
 file that waits for the test. That the rules ask the production CLI when nothing is substituted is checked by hand.
 
 The MCP adapter's tests are in `integrations/mcp/tests/mcp_test.cpp`, built as `sentinel_mcp_tests`. They feed JSON-RPC lines to the `sentinel_mcp` server in-process against a real owner on a unique pipe channel with a temporary SQLite database (for the history tools, an owner answering history from saved ticks, anomalies and gaps, whose passes, save failures, and power notifications the test drives), use a scripted pipe endpoint for each owner error kind, and spawn `sentinel_test_mcp`, the production adapter entry point whose owner channel comes from `SENTINEL_TEST_CHANNEL` (`mcp_test_channel.cpp`), over real stdio. CTest runs every test binary.
+
+The desktop helper's tests are in `apps/desktop-helper/tests/desktop_helper_test.cpp`, built as
+`sentinel_desktop_helper_tests`. Each installs `sentinel_test_desktop_helper`, `sentinel_test_cli` and
+`sentinel_test_background`, the production entry points with the substitutes below, side by side in a folder of its own, sends
+JSON lines to the real helper process, and checks its replies: results and typed errors equal to what
+`sentinel query` prints against the same owner, no owner running apart from one that cannot be reached, a status
+answered while a slow query waits, malformed and unknown requests, refusal to stop the owner, each way a start
+can fail, autostart in each state of the Startup apps switch, and the exit when stdin closes, with the owner left running.
+That a crash of the helper shows no dialog is checked by hand, because nothing a request says makes it crash.
 
 ## Layout
 
@@ -24,11 +33,11 @@ The MCP adapter's tests are in `integrations/mcp/tests/mcp_test.cpp`, built as `
 | `process_telemetry_test.cpp` | Configuration validation, system process list decoding (idle process, malformed entries), real-Windows collector smoke tests, process CPU math and invalid deltas, first-sample baselines, process source baseline flags, PID reuse, disappearance, Cursor/WSL grouping, partial group CPU with measured-member counts, and top-group selection |
 | `text_encoding_test.cpp` | UTF-8/UTF-16 round trips, empty text, and rejection of invalid UTF-8 and unpaired surrogates |
 | `monitoring_test.cpp` | The monitoring owner and shared client; see below |
-| `install_test.cpp` | Installing exactly the three executables, the default folder of the person installing and prefixes given instead, a prefix relative to the folder the command runs in, refusal without any change while an owner runs, starts during the install, or cannot be asked, replacing an adapter that a client is running, later deletion of its old copies, and putting everything back after a failure halfway, also when the new adapter is already running |
+| `install_test.cpp` | Installing exactly the four executables, the default folder of the person installing and prefixes given instead, a prefix relative to the folder the command runs in, refusal without any change while an owner runs, starts during the install, or cannot be asked, replacing an adapter that a client is running, later deletion of its old copies, and putting everything back after a failure halfway, also when the new adapter is already running |
 | `monitoring_test_owner.cpp` | `sentinel_test_owner`: a separate-process owner, plus helpers that send Ctrl+C or Ctrl+Break to, or close, another process's console |
 | `monitoring_cli_paths.cpp` | Data-path substitutes linked into `sentinel_test_cli` and `sentinel_test_background`, so the production entry points never touch the user's data |
-| `monitoring_cli_channel.cpp` | The owner channel substitute linked into both, read from `SENTINEL_TEST_CHANNEL` |
-| `autostart_test_location.cpp` | The registry location substitute linked into `sentinel_test_cli`, read from `SENTINEL_TEST_REGISTRY_KEY`, so no test touches the user's sign-in entries |
+| `monitoring_cli_channel.cpp` | The owner channel substitute linked into both and into `sentinel_test_desktop_helper`, read from `SENTINEL_TEST_CHANNEL` |
+| `autostart_test_location.cpp` | The registry location substitute linked into `sentinel_test_cli` and `sentinel_test_desktop_helper`, read from `SENTINEL_TEST_REGISTRY_KEY`, so no test touches the user's sign-in entries |
 | `test_environment.h` | How the substitutes above read their environment variables |
 | `monitoring_cli_gate.h` | How both hold a process at a gate while a test looks at it |
 | `current_user_sid.h` | The current user's SID, for tests that open an owner endpoint themselves |
@@ -56,7 +65,7 @@ Disable tests at configure time with `-DSENTINEL_BUILD_TESTS=OFF`.
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on every pull request and on pushes to `main`, on a GitHub-hosted Windows Server
-runner. It builds the development preset and runs every CTest test, including the install and MCP adapter tests.
+runner. It builds the development preset and runs every CTest test, including the install, MCP adapter, and desktop helper tests.
 
 - Hosted runners are elevated, and the process-coverage test skips when elevated. So
   `.github/ci/Invoke-AsStandardUser.ps1` runs the suite as a standard user that it creates on the runner. It refuses

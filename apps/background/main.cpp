@@ -134,7 +134,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     } catch (const sentinel::monitoring::OwnerAlreadyRunningError& error) {
         if (!isLaunchedByCli) return 0;
         std::cerr << error.what() << std::endl;
-        return 1;
+        return sentinel::launch::OWNER_ALREADY_RUNNING_EXIT_CODE;
     } catch (const std::exception& error) {
         if (!isLaunchedByCli) sentinel::monitoring::recordAutostartFailure(error.what());
         std::cerr << error.what() << std::endl;

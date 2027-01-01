@@ -26,7 +26,8 @@ using namespace sentinel::monitoring;
 
 namespace {
 
-constexpr std::array EXECUTABLES{L"sentinel.exe", L"sentinel-background.exe", L"sentinel-mcp.exe"};
+constexpr std::array EXECUTABLES{
+    L"sentinel.exe", L"sentinel-background.exe", L"sentinel-desktop-helper.exe", L"sentinel-mcp.exe"};
 
 struct HandleCloser {
     void operator()(HANDLE handle) const noexcept { CloseHandle(handle); }
@@ -256,17 +257,17 @@ protected:
         }
         return found;
     }
-    /** Whether `target` holds the three executables of this build and nothing else. */
+    /** Whether `target` holds the executables of this build and nothing else. */
     static void expectOnlyThisBuildIn(const std::filesystem::path& target) {
-        EXPECT_EQ(listTree(target),
-            (std::vector<std::wstring>{L"sentinel-background.exe", L"sentinel-mcp.exe", L"sentinel.exe"}));
+        EXPECT_EQ(listTree(target), (std::vector<std::wstring>{L"sentinel-background.exe",
+            L"sentinel-desktop-helper.exe", L"sentinel-mcp.exe", L"sentinel.exe"}));
         for (const wchar_t* name : EXECUTABLES) {
             EXPECT_TRUE(readFile(target / name) == readFile(BUILD_DIRECTORY / name)) << std::filesystem::path(name);
         }
     }
 };
 
-TEST_F(InstallTest, InstallsTheThreeExecutablesAndNothingElseIntoTheGivenPrefix) {
+TEST_F(InstallTest, InstallsTheFourExecutablesAndNothingElseIntoTheGivenPrefix) {
     const Result result = install(prefix);
 
     ASSERT_EQ(result.code, 0u) << result.printed;

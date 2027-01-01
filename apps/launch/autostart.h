@@ -25,8 +25,9 @@ struct AutostartEntry {
 /**
  * Register the `sentinel-background.exe` beside this executable to start at every sign-in, replacing
  * any earlier entry, with a database size cap already checked by `configWithDatabaseSizeCap` if one is
- * given. Throws, changing nothing, when that executable is missing or the command is too long for
- * Windows. The Startup apps switch is left as it is, so the returned entry may still be switched off.
+ * given. Throws, changing nothing, when that executable is missing, as `MissingBackgroundExecutableError`,
+ * or the command is too long for Windows. The Startup apps switch is left as it is, so the returned
+ * entry may still be switched off.
  */
 [[nodiscard]] AutostartEntry enableAutostart(std::optional<std::uint64_t> maxDatabaseSizeMiB);
 

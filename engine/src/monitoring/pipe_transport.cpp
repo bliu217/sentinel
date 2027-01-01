@@ -175,12 +175,6 @@ using LocalMemory = std::unique_ptr<void, LocalDeleter>;
     return false;
 }
 
-/** No owner serves the channel, as opposed to one that could not be reached. `cmake --install` looks for this message. */
-class NoOwnerError : public ConnectionError {
-public:
-    NoOwnerError() : ConnectionError("Sentinel monitoring owner is unreachable") {}
-};
-
 /** The owner closed the connection before it was used, as one that is stopping or has gone does. */
 class DroppedConnectionError : public ConnectionError {
 public:

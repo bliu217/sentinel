@@ -36,6 +36,7 @@ target_compile_definitions(sentinel_install_tests PRIVATE
     SENTINEL_BUILD_DIRECTORY=L"${PROJECT_BINARY_DIR}"
     SENTINEL_CMAKE_COMMAND=L"${CMAKE_COMMAND}"
     SENTINEL_CONFIGURATION=L"$<CONFIG>")
-add_dependencies(sentinel_install_tests sentinel sentinel-background sentinel-mcp sentinel_test_cli sentinel_test_mcp)
+add_dependencies(sentinel_install_tests sentinel sentinel-background sentinel-desktop-helper sentinel-mcp
+    sentinel_test_cli sentinel_test_mcp)
 # Each install writes the same manifest in the build directory.
 gtest_discover_tests(sentinel_install_tests PROPERTIES RESOURCE_LOCK sentinel_install)

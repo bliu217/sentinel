@@ -26,6 +26,12 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+/** No owner serves the channel, as opposed to one that could not be reached. `cmake --install` looks for this message. */
+class NoOwnerError : public ConnectionError {
+public:
+    NoOwnerError() : ConnectionError("Sentinel monitoring owner is unreachable") {}
+};
+
 /**
  * Why a reachable owner refused a request. `Unrecognized` is a kind this client
  * predates; `ProtocolError::kindName` still carries the owner's name for it.
@@ -80,7 +86,7 @@ public:
     explicit MonitoringClient(std::wstring channel = DEFAULT_CHANNEL);
     /**
      * Send any method. Throws `ConnectionError` only when the owner cannot be reached or
-     * answers unreadably, and `std::invalid_argument` before connecting when the encoded
+     * answers unreadably, as `NoOwnerError` when none is running, and `std::invalid_argument` before connecting when the encoded
      * request exceeds the 64 KiB request limit. Every owner refusal is returned in `error`.
      */
     [[nodiscard]] Response request(const std::string& method,
