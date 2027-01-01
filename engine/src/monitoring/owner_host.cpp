@@ -4,15 +4,16 @@
 #include "diagnostic_log.h"
 #include "sentinel/monitoring/client.h"
 #include "sentinel/monitoring/history.h"
+#include "sentinel/monitoring/settings.h"
+#include "sentinel/monitoring_config.h"
 #include "sentinel/paths.h"
 
 #include <chrono>
-#include <cstddef>
 #include <exception>
 #include <filesystem>
-#include <stdexcept>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace sentinel::monitoring {
 namespace {
@@ -21,23 +22,26 @@ namespace {
 
 }  // namespace
 
-MonitoringConfig configWithDatabaseSizeCap(const std::string& mebibytes) {
-    MonitoringConfig config;
-    std::size_t consumed = 0;
-    config.maxDatabaseSizeMiB = std::stoull(mebibytes, &consumed);
-    if (consumed != mebibytes.size()) throw std::invalid_argument("Invalid database size cap");
-    config.validate();
-    return config;
-}
-
-void runOwner(const MonitoringConfig& config, const std::wstring& channel, HANDLE stopRequested) {
+void runOwner(std::optional<std::uint64_t> maxDatabaseSizeMiB, const std::wstring& channel, HANDLE stopRequested) {
     // Before the endpoint exists, so that an owner which cannot do this never answers a client first.
     std::filesystem::create_directories(paths::localDataDirectory());
+    const std::filesystem::path settingsPath = paths::localDataDirectory() / "settings.json";
+    LoadedSettings loaded = loadSettings(settingsPath);
+    MonitoringConfig config;
+    config.trackedProcessGroups = loaded.settings.trackedProcessGroups;
+    config.maxDatabaseSizeMiB =
+        maxDatabaseSizeMiB.value_or(loaded.settings.maxDatabaseSizeMiB.value_or(config.maxDatabaseSizeMiB));
     Monitor monitor(config, paths::databasePath(), diagnosticLogPath());
+    if (loaded.problem) monitor.reportFailure("settings", "read", *loaded.problem);
+    SettingsMethods settings(settingsPath, std::move(loaded), config.maxDatabaseSizeMiB,
+        [&monitor](const std::vector<std::wstring>& groups) { monitor.trackProcessGroups(groups); });
     // History is answered on its own read-only connections, never the monitor's (ADR 0003).
     const HistoryQueries history(paths::databasePath(), [&monitor] { return monitor.state(); }, config.sampleInterval);
     MonitoringOwner owner([&monitor] { return monitor.read(); }, channel,
-        [&history](const std::string& method, const nlohmann::json& params) { return history.answer(method, params); },
+        [&history, &settings](const std::string& method, const nlohmann::json& params) {
+            std::optional<MethodAnswer> answer = history.answer(method, params);
+            return answer ? std::move(answer) : settings.answer(method, params);
+        },
         [stopRequested] { SetEvent(stopRequested); });
     // The endpoint goes before the history connections, the database, and the process do.
     const detail::ClosingNotice notice(channel);

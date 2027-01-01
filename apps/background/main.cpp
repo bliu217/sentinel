@@ -2,13 +2,16 @@
 #include "channel.h"
 #include "sentinel/monitoring/client.h"
 #include "sentinel/monitoring/owner_host.h"
+#include "sentinel/monitoring_config.h"
 #include "sentinel/text_encoding.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <future>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -104,12 +107,13 @@ private:
     std::jthread thread_;
 };
 
-[[nodiscard]] sentinel::MonitoringConfig parseConfig(std::span<wchar_t* const> options) {
-    if (options.empty()) return {};
+/** The database size limit for this run, if the options give one. */
+[[nodiscard]] std::optional<std::uint64_t> parseDatabaseSizeCap(std::span<wchar_t* const> options) {
+    if (options.empty()) return std::nullopt;
     if (options.size() != 2 || std::wstring_view(options[0]) != L"--max-db-size-mib") {
         throw std::invalid_argument("Usage: sentinel-background [--max-db-size-mib N]");
     }
-    return sentinel::monitoring::configWithDatabaseSizeCap(sentinel::text::toUtf8(options[1]));
+    return sentinel::parseDatabaseSizeCap(sentinel::text::toUtf8(options[1]));
 }
 
 }  // namespace
@@ -126,10 +130,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         std::wstring_view(options[0]) == sentinel::launch::LAUNCHED_BY_CALLER;
     if (isLaunchedByCaller) options = options.subspan(1);
     try {
-        const sentinel::MonitoringConfig config = parseConfig(options);
+        const std::optional<std::uint64_t> databaseSizeCap = parseDatabaseSizeCap(options);
         // Reports the stop when it goes, by which time the host has ended the worker and pipe owner.
         const SessionEndHandler session;
-        sentinel::monitoring::runOwner(config, sentinel::launch::monitoringChannel(), session.stopRequested());
+        sentinel::monitoring::runOwner(databaseSizeCap, sentinel::launch::monitoringChannel(), session.stopRequested());
         return 0;
     } catch (const sentinel::monitoring::OwnerAlreadyRunningError& error) {
         if (!isLaunchedByCaller) return 0;

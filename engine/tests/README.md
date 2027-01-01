@@ -35,6 +35,7 @@ that is never shown, so that a failure of this test shows nothing to the user ei
 | `process_telemetry_test.cpp` | Configuration validation, system process list decoding (idle process, malformed entries), real-Windows collector smoke tests, process CPU math and invalid deltas, first-sample baselines, process source baseline flags, PID reuse, disappearance, Cursor/WSL grouping, partial group CPU with measured-member counts, and top-group selection |
 | `text_encoding_test.cpp` | UTF-8/UTF-16 round trips, empty text, and rejection of invalid UTF-8 and unpaired surrogates |
 | `monitoring_test.cpp` | The monitoring owner and shared client; see below |
+| `settings_test.cpp` | The saved settings and the owner methods that change them; see below |
 | `install_test.cpp` | Installing exactly the four executables, the default folder of the person installing and prefixes given instead, a prefix relative to the folder the command runs in, refusal without any change while an owner runs, starts during the install, or cannot be asked, replacing an adapter that a client is running, later deletion of its old copies, and putting everything back after a failure halfway, also when the new adapter is already running |
 | `monitoring_test_owner.cpp` | `sentinel_test_owner`: a separate-process owner, plus helpers that send Ctrl+C or Ctrl+Break to, or close, another process's console |
 | `monitoring_cli_paths.cpp` | Data-path substitutes linked into `sentinel_test_cli` and `sentinel_test_background`, so the production entry points never touch the user's data |
@@ -169,10 +170,27 @@ key of each test's own, deleted afterwards: the exact command `enable` registers
 refusals that change nothing, up to the 260-character limit; `disable` with and without an entry; `status` for a
 missing executable, for each kind of Startup apps value, which is never written, and, with a failing exit code, beside
 a diagnostic log that cannot be read; and neither command
-starting or stopping an owner. Signing in is simulated by running the registered command as it stands: it starts an owner, with the registered size cap in effect,
+starting or stopping an owner. Signing in is simulated by running the registered command as it stands: it starts an owner, with a registered size cap in effect,
 a failure is logged and reported until an owner starts, and an owner already running is neither.
 A failed `start --background` is not reported as an autostart failure. Real sign-ins, and the production
 registry location, are checked by hand.
+
+The saved settings are exercised by `SettingsTest` (`settings_test.cpp`) over the owner's pipe, with controlled
+sampling passes and a settings file of each test's own: the defaults without a file; the saved limit beside the one in
+use until the next owner; refused limits, names and parameters, which change nothing; a tracked group saved on
+every tick from the next pass until it is untracked, in one generation; matching whatever the case, in any script,
+and by executable alias; the 20-group limit; changes while `Recovering` and `Failed`, kept by the next owner; a write
+held up while passes, saves and reads go on, and a change answered during a slow pass; a write that Windows refuses;
+a new file cut short before it took the old one's place; damaged files of many kinds; a file that cannot be read or is from
+a newer version, which no change replaces; and changes sent at once. `BackgroundOwnerTest` checks the same
+file through the production entry points: each way to start with and without the size option, a quiet process of
+the test's own that is saved once tracked, the diagnostic of a damaged file, and owners killed while they save changes, which leave
+settings that are whole and no older than the last answered change. A power loss during a write is not tested.
+
+`AutostartTest` also checks that `enable --max-db-size-mib` has the running owner save the limit, that it changes
+nothing without an owner, with one too old to save it, or when the entry cannot be made, and that a limit an earlier version registered
+keeps working and is kept by `enable` alone. The desktop helper's tests change the settings through a real owner,
+which removes such a limit from the sign-in command, and the MCP adapter's tests check that no tool reaches the settings methods.
 
 The `anomalies` history query is exercised the same way, against an owner reading a real
 temporary SQLite database: the half-open occurrence range with captured process groups

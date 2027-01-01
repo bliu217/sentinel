@@ -4,7 +4,6 @@
 #include "background_owner.h"
 #include "channel.h"
 #include "sentinel/monitoring/client.h"
-#include "sentinel/monitoring_config.h"
 #include "sentinel/text_encoding.h"
 
 #include <nlohmann/json.hpp>
@@ -125,7 +124,7 @@ void answer(const LineWriter& write, const Json& id, const Action& action) noexc
 [[nodiscard]] Json startOwner() {
     try {
         const launch::OwnerLifetime lifetime =
-            launch::startBackgroundOwner(MonitoringConfig{}.maxDatabaseSizeMiB, launch::monitoringChannel());
+            launch::startBackgroundOwner(std::nullopt, launch::monitoringChannel());
         return {{"result", {{"mayEndWithCaller", lifetime == launch::OwnerLifetime::MayEndWithCaller}}}};
     } catch (const monitoring::OwnerAlreadyRunningError& error) {
         throw HelperError(HelperErrorKind::AlreadyRunning, describe(error));
@@ -201,6 +200,36 @@ private:
     bool isRunning_{false};
 };
 
+/** Runs whatever reads or changes the sign-in entry, in the order sent. */
+[[nodiscard]] OrderedTasks& autostartTasks() {
+    static OrderedTasks tasks;
+    return tasks;
+}
+
+/**
+ * Have the owner save its database size limit, and remove an earlier one from the sign-in entry, which
+ * would override it. Replies once both are done.
+ */
+void answerMaxDatabaseSize(const LineWriter& write, const Json& id, const Json& params) noexcept {
+    try {
+        const Json reply = run([&] { return query(monitoring::SET_MAX_DATABASE_SIZE_METHOD, params); });
+        if (reply.contains("error")) return answer(write, id, [&] { return reply; });
+        autostartTasks().add([=] {
+            answer(write, id, [&] {
+                try {
+                    launch::removeAutostartSizeLimit();
+                } catch (const std::runtime_error& error) {
+                    throw HelperError(HelperErrorKind::AutostartFailed, "The limit was saved, but the one in the "
+                        "sign-in entry, which overrides it, could not be removed: " + describe(error));
+                }
+                return reply;
+            });
+        });
+    } catch (...) {
+        answer(write, id, [failure = std::current_exception()]() -> Json { std::rethrow_exception(failure); });
+    }
+}
+
 /** Parse one line; a discarded value when it is not JSON or is nested too deeply. */
 [[nodiscard]] Json parse(std::string_view line) {
     bool isTooDeep = false;
@@ -234,6 +263,10 @@ void dispatch(const Json& request, const LineWriter& write) {
         // The desktop app may start the owner but never stop it (ADR 0006).
         if (method == "stop") refuseStop();
         const Json params = request.contains("params") ? request.at("params") : Json::object();
+        if (method == monitoring::SET_MAX_DATABASE_SIZE_METHOD) {
+            std::thread([=] { answerMaxDatabaseSize(write, id, params); }).detach();
+            return;
+        }
         std::thread([=] { answer(write, id, [&] { return query(method, params); }); }).detach();
         return;
     }
@@ -243,13 +276,12 @@ void dispatch(const Json& request, const LineWriter& write) {
     }
     // Not on this thread, which a registered executable on an unresponsive network path would hold up, but
     // one after another, so that changes happen in the order sent.
-    static OrderedTasks autostartTasks;
     const auto addAutostart = [&](std::optional<launch::AutostartEntry> (*carryOut)()) {
-        autostartTasks.add([=] { answer(write, id, [&] { return answerAutostart(carryOut); }); });
+        autostartTasks().add([=] { answer(write, id, [&] { return answerAutostart(carryOut); }); });
     };
     if (command == "autostartStatus") return addAutostart(launch::readAutostart);
     if (command == "autostartEnable") {
-        return addAutostart([] { return std::optional(launch::enableAutostart(std::nullopt)); });
+        return addAutostart([] { return std::optional(launch::enableAutostart()); });
     }
     if (command == "autostartDisable") {
         return addAutostart([] { launch::disableAutostart(); return launch::readAutostart(); });

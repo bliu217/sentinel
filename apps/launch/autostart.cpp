@@ -2,6 +2,8 @@
 
 #include "autostart_location.h"
 #include "background_owner.h"
+#include "sentinel/monitoring_config.h"
+#include "sentinel/text_encoding.h"
 
 #include <array>
 #include <cstddef>
@@ -9,6 +11,8 @@
 #include <memory>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
+#include <vector>
 
 #include <windows.h>
 #include <shellapi.h>
@@ -54,14 +58,42 @@ void requireSuccess(LSTATUS result, const std::string& action) {
     }
 }
 
-[[nodiscard]] bool hasExecutable(const std::wstring& command) {
+/** The executable and options of a command line; empty when it names none. */
+[[nodiscard]] std::vector<std::wstring> splitCommand(const std::wstring& command) {
     // Of an empty command line Windows makes the path of the calling program.
-    if (command.empty()) return false;
+    if (command.empty()) return {};
     int count{};
     const std::unique_ptr<wchar_t*, LocalMemoryFreer> arguments(CommandLineToArgvW(command.c_str(), &count));
-    if (!arguments) return false;
+    if (!arguments) return {};
+    return {arguments.get(), arguments.get() + count};
+}
+
+[[nodiscard]] bool hasExecutable(const std::wstring& command) {
+    const std::vector<std::wstring> arguments = splitCommand(command);
     std::error_code ignored;
-    return std::filesystem::is_regular_file(*arguments, ignored);
+    return !arguments.empty() && std::filesystem::is_regular_file(arguments.front(), ignored);
+}
+
+/** Whether a split command has a size limit as its only option, with any value. */
+[[nodiscard]] bool hasSizeLimit(const std::vector<std::wstring>& arguments) {
+    return arguments.size() == 3 && arguments[1] == DATABASE_SIZE_OPTION;
+}
+
+/** The limit in `command` that Sentinel can keep to. */
+[[nodiscard]] std::optional<std::uint64_t> readSizeLimit(const std::wstring& command) {
+    const std::vector<std::wstring> arguments = splitCommand(command);
+    if (!hasSizeLimit(arguments)) return std::nullopt;
+    try {
+        return parseDatabaseSizeCap(text::toUtf8(arguments[2]));
+    } catch (const std::exception&) {
+        // Not a limit, with which an owner would refuse to start.
+        return std::nullopt;
+    }
+}
+
+void writeCommand(const std::wstring& command) {
+    requireSuccess(RegSetKeyValueW(HKEY_CURRENT_USER, runKey().c_str(), VALUE_NAME, REG_SZ, command.c_str(),
+        static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))), "Cannot write the autostart entry");
 }
 
 /**
@@ -90,21 +122,44 @@ void requireSuccess(LSTATUS result, const std::string& action) {
     }
 }
 
-}  // namespace
-
-AutostartEntry enableAutostart(std::optional<std::uint64_t> maxDatabaseSizeMiB) {
+/** Register this installation with `limit` in the command, after `beforeChange`. */
+[[nodiscard]] AutostartEntry registerCommand(std::optional<std::uint64_t> limit, const std::function<void()>& beforeChange) {
     const std::filesystem::path executable = backgroundExecutable();
     if (!std::filesystem::is_regular_file(executable)) throw MissingBackgroundExecutableError();
     std::wstring command = L"\"" + executable.wstring() + L"\"";
-    if (maxDatabaseSizeMiB) command += L" --max-db-size-mib " + std::to_wstring(*maxDatabaseSizeMiB);
+    if (limit) command += L" " + std::wstring(DATABASE_SIZE_OPTION) + L" " + std::to_wstring(*limit);
     if (command.size() > MAX_COMMAND_CHARACTERS) {
         throw std::runtime_error("The autostart command would be " + std::to_string(command.size()) +
             " characters, but Windows allows " + std::to_string(MAX_COMMAND_CHARACTERS) +
             "; move Sentinel to a folder with a shorter path");
     }
-    requireSuccess(RegSetKeyValueW(HKEY_CURRENT_USER, runKey().c_str(), VALUE_NAME, REG_SZ, command.c_str(),
-        static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))), "Cannot write the autostart entry");
-    return {.command = std::move(command), .hasExecutable = true, .startupApps = readStartupAppsSwitch()};
+    beforeChange();
+    writeCommand(command);
+    return {.command = std::move(command), .maxDatabaseSizeMiB = limit, .hasExecutable = true,
+        .startupApps = readStartupAppsSwitch()};
+}
+
+}  // namespace
+
+AutostartEntry enableAutostart() {
+    std::optional<std::uint64_t> limit;
+    try {
+        if (const std::optional<std::wstring> earlier = readCommand()) limit = readSizeLimit(*earlier);
+    } catch (const std::runtime_error&) {
+        // An entry that cannot be read has no limit that works either, and is replaced.
+    }
+    return registerCommand(limit, [] {});
+}
+
+AutostartEntry enableAutostart(const std::function<void()>& saveLimit) {
+    return registerCommand(std::nullopt, saveLimit);
+}
+
+void removeAutostartSizeLimit() {
+    const std::optional<std::wstring> command = readCommand();
+    if (!command) return;
+    const std::vector<std::wstring> arguments = splitCommand(*command);
+    if (hasSizeLimit(arguments)) writeCommand(L"\"" + arguments.front() + L"\"");
 }
 
 void disableAutostart() {
@@ -116,7 +171,8 @@ std::optional<AutostartEntry> readAutostart() {
     std::optional<std::wstring> command = readCommand();
     if (!command) return std::nullopt;
     const bool isExecutablePresent = hasExecutable(*command);
-    return AutostartEntry{.command = std::move(*command), .hasExecutable = isExecutablePresent,
+    const std::optional<std::uint64_t> limit = readSizeLimit(*command);
+    return AutostartEntry{.command = std::move(*command), .maxDatabaseSizeMiB = limit, .hasExecutable = isExecutablePresent,
         .startupApps = readStartupAppsSwitch()};
 }
 
