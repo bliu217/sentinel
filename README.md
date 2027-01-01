@@ -200,6 +200,21 @@ process groups captured with them. [ADR 0009](docs/adr/0009-lossless-compression
 > version reads the same database as if everything older than about an hour were missing. Use one version for
 > both, and do not go back to an older one. The packed history is still there when you return to this version.
 
+#### History summaries
+
+With each block, the owner saves the statistics of its ticks, a history summary of the system and of every process
+group in each 5 minutes: counts, sums, minimums, maximums and lowest member coverage. `systemSeries`,
+`processGroupSeries` and `topProcessGroups` use summaries for ranges longer than 24 hours, so 7 and 30 days stay well
+within the 2-second time limit. The answers are the same as from the ticks, except that averages and sums can differ by
+rounding.
+
+- **Ticks are still read** where a summary does not fit: the ends of a range, the most recent hour, ticks that could not be
+  packed, and history packed by a version without summaries.
+- **A series uses summaries only when its buckets line up with them:** `from` and `bucket` must be multiples of 5 minutes
+  (300,000 ms). Otherwise it reads ticks, which takes longer and can run past the time limit over 30 days.
+- **Saving them** is part of packing, so a block and its summaries are saved or fail together, and a failure is reported as
+  described above.
+
 `archive create` makes a permanent project folder under the Windows Documents known folder at `Sentinel\investigations\`. `archive add` copies records from the half-open UTC range `[from, to)` into `anomalies.jsonl` and, when requested, `samples.jsonl`. Repeating the same selection does not duplicate records. Application names match case-insensitively. An anomaly record contains its captured process groups, while a sample record contains the selected process groups for that tick. An application filter selects matching groups; known executable names such as `cursor.exe` also match their group names. System samples remain in the chosen range. The manifest records project metadata, contents, and committed file lengths so an interrupted append can be repaired on the next add. `archive add` opens the database read-only, without migrating, vacuuming, or writing it, so it works with or without a running owner and never delays the owner's saves. It may leave SQLite's empty `sentinel.db-wal` and `sentinel.db-shm` side files, which the next owner reuses. If an older version of Sentinel was interrupted mid-save, `archive add` asks you to start Sentinel once so the owner can roll that save back. Archives are not pruned with SQLite. Automatic archive rules and generated project READMEs are future work.
 
 See [engine/tests/README.md](engine/tests/README.md) for how tests are organized and how to run them.
@@ -383,8 +398,10 @@ whatever `limit` each page asks for.
 | `bucket` | Required. Bucket length in whole milliseconds, greater than zero. |
 
 Buckets start at `from` and step by `bucket`; the last one ends at `to` and may be
-shorter. When `from` equals `to` the range is empty and `buckets` is `[]`. A request
-for more than 1,000 buckets is `InvalidParams`; choose a larger bucket. The result is
+shorter. Over more than 24 hours, choose `from` and `bucket` as multiples of 5 minutes: such a
+series is answered much faster, from [history summaries](#history-summaries). When `from` equals
+`to` the range is empty and `buckets` is `[]`. A request for more than 1,000 buckets is
+`InvalidParams`; choose a larger bucket. The result is
 `{monitoringState, buckets}`, and every bucket in the range is listed in time order
 with `startUtcMs`, `endUtcMs`, `tickCount`, `expectedTickCount`, `cpuUsagePercent`,
 and `memoryUsedBytes`. The last two are `{min, avg, max}` over the bucket's ticks

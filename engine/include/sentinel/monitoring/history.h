@@ -44,6 +44,10 @@ namespace detail { struct HistoryInputs; }
  * - `gaps {from, to, cursor?, limit?}`: monitoring gaps that overlap `[from, to)`, each with its
  *   start, end, and cause, in pages of `limit` as for `anomalies`, with `recordedSince`, the time
  *   gaps have been recorded since.
+ * Series and rankings over more than 24 hours are answered from history summaries where they can stand in for
+ * ticks, which makes them faster and changes nothing else. A series needs `from` and `bucket` to be multiples
+ * of 5 minutes for that.
+ *
  * Group names match case-insensitively and by known executable alias, history saved under any
  * name of a group is that group's, and answers use canonical names.
  */
