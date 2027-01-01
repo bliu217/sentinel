@@ -20,6 +20,12 @@ inline constexpr int PROTOCOL_VERSION = 2;
 /** The channel of the user's own owner, which `sentinel start` runs and production clients reach. */
 inline constexpr const wchar_t* DEFAULT_CHANNEL = L"default";
 
+/**
+ * The owner's method that saves the database size limit, as `maxDatabaseSizeMiB`. Whoever calls it for the
+ * user must also see to a limit in their sign-in entry, which would override the saved one.
+ */
+inline constexpr const char* SET_MAX_DATABASE_SIZE_METHOD = "setMaxDatabaseSize";
+
 /** Transport errors are distinct from a reachable owner's Failed health or typed error. */
 class ConnectionError : public std::runtime_error {
 public:

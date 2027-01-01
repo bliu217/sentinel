@@ -6,6 +6,8 @@
 #include <unordered_set>
 #include <utility>
 
+#include <windows.h>
+
 namespace sentinel::telemetry {
 namespace {
 
@@ -41,6 +43,11 @@ std::wstring canonicalProcessGroupName(const std::wstring& requested) {
     return name;
 }
 
+bool isSameProcessGroupName(std::wstring_view left, std::wstring_view right) {
+    return CompareStringOrdinal(left.data(), static_cast<int>(left.size()), right.data(),
+        static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
+}
+
 ProcessGroupSnapshot aggregateProcesses(const ProcessSnapshot& snapshot) {
     ProcessGroupSnapshot result{.time = snapshot.time};
     std::unordered_map<std::wstring, std::size_t> indexes;
@@ -71,10 +78,15 @@ ProcessGroupSnapshot aggregateProcesses(const ProcessSnapshot& snapshot) {
 }
 
 ProcessGroupSnapshot selectProcessGroups(ProcessGroupSnapshot snapshot, std::size_t topPerMetric,
-    const std::vector<std::wstring>& pinnedGroups) {
+    const std::vector<std::wstring>& trackedGroups) {
     const std::size_t count = std::min(topPerMetric, snapshot.groups.size());
     std::unordered_set<std::wstring> keep;
-    for (const auto& name : pinnedGroups) keep.insert(lower(processGroupName(name)));
+    for (const std::wstring& requested : trackedGroups) {
+        const std::wstring name = canonicalProcessGroupName(requested);
+        for (const ProcessGroup& group : snapshot.groups) {
+            if (isSameProcessGroupName(group.name, name)) keep.insert(lower(group.name));
+        }
+    }
 
     auto byCpu = snapshot.groups;
     std::sort(byCpu.begin(), byCpu.end(), [](const auto& left, const auto& right) {
