@@ -1,0 +1,154 @@
+/* Sentinel desktop UI theme. The one source of colours, type and spacing: the mockups load this file, and the app
+   should import it too. Rules and reasons are in desktop-ui.md.
+   Each colour is light-dark(light value, dark value), so the theme follows Windows without a second block. */
+@font-face { font-family: "Geist"; font-weight: 100 900; src: url("fonts/geist-latin-wght-normal.woff2") format("woff2"); }
+@font-face { font-family: "Geist Mono"; font-weight: 100 900; src: url("fonts/geist-mono-latin-wght-normal.woff2") format("woff2"); }
+
+:root {
+  color-scheme: light dark;
+
+  /* Base: shades of black and white. Names are the ones shadcn/ui components expect. */
+  --background: light-dark(#f3f3f2, #0b0b0c);
+  --foreground: light-dark(#111111, #f5f5f4);
+  --card: light-dark(#ffffff, #161617);
+  --card-foreground: var(--foreground);
+  --popover: light-dark(#ffffff, #1f1f21);
+  --popover-foreground: var(--foreground);
+  --primary: light-dark(#111111, #f5f5f4);
+  --primary-foreground: light-dark(#ffffff, #111111);
+  /* See-through, so that controls and hover show on every card. */
+  --secondary: light-dark(#11111112, #f5f5f417);
+  --secondary-foreground: var(--foreground);
+  --muted: light-dark(#11111112, #f5f5f417);
+  --muted-foreground: light-dark(#5f5f5c, #a3a39f);
+  --accent: light-dark(#11111112, #f5f5f417);
+  --accent-foreground: var(--foreground);
+  --code: light-dark(#1111111a, #f5f5f424); /* behind commands; see-through, so it shows on every card */
+  --destructive: light-dark(#c42b2b, #ee5b5b);
+  --destructive-foreground: light-dark(#ffffff, #111111);
+  --overlay: #00000077;
+  --border: light-dark(#e2e2df, #2c2c2f);
+  --input: light-dark(#8a8a86, #6c6c70);
+  --ring: var(--foreground);
+
+  /* The one main card on a page. */
+  --card-main: light-dark(#e6e6e3, #262628);
+  --border-main: light-dark(#d2d2ce, #3a3a3d);
+
+  /* Uptime states and gap causes. Always used with their pattern. */
+  --state-recording: light-dark(#3c923f, #55b559);
+  --state-stopped: light-dark(#0c59df, #5b93f5);
+  --state-stopped-fill: light-dark(#b9d0f7, #1f3d70);
+  --state-asleep: light-dark(#8d8d89, #7c7c80);
+  --state-unexpected: light-dark(#cf3333, #ee5b5b);
+
+  /* Metrics. A line runs from -low at 0% to -high at 100%. */
+  --cpu: light-dark(#7431b4, #a678e6);
+  --cpu-low: light-dark(#a078d4, #8a5cc4);
+  --cpu-high: light-dark(#55209a, #c9a3f7);
+  --memory: light-dark(#f99900, #d98a00);
+  --memory-low: light-dark(#f99900, #c27a00);
+  --memory-high: light-dark(#cf6a00, #ffb13b);
+  --gpu: light-dark(#038f7f, #12a594); /* reserved: #69 */
+
+  /* Usage steps for bars: below 10%, below 25%, below 50%, 50% and over. */
+  --cpu-1: light-dark(#c9b2e8, #5f3f8a);
+  --cpu-2: light-dark(#a27bd6, #7f55b8);
+  --cpu-3: light-dark(#7431b4, #a678e6);
+  --cpu-4: light-dark(#4b1684, #d2b2fa);
+  --memory-1: light-dark(#fcd08a, #7a4f08);
+  --memory-2: light-dark(#f99900, #b06f00);
+  --memory-3: light-dark(#d97a00, #e39512);
+  --memory-4: light-dark(#a85200, #ffc15e);
+
+  /* Anomaly shading. Dark: the episode finished. Light: still going, or its end was not observed. */
+  --cpu-anomaly: light-dark(#cfb4ec, #553480);
+  --cpu-anomaly-open: light-dark(#f0e7fa, #2c2138);
+  --memory-anomaly: light-dark(#fdcd85, #6f4a10);
+  --memory-anomaly-open: light-dark(#fff0d9, #33281a);
+  --sampling-delay: var(--state-unexpected);
+
+  --font-sans: "Geist", "Segoe UI", sans-serif;
+  --font-mono: "Geist Mono", "Consolas", monospace;
+  --text-small: 12px;
+  --text-body: 14px;
+  --text-section: 16px;
+  --text-title: 26px;
+  --text-number: 28px;
+
+  --radius: 10px;
+  --radius-card: 16px;
+  --gap: 12px;
+  --card-padding: 18px 20px;
+  --row-height: 36px;
+  --sidebar: 212px;
+  --sidebar-collapsed: 56px;
+  --panel: 300px;
+  --panel-collapsed: 44px;
+  --pattern-size: 6px; /* spacing of the dots and stripes that mark recording states */
+}
+
+/* Makes the values above available as Tailwind classes, such as bg-card-main, rounded-card and text-title.
+   Browsers ignore this block; Tailwind reads it. Import this file after Tailwind and outside any CSS layer. */
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-card-main: var(--card-main);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-code: var(--code);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-overlay: var(--overlay);
+  --color-border-main: var(--border-main);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-cpu: var(--cpu);
+  --color-memory: var(--memory);
+  --color-gpu: var(--gpu);
+  --color-state-recording: var(--state-recording);
+  --color-state-stopped: var(--state-stopped);
+  --color-state-stopped-fill: var(--state-stopped-fill);
+  --color-state-asleep: var(--state-asleep);
+  --color-state-unexpected: var(--state-unexpected);
+  --color-cpu-low: var(--cpu-low);
+  --color-cpu-high: var(--cpu-high);
+  --color-cpu-1: var(--cpu-1);
+  --color-cpu-2: var(--cpu-2);
+  --color-cpu-3: var(--cpu-3);
+  --color-cpu-4: var(--cpu-4);
+  --color-cpu-anomaly: var(--cpu-anomaly);
+  --color-cpu-anomaly-open: var(--cpu-anomaly-open);
+  --color-memory-low: var(--memory-low);
+  --color-memory-high: var(--memory-high);
+  --color-memory-1: var(--memory-1);
+  --color-memory-2: var(--memory-2);
+  --color-memory-3: var(--memory-3);
+  --color-memory-4: var(--memory-4);
+  --color-memory-anomaly: var(--memory-anomaly);
+  --color-memory-anomaly-open: var(--memory-anomaly-open);
+  --color-sampling-delay: var(--sampling-delay);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --radius-card: var(--radius-card);
+  --text-small: var(--text-small);
+  --text-body: var(--text-body);
+  --text-section: var(--text-section);
+  --text-title: var(--text-title);
+  --text-number: var(--text-number);
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
+}
