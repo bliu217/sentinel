@@ -90,6 +90,13 @@ public:
     void run(std::stop_token stop);
     /** Perform due work; useful when an embedding host owns its event loop. */
     void poll();
+    /**
+     * Save these process groups on every tick from the next sampling pass on, in place of those tracked
+     * before. Callable from any thread: it waits for neither collection nor storage, nor holds them up.
+     */
+    void trackProcessGroups(std::vector<std::wstring> groups);
+    /** Report a failure outside sampling as a diagnostic, in UTF-8. Call it before monitoring starts. */
+    void reportFailure(std::string source, std::string operation, std::string message);
     /** Obtain an independent consistent copy without waiting for collection/storage. */
     [[nodiscard]] MonitoringStatus read() const;
     /** The current monitoring state alone, without copying the snapshot and diagnostics. */

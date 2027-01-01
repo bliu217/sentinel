@@ -91,6 +91,9 @@ struct Monitor::Impl {
     detail::RuntimeInputs inputs;
     mutable std::mutex statusMutex;
     std::mutex pollMutex;
+    /** Guards `trackedProcessGroups`, and only while they are copied. */
+    std::mutex trackedMutex;
+    std::vector<std::wstring> trackedProcessGroups;
     MonitoringStatus status;
     std::unique_ptr<detail::MonitoringEngine> engine;
     detection::AnomalyDetector detector;
@@ -130,6 +133,7 @@ struct Monitor::Impl {
     Impl(MonitoringConfig value, std::filesystem::path log, detail::RuntimeInputs runtime)
         : config(std::move(value)), logPath(std::move(log)), inputs(std::move(runtime)) {
         config.validate();
+        trackedProcessGroups = config.trackedProcessGroups;
         if (!inputs.createEngine || !inputs.steadyNow || !inputs.utcNow || !inputs.subscribePower || !inputs.awakeNow) {
             throw std::invalid_argument("Monitoring requires engine, clock, and power inputs");
         }
@@ -344,6 +348,11 @@ struct Monitor::Impl {
         if (hasRecovered) report("recovery", "complete", "New generation saved; gap ended; previous failure retained");
     }
 
+    [[nodiscard]] std::vector<std::wstring> copyTrackedProcessGroups() {
+        const std::lock_guard lock(trackedMutex);
+        return trackedProcessGroups;
+    }
+
     void collectPass() {
         const detail::SamplingPass pass = engine->collect();
         updateCollection(pass);
@@ -362,7 +371,7 @@ struct Monitor::Impl {
         tick.system = pass.system.sample;
         if (pass.processes.sample) {
             tick.processes = telemetry::selectProcessGroups(telemetry::aggregateProcesses(*pass.processes.sample),
-                config.topProcessGroupsPerMetric, config.pinnedProcessGroups);
+                config.topProcessGroupsPerMetric, copyTrackedProcessGroups());
         }
         if (tick.system) {
             const telemetry::SampleTime observedAt{tick.system->timestamp, tick.system->utcTimestamp};
@@ -489,6 +498,15 @@ Monitor::Monitor(MonitoringConfig config, std::filesystem::path diagnosticLog, d
 Monitor::~Monitor() = default;
 
 void Monitor::poll() { impl_->poll(); }
+
+void Monitor::trackProcessGroups(std::vector<std::wstring> groups) {
+    const std::lock_guard lock(impl_->trackedMutex);
+    impl_->trackedProcessGroups.swap(groups);
+}
+
+void Monitor::reportFailure(std::string source, std::string operation, std::string message) {
+    impl_->report(std::move(source), std::move(operation), std::move(message), std::nullopt, true);
+}
 
 MonitoringStatus Monitor::read() const {
     const std::lock_guard lock(impl_->statusMutex);

@@ -560,6 +560,26 @@ TEST_F(McpServerTest, NoToolStopsTheOwner) {
     EXPECT_EQ(stops, 0);
 }
 
+TEST_F(McpServerTest, NoToolReadsOrChangesTheSettings) {
+    std::atomic<int> asked{0};
+    const sentinel::monitoring::MonitoringOwner owner([] { return sentinel::monitoring::MonitoringStatus{}; }, channel,
+        [&](const std::string&, const json&) -> std::optional<sentinel::monitoring::MethodAnswer> {
+            ++asked;
+            return json::object();
+        });
+    static_cast<void>(initialize());
+    const json tools = request(2, "tools/list").at("result").at("tools");
+    for (const json& tool : tools) {
+        EXPECT_EQ(tool.at("annotations").at("readOnlyHint"), true) << tool.dump();
+    }
+    int id = 3;
+    for (const char* method : {"settings", "setMaxDatabaseSize", "trackProcessGroup", "untrackProcessGroup"}) {
+        EXPECT_EQ(callTool(id++, method, {{"name", "a.exe"}, {"maxDatabaseSizeMiB", 1}}).at("error").at("code"), -32602) << method;
+        EXPECT_EQ(request(id++, method, {{"name", "a.exe"}}).at("error").at("code"), -32601) << method;
+    }
+    EXPECT_EQ(asked, 0);
+}
+
 TEST_F(McpServerTest, StatusOverFortyThousandCharactersIsReplacedByAdviceOnNarrowingTheRequest) {
     // Twenty selected process groups with 2,500-character names make a status of over 50,000 characters.
     detail::SamplingPass pass = typicalPass();

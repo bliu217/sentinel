@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace sentinel::telemetry {
@@ -32,10 +33,16 @@ struct ProcessGroupSnapshot {
  * group, and a group's own name in any case names it as grouping spells it (`cursor` is Cursor).
  */
 [[nodiscard]] std::wstring canonicalProcessGroupName(const std::wstring& requested);
+/** Whether two canonical names mean one group: they do whatever their case, in any script. */
+[[nodiscard]] bool isSameProcessGroupName(std::wstring_view left, std::wstring_view right);
 [[nodiscard]] ProcessGroupSnapshot aggregateProcesses(const ProcessSnapshot& snapshot);
+/**
+ * Keep the `topPerMetric` busiest groups by CPU and by working set, and those of `trackedGroups`, which
+ * are matched as `canonicalProcessGroupName` and `isSameProcessGroupName` do.
+ */
 [[nodiscard]] ProcessGroupSnapshot selectProcessGroups(
     ProcessGroupSnapshot snapshot,
     std::size_t topPerMetric,
-    const std::vector<std::wstring>& pinnedGroups);
+    const std::vector<std::wstring>& trackedGroups);
 
 }  // namespace sentinel::telemetry

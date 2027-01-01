@@ -6,6 +6,7 @@ add_executable(sentinel_tests
     text_encoding_test.cpp
     persistence_test.cpp
     monitoring_test.cpp
+    settings_test.cpp
 )
 set_target_properties(sentinel_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 target_link_libraries(sentinel_tests PRIVATE sentinel_engine sentinel_client GTest::gtest_main)

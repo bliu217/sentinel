@@ -4,7 +4,6 @@
 #include "background_owner.h"
 #include "channel.h"
 #include "sentinel/monitoring/client.h"
-#include "sentinel/monitoring_config.h"
 #include "sentinel/text_encoding.h"
 
 #include <nlohmann/json.hpp>
@@ -12,6 +11,8 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -63,11 +64,6 @@ private:
     HelperErrorKind kind_;
 };
 
-/** An exception's message as UTF-8: one with a path or Windows's own text is in the ANSI code page. */
-[[nodiscard]] std::string describe(const std::exception& error) {
-    return text::toUtf8(text::fromAnsiCodePage(error.what()));
-}
-
 [[nodiscard]] Json errorReply(HelperErrorKind kind, std::string message) {
     return {{"error", {{"source", "helper"}, {"kind", nameOf(kind)}, {"message", std::move(message)}}}};
 }
@@ -81,9 +77,9 @@ private:
     } catch (const monitoring::NoOwnerError&) {
         return errorReply(HelperErrorKind::NotRunning, "No Sentinel monitoring owner is running");
     } catch (const monitoring::ConnectionError& error) {
-        return errorReply(HelperErrorKind::ConnectionFailed, describe(error));
+        return errorReply(HelperErrorKind::ConnectionFailed, text::messageOf(error));
     } catch (const std::exception& error) {
-        return errorReply(HelperErrorKind::InternalError, describe(error));
+        return errorReply(HelperErrorKind::InternalError, text::messageOf(error));
     } catch (...) {
         return errorReply(HelperErrorKind::InternalError, "The helper failed for an unknown reason");
     }
@@ -105,38 +101,22 @@ void answer(const LineWriter& write, const Json& id, const Action& action) noexc
     }
 }
 
-/** Ask the owner for one of its methods; the reply holds its result or its typed error, unchanged. */
-[[nodiscard]] Json query(const std::string& method, const Json& params) {
-    const monitoring::MonitoringClient client(launch::monitoringChannel());
-    monitoring::Response response;
-    try {
-        response = client.request(method, params);
-    } catch (const std::invalid_argument& error) {
-        throw HelperError(HelperErrorKind::RequestTooLarge, error.what());
-    }
-    if (!response.error) return {{"result", std::move(*response.result)}};
-    // From the raw answer, so that a field or kind this helper predates reaches the app too.
-    Json error = Json::parse(response.raw).at("error");
-    error["source"] = "owner";
-    return {{"error", std::move(error)}};
-}
-
 /** Start the owner in the background, as `sentinel start --background` does. */
 [[nodiscard]] Json startOwner() {
     try {
         const launch::OwnerLifetime lifetime =
-            launch::startBackgroundOwner(MonitoringConfig{}.maxDatabaseSizeMiB, launch::monitoringChannel());
+            launch::startBackgroundOwner(std::nullopt, launch::monitoringChannel());
         return {{"result", {{"mayEndWithCaller", lifetime == launch::OwnerLifetime::MayEndWithCaller}}}};
     } catch (const monitoring::OwnerAlreadyRunningError& error) {
-        throw HelperError(HelperErrorKind::AlreadyRunning, describe(error));
+        throw HelperError(HelperErrorKind::AlreadyRunning, text::messageOf(error));
     } catch (const launch::MissingBackgroundExecutableError& error) {
-        throw HelperError(HelperErrorKind::MissingExecutable, describe(error));
+        throw HelperError(HelperErrorKind::MissingExecutable, text::messageOf(error));
     } catch (const launch::OwnerEndedError& error) {
-        throw HelperError(HelperErrorKind::OwnerEnded, describe(error));
+        throw HelperError(HelperErrorKind::OwnerEnded, text::messageOf(error));
     } catch (const launch::OwnerNotAnsweringError& error) {
-        throw HelperError(HelperErrorKind::NotAnswering, describe(error));
+        throw HelperError(HelperErrorKind::NotAnswering, text::messageOf(error));
     } catch (const std::runtime_error& error) {
-        throw HelperError(HelperErrorKind::LaunchFailed, describe(error));
+        throw HelperError(HelperErrorKind::LaunchFailed, text::messageOf(error));
     }
 }
 
@@ -156,9 +136,9 @@ void answer(const LineWriter& write, const Json& id, const Action& action) noexc
         return {{"result", {{"entry", {{"command", text::toUtf8(entry->command)},
             {"hasExecutable", entry->hasExecutable}, {"startupApps", nameOf(entry->startupApps)}}}}}};
     } catch (const launch::MissingBackgroundExecutableError& error) {
-        throw HelperError(HelperErrorKind::MissingExecutable, describe(error));
+        throw HelperError(HelperErrorKind::MissingExecutable, text::messageOf(error));
     } catch (const std::runtime_error& error) {
-        throw HelperError(HelperErrorKind::AutostartFailed, describe(error));
+        throw HelperError(HelperErrorKind::AutostartFailed, text::messageOf(error));
     }
 }
 
@@ -200,6 +180,33 @@ private:
     std::deque<std::function<void()>> tasks_;
     bool isRunning_{false};
 };
+
+/** Runs whatever reads or changes the sign-in entry, in the order sent. */
+[[nodiscard]] OrderedTasks& autostartTasks() {
+    static OrderedTasks tasks;
+    return tasks;
+}
+
+/** Ask the owner for one of its methods; the reply holds its result or its typed error, unchanged. */
+[[nodiscard]] Json query(const std::string& method, const Json& params) {
+    monitoring::Response response;
+    try {
+        response = launch::requestForUser(launch::monitoringChannel(), method, params, [](const auto& change) {
+            const auto task = std::make_shared<std::packaged_task<void()>>(change);
+            autostartTasks().add([task] { (*task)(); });
+            task->get_future().get();
+        });
+    } catch (const std::invalid_argument& error) {
+        throw HelperError(HelperErrorKind::RequestTooLarge, error.what());
+    } catch (const launch::SignInEntryNotUpdatedError& error) {
+        throw HelperError(HelperErrorKind::AutostartFailed, text::messageOf(error));
+    }
+    if (!response.error) return {{"result", std::move(*response.result)}};
+    // From the raw answer, so that a field or kind this helper predates reaches the app too.
+    Json error = Json::parse(response.raw).at("error");
+    error["source"] = "owner";
+    return {{"error", std::move(error)}};
+}
 
 /** Parse one line; a discarded value when it is not JSON or is nested too deeply. */
 [[nodiscard]] Json parse(std::string_view line) {
@@ -243,13 +250,12 @@ void dispatch(const Json& request, const LineWriter& write) {
     }
     // Not on this thread, which a registered executable on an unresponsive network path would hold up, but
     // one after another, so that changes happen in the order sent.
-    static OrderedTasks autostartTasks;
     const auto addAutostart = [&](std::optional<launch::AutostartEntry> (*carryOut)()) {
-        autostartTasks.add([=] { answer(write, id, [&] { return answerAutostart(carryOut); }); });
+        autostartTasks().add([=] { answer(write, id, [&] { return answerAutostart(carryOut); }); });
     };
     if (command == "autostartStatus") return addAutostart(launch::readAutostart);
     if (command == "autostartEnable") {
-        return addAutostart([] { return std::optional(launch::enableAutostart(std::nullopt)); });
+        return addAutostart([] { return std::optional(launch::enableAutostart()); });
     }
     if (command == "autostartDisable") {
         return addAutostart([] { launch::disableAutostart(); return launch::readAutostart(); });
