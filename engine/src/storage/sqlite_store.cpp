@@ -1940,12 +1940,18 @@ bool HistoryPacker::step(Clock::time_point now, const std::function<bool()>& sho
 
 std::optional<TickRun> HistoryPacker::findRun(Clock::time_point now, const std::function<bool()>& shouldStop) {
     const std::chrono::milliseconds length = TICK_BLOCK_LENGTH / (1 << halvings_);
-    if (const auto found = store_.findPackableTicks(now - RECENT_HISTORY, length, shouldStop)) return found;
+    /** A block of one stretch needs only one summary. */
+    const auto endWithStretch = [](const TickRun& run) {
+        return TickRun{run.firstUtcMilliseconds,
+            std::min(run.endUtcMilliseconds, findStretchStart(run.firstUtcMilliseconds) + SUMMARY_STRETCH.count())};
+    };
+    if (const auto found = store_.findPackableTicks(now - RECENT_HISTORY, length, shouldStop)) return endWithStretch(*found);
     if (passedOver_.empty()) return std::nullopt;
     const auto& [run, failedAt] = passedOver_.front();
     // A clock that moved backwards says nothing about how long ago it was.
     if (now >= failedAt && now - failedAt < PASSED_OVER_INTERVAL) return std::nullopt;
-    return TickRun{run.firstUtcMilliseconds, std::min(run.endUtcMilliseconds, run.firstUtcMilliseconds + length.count())};
+    return endWithStretch({run.firstUtcMilliseconds,
+        std::min(run.endUtcMilliseconds, run.firstUtcMilliseconds + length.count())});
 }
 
 void HistoryPacker::passOver(const TickRun& run, Clock::time_point now) {

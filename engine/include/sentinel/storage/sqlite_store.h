@@ -318,9 +318,10 @@ public:
     [[nodiscard]] std::optional<TickRun> findPackableTicks(std::chrono::system_clock::time_point before,
         std::chrono::milliseconds length, const std::function<bool()>& shouldStop = {});
     /**
-     * Pack the ticks of `run` that still have rows into one losslessly compressed block (ADR 0009), and return
-     * how many they are, or nothing when they would need more space packed than the size cap leaves. Packed
-     * ticks keep their ids and anomalies and read back unchanged. Without success every tick stays as it was.
+     * Pack the ticks of `run` that still have rows into one losslessly compressed block (ADR 0009), save the
+     * history summary of each 5-minute stretch they are in, and return how many ticks they are, or nothing when
+     * they would need more space packed than the size cap leaves. Packed ticks keep their ids and anomalies and
+     * read back unchanged. Without success every tick stays as it was, and no summary is saved.
      *
      * Packing gives way: it throws `SQLITE_INTERRUPT` soon after `shouldStop` returns true, and
      * `SQLITE_BUSY` at once when another connection is writing. Only the commit that ends it is not cut
@@ -400,6 +401,11 @@ public:
      * `SQLiteError` when a block it needs is damaged or in a newer format, or when any block is damaged so
      * that the time of its ticks is unknown.
      *
+     * Series and rankings over more than 24 hours use the history summaries saved with packed ticks instead of
+     * these ticks, where a whole block lies in the range, and a series only when its buckets line up with the
+     * summaries' 5-minute stretches. The answer is the same, except for how averages and sums are rounded.
+     * It then needs no block that a summary stands in for, so damage to such a block's ticks goes unnoticed.
+     *
      * Only one thread at a time may use a reader.
      */
     explicit SQLiteReader(const std::filesystem::path& path, std::function<bool()> shouldStop = {});
@@ -468,8 +474,8 @@ class HistoryPacker {
 public:
     explicit HistoryPacker(SQLiteStore& store) : store_(store) {}
     /**
-     * Pack at most one block of the ticks older than an hour at `now`, and give the space it freed back to
-     * the file. Soon after `shouldStop` returns true it gives up, to go on at the next call, and packs fewer
+     * Pack at most one block of the ticks older than an hour at `now`, all of one 5-minute stretch that a history
+     * summary covers, and give the space it freed back to the file. Soon after `shouldStop` returns true it gives up, to go on at the next call, and packs fewer
      * ticks at a time until calls have been long enough for a while. Returns whether there may be more to do;
      * otherwise a call is worth it once more ticks have aged or the write-ahead log has grown.
      *

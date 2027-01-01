@@ -1081,6 +1081,44 @@ TEST_F(MonitoringTest, APackingFailureIsReportedOnceADayAndRetriedWithoutInterru
     EXPECT_EQ(reported().size(), 3u);
 }
 
+TEST_F(MonitoringTest, AFailureToSaveAHistorySummaryIsReportedAndLeavesMonitoringAndTheTicksAsTheyWere) {
+    const auto database = directory / "sentinel.db";
+    std::vector<SavedGroupTick> ticks;
+    for (int second = 0; second < 300; ++second) ticks.push_back({second * 1000, {{L"Cursor", 5, 1000, 500, 3, 2}}});
+    saveGroupTicks(database, ticks);
+    {
+        // Gives the database its tables of packed history.
+        sentinel::storage::SQLiteStore store(database);
+        const auto run = store.findPackableTicks(std::chrono::system_clock::time_point{300s}, 150s);
+        ASSERT_EQ(store.packTicks(run.value()), 150);
+    }
+    sqlite3* db{};
+    ASSERT_EQ(sqlite3_open16(database.c_str(), &db), SQLITE_OK);
+    EXPECT_EQ(sqlite3_exec(db, "CREATE TRIGGER failure BEFORE INSERT ON history_summaries "
+        "BEGIN SELECT RAISE(ABORT,'no summary'); END", nullptr, nullptr, nullptr), SQLITE_OK);
+    sqlite3_close(db);
+    auto runtime = inputs();
+    runtime.createEngine = [&] {
+        return std::make_unique<ControlledCollection>(detail::createWindowsEngine({}, database), pass);
+    };
+    Monitor monitor({}, directory / "diagnostics.log", std::move(runtime));
+    for (int second = 4100; second < 4110; ++second) {
+        now = std::chrono::steady_clock::time_point{std::chrono::seconds(second)};
+        monitor.poll();
+        now += 20ms;
+        monitor.poll();
+    }
+    const MonitoringStatus status = monitor.read();
+    EXPECT_EQ(status.health.state, MonitoringState::Operating);
+    EXPECT_EQ(status.generation, 1u);
+    EXPECT_EQ(status.snapshot->sequence, 10u);
+    ASSERT_TRUE(status.health.lastFailure);
+    EXPECT_EQ(status.health.lastFailure->source, "persistence");
+    EXPECT_EQ(status.health.lastFailure->operation, "packing");
+    EXPECT_NE(status.health.lastFailure->message.find("no summary"), std::string::npos) << status.health.lastFailure->message;
+    EXPECT_EQ(countTicksInRows(database, 300 * 1000), 150);
+}
+
 TEST_F(MonitoringTest, MaintenanceFailuresPublishButUnresolvedCommitsDoNot) {
     hasMaintenanceFailure = true;
     Monitor monitor({}, directory / "diagnostics.log", inputs());
