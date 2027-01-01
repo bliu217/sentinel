@@ -1605,6 +1605,64 @@ TEST(SQLiteReader, ReadsEachTickOnceWhileTicksArePacked) {
     EXPECT_EQ(countRows(database, "ticks"), 0);
 }
 
+TEST(ArchiveManager, AddsTheSameRecordsFromUnpackedHalfPackedAndPackedHistory) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    saveVariedTicks(store, 1000, 1900);
+    sentinel::storage::ArchiveManager archive(directory.path / "archive");
+    const std::vector<sentinel::storage::ArchiveSelection> selections = {
+        {.from = at(0), .to = at(2000), .includeSamples = true},
+        // Both ends cut through a block, once everything is packed.
+        {.from = at(1123), .to = at(1777), .includeSamples = true},
+        {.from = at(1100), .to = at(1200), .applications = {L"cursor.exe", L"\u8BB0\u4E8B\u672C.exe"},
+            .eventTypes = {sentinel::detection::EventType::HighCpu}, .includeSamples = true}};
+    const auto addAll = [&](const std::string& state) {
+        const sentinel::storage::SQLiteReader history(database);
+        for (std::size_t index = 0; index < selections.size(); ++index) {
+            const std::string project = state + "-" + std::to_string(index);
+            archive.createProject(project, project);
+            archive.addToProject(project, selections[index], history);
+        }
+    };
+    const auto expectSameAsUnpacked = [&](const std::string& state) {
+        for (std::size_t index = 0; index < selections.size(); ++index) {
+            for (const char* file : {"anomalies.jsonl", "samples.jsonl"}) {
+                SCOPED_TRACE(state + "-" + std::to_string(index) + " " + file);
+                const auto folder = [&](const std::string& name) {
+                    return directory.path / "archive" / (name + "-" + std::to_string(index)) / file;
+                };
+                const std::string unpacked = contents(folder("unpacked"));
+                EXPECT_FALSE(unpacked.empty());
+                EXPECT_TRUE(contents(folder(state)) == unpacked);
+            }
+        }
+    };
+    addAll("unpacked");
+    EXPECT_EQ(lines(directory.path / "archive" / "unpacked-0" / "samples.jsonl").size(), 900u);
+    EXPECT_EQ(lines(directory.path / "archive" / "unpacked-1" / "samples.jsonl").size(), 654u);
+    EXPECT_EQ(lines(directory.path / "archive" / "unpacked-0" / "anomalies.jsonl").size(), 36u);
+
+    ASSERT_EQ(store.packOldestTicks(at(1301)), 300);
+    addAll("half-packed");
+    expectSameAsUnpacked("half-packed");
+    while (store.packOldestTicks(at(3000)) != 0) {}
+    ASSERT_EQ(countRows(database, "ticks"), 0);
+    addAll("packed");
+    expectSameAsUnpacked("packed");
+
+    // What was added before packing is recognised after it.
+    const std::string added = contents(directory.path / "archive" / "half-packed-0" / "samples.jsonl");
+    const sentinel::storage::SQLiteReader history(database);
+    for (std::size_t index = 0; index < selections.size(); ++index) {
+        archive.addToProject("unpacked-" + std::to_string(index), selections[index], history);
+        archive.addToProject("half-packed-" + std::to_string(index), selections[index], history);
+    }
+    EXPECT_TRUE(contents(directory.path / "archive" / "unpacked-0" / "samples.jsonl") == added);
+    expectSameAsUnpacked("half-packed");
+    expectSameAsUnpacked("packed");
+}
+
 TEST(ArchiveManager, WritesFilteredJsonlAndDeduplicatesRepeatedAdds) {
     TemporaryDirectory directory;
     sentinel::storage::SQLiteStore store(directory.path / "sentinel.db");
