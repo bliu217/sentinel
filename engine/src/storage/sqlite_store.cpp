@@ -790,7 +790,7 @@ public:
         std::vector<TickBlockEntry> found;
         if (!data_) return found;
         Statement entries(db_, "SELECT id," TICK_BLOCK_HEADER_COLUMNS " FROM tick_blocks "
-            "INDEXED BY tick_blocks_header ORDER BY first_utc_ms,id");
+            "INDEXED BY tick_blocks_header ORDER BY first_utc_ms");
         while (entries.stepRow()) {
             const TickBlockEntry entry = readEntry(entries);
             if (!isIntact(entry.header)) throwDamaged();
