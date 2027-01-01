@@ -282,14 +282,19 @@ public:
     /** Record that the monitoring owner stopped cleanly, so the next owner start reads its downtime as OwnerStopped. */
     void recordCleanStop(std::chrono::system_clock::time_point now);
     /**
-     * Delete ticks before `cutoff` with their anomalies, the anomalies observed before it whose tick's row
-     * is already gone, and the gaps that ended by then; a gap spanning the cutoff keeps only its part from
-     * the cutoff on. Gaps are then recorded since no earlier than `cutoff`.
+     * Delete ticks before `cutoff`, packed or not, with their anomalies, the anomalies observed before it
+     * whose tick is already gone, and the gaps that ended by then; a gap spanning the cutoff keeps only its
+     * part from the cutoff on. Gaps are then recorded since no earlier than `cutoff`. A block that spans the
+     * cutoff is packed again without the deleted ticks, which can take the database slightly past its cap
+     * until `enforceCap`. A block that cannot be read is deleted once every tick it could hold is before
+     * `cutoff`, or never when its description is damaged, since its age is then unknown.
      */
     void pruneBefore(std::chrono::system_clock::time_point cutoff);
     /**
-     * Delete the oldest ticks with their anomalies, and the gaps before the oldest one kept, until the
-     * database fits its cap. Anomalies whose tick's row is already gone are left to retention.
+     * Delete the oldest ticks, packed or not, with their anomalies, and the gaps before the oldest one
+     * kept, until the database fits its cap. Throws when it does not fit even with only the latest tick.
+     * Blocks that cannot be read go in their turn. Anomalies whose tick is already gone, or was in such a
+     * block, are left to retention.
      */
     void enforceCap();
     /**
@@ -298,8 +303,7 @@ public:
      * `before` is packed, so no tick from then on is, and repeated calls do not leave small blocks.
      * 0 means no such run is left. Packed ticks keep their ids and anomalies and read back unchanged.
      * A failure throws and leaves every tick as it was. Ticks with per-process rows from old versions
-     * are never packed. So far only `readTicks` and a retried save see packed ticks: history queries,
-     * retention, the size cap and `recordOwnerStart` do not, so no owner may pack yet.
+     * are never packed. History queries and `recordOwnerStart` do not see packed ticks yet, so no owner may pack.
      */
     [[nodiscard]] std::int64_t packOldestTicks(std::chrono::system_clock::time_point before);
     [[nodiscard]] std::vector<StoredTick> readTicks(
@@ -315,7 +319,8 @@ public:
     [[nodiscard]] JournalSettings journalSettings() const;
 
 private:
-    [[nodiscard]] bool deleteOldest(std::int64_t count);
+    /** Delete some of the oldest ticks as `enforceCap` describes, or return false when only the latest is left. */
+    [[nodiscard]] bool deleteOldest();
     /** Forget gaps before `cutoffUtcMilliseconds` and advance the time gaps are recorded since to it. */
     void forgetGapsBefore(std::int64_t cutoffUtcMilliseconds);
     [[nodiscard]] std::uint64_t allocatedBytes() const;
