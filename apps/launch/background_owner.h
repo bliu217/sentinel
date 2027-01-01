@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -40,6 +41,9 @@ inline constexpr const wchar_t* LAUNCHED_BY_CALLER = L"--launched-by-cli";
 /** Exit code of a `sentinel-background` launched that way when an owner is already running; others fail with 1. */
 inline constexpr int OWNER_ALREADY_RUNNING_EXIT_CODE = 2;
 
+/** The option of `sentinel-background` that limits the database size for one run. */
+inline constexpr const wchar_t* DATABASE_SIZE_OPTION = L"--max-db-size-mib";
+
 /** What the life of a background owner depends on. */
 enum class OwnerLifetime {
     /** Nothing here is known to end it with the process that started it. */
@@ -50,11 +54,13 @@ enum class OwnerLifetime {
 
 /**
  * Start a monitoring owner on `channel` with the `sentinel-background.exe` beside this executable,
- * independent of this process and, where Windows allows it, of its terminal, keeping to a database
- * size cap already checked by `configWithDatabaseSizeCap`. Returns once that owner answers `status`.
+ * independent of this process and, where Windows allows it, of its terminal. It keeps to
+ * `maxDatabaseSizeMiB`, already checked by `parseDatabaseSizeLimit`, for this run, or to its saved limit
+ * when none is given. Returns once that owner answers `status`.
  * Otherwise throws `OwnerAlreadyRunningError`, `MissingBackgroundExecutableError`, `OwnerEndedError`,
  * `OwnerNotAnsweringError`, or, when Windows does not run the executable, another `std::runtime_error`.
  */
-[[nodiscard]] OwnerLifetime startBackgroundOwner(std::uint64_t maxDatabaseSizeMiB, const std::wstring& channel);
+[[nodiscard]] OwnerLifetime startBackgroundOwner(std::optional<std::uint64_t> maxDatabaseSizeMiB,
+    const std::wstring& channel);
 
 }  // namespace sentinel::launch

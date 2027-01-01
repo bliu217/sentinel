@@ -170,10 +170,13 @@ std::filesystem::path backgroundExecutable() {
     return std::filesystem::path(path).replace_filename(L"sentinel-background.exe");
 }
 
-OwnerLifetime startBackgroundOwner(std::uint64_t maxDatabaseSizeMiB, const std::wstring& channel) {
+OwnerLifetime startBackgroundOwner(std::optional<std::uint64_t> maxDatabaseSizeMiB, const std::wstring& channel) {
     const monitoring::MonitoringClient client(channel);
-    const BackgroundProcess owner = launch(std::wstring(LAUNCHED_BY_CALLER) + L" --max-db-size-mib " +
-        std::to_wstring(maxDatabaseSizeMiB), client);
+    std::wstring arguments = LAUNCHED_BY_CALLER;
+    if (maxDatabaseSizeMiB) {
+        arguments += L" " + std::wstring(DATABASE_SIZE_OPTION) + L" " + std::to_wstring(*maxDatabaseSizeMiB);
+    }
+    const BackgroundProcess owner = launch(arguments, client);
     const auto deadline = std::chrono::steady_clock::now() + ANSWER_WAIT;
     while (std::chrono::steady_clock::now() < deadline) {
         // Another owner may be the one answering, while the new one is about to be refused.

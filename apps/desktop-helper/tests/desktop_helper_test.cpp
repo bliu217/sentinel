@@ -217,6 +217,7 @@ protected:
             nullptr, value, &size));
         return value;
     }
+    void registerCommand(const std::wstring& command) const { registerSignInCommand(registry, command); }
     /** Ask the owner for one of its methods through the helper. */
     [[nodiscard]] json query(const std::string& method, const json& params = json::object()) const {
         return helper->ask({{"command", "query"}, {"method", method}, {"params", params}});
@@ -581,6 +582,63 @@ TEST_F(DesktopHelperTest, AutostartThatCannotBeChangedSaysWhy) {
     EXPECT_EQ(errorOf(reply), "helper:AutostartFailed");
     EXPECT_NE(reply.dump().find("260"), std::string::npos) << reply.dump();
     EXPECT_EQ(registeredCommand(), L"");
+}
+
+TEST_F(DesktopHelperTest, SettingsAreReadAndChangedThroughTheRunningOwnerWithItsRefusals) {
+    EXPECT_EQ(errorOf(query("settings")), "helper:NotRunning");
+    EXPECT_EQ(errorOf(query("setMaxDatabaseSize", {{"maxDatabaseSizeMiB", 512}})), "helper:NotRunning");
+    ASSERT_TRUE(helper->ask({{"command", "start"}}).contains("result"));
+
+    EXPECT_EQ(query("trackProcessGroup", {{"name", "cursor.exe"}}).at("result").at("trackedProcessGroups"), json({"Cursor"}));
+    EXPECT_EQ(errorOf(query("trackProcessGroup", {{"name", "CURSOR"}})), "owner:InvalidParams");
+    EXPECT_EQ(errorOf(query("trackProcessGroup", {{"name", ""}})), "owner:InvalidParams");
+    const json changed = query("setMaxDatabaseSize", {{"maxDatabaseSizeMiB", 512}});
+    EXPECT_EQ(changed.at("result").at("maxDatabaseSizeMiB"), json({{"saved", 512}, {"inUse", 2048}, {"default", 2048}}));
+    EXPECT_EQ(query("settings").at("result"), changed.at("result"));
+    EXPECT_EQ(registeredCommand(), L"");
+
+    // A start by the helper names no limit of its own, so it uses the saved one.
+    ASSERT_EQ(MonitoringClient(channel).stopOwner(5s), StopOutcome::Exited);
+    ASSERT_TRUE(helper->ask({{"command", "start"}}).contains("result"));
+    EXPECT_EQ(query("settings").at("result").at("maxDatabaseSizeMiB").at("inUse"), 512);
+    EXPECT_EQ(query("untrackProcessGroup", {{"name", "Cursor"}}).at("result").at("trackedProcessGroups"), json::array());
+}
+
+TEST_F(DesktopHelperTest, ChangingTheLimitRemovesOneFromAnExistingSignInCommandAndNothingElseDoes) {
+    const std::wstring path = L"\"C:\\another folder\\sentinel-background.exe\"";
+    const std::wstring withLimit = path + L" --max-db-size-mib 64";
+    registerCommand(withLimit);
+    EXPECT_EQ(errorOf(query("setMaxDatabaseSize", {{"maxDatabaseSizeMiB", 512}})), "helper:NotRunning");
+    ASSERT_TRUE(helper->ask({{"command", "start"}}).contains("result"));
+    EXPECT_EQ(errorOf(query("setMaxDatabaseSize", {{"maxDatabaseSizeMiB", 0}})), "owner:InvalidParams");
+    EXPECT_TRUE(query("trackProcessGroup", {{"name", "a.exe"}}).contains("result"));
+    EXPECT_EQ(registeredCommand(), withLimit);
+
+    EXPECT_TRUE(query("setMaxDatabaseSize", {{"maxDatabaseSizeMiB", 512}}).contains("result"));
+    EXPECT_EQ(registeredCommand(), path);
+
+    // Enabling again is no change of the limit.
+    registerCommand(withLimit);
+    EXPECT_TRUE(helper->ask({{"command", "autostartEnable"}}).contains("result"));
+    EXPECT_EQ(registeredCommand(), quote(backgroundExecutable) + L" --max-db-size-mib 64");
+
+    // Without one of Sentinel's limits there is nothing to remove.
+    registerCommand(path + L" --other 64");
+    EXPECT_TRUE(query("setMaxDatabaseSize", {{"maxDatabaseSizeMiB", 256}}).contains("result"));
+    EXPECT_EQ(registeredCommand(), path + L" --other 64");
+}
+
+TEST_F(DesktopHelperTest, LimitThatWasSavedButStaysInTheSignInCommandIsAnAutostartFailure) {
+    registerCommand(quote(backgroundExecutable) + L" --max-db-size-mib 64");
+    ASSERT_TRUE(helper->ask({{"command", "start"}}).contains("result"));
+    json reply;
+    {
+        const ReadOnlySignInEntry entry(registry);
+        reply = query("setMaxDatabaseSize", {{"maxDatabaseSizeMiB", 512}});
+    }
+    EXPECT_EQ(errorOf(reply), "helper:AutostartFailed");
+    EXPECT_NE(reply.dump().find("The limit was saved"), std::string::npos) << reply.dump();
+    EXPECT_EQ(query("settings").at("result").at("maxDatabaseSizeMiB").at("saved"), 512);
 }
 
 TEST(DesktopHelperLinkTest, HelperLinksNoSqliteOrCollectorCode) {

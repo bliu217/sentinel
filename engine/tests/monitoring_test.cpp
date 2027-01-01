@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 #include <windows.h>
 #include <aclapi.h>
+#include <winioctl.h>
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
 
@@ -4207,6 +4208,21 @@ protected:
     [[nodiscard]] std::pair<DWORD, std::string> installedCli(const std::wstring& arguments) const {
         return runCliPrinting(arguments, directory / "installed-output.txt", installation / "sentinel.exe");
     }
+    /** What the running owner answers to a settings method, which it must carry out. */
+    [[nodiscard]] nlohmann::json settings(const std::string& method = "settings",
+        const nlohmann::json& params = nlohmann::json::object()) const {
+        const Response response = MonitoringClient(channel).request(method, params);
+        EXPECT_TRUE(response.result) << response.raw;
+        return response.result.value_or(nlohmann::json());
+    }
+    /** The size limit in use by the owner that `start` starts, which is then stopped. */
+    [[nodiscard]] nlohmann::json limitInUseAfter(const std::function<void()>& start) const {
+        start();
+        EXPECT_TRUE(waitUntilOperating());
+        nlohmann::json limit = settings().at("maxDatabaseSizeMiB").at("inUse");
+        EXPECT_EQ(installedCli(L"stop").first, 0u);
+        return limit;
+    }
     /** Save 150 ticks from the last hour, about 3 MiB, which only a size cap can remove. */
     void saveHistoryBeyondACap() const {
         std::vector<SavedGroupTick> ticks;
@@ -4520,6 +4536,166 @@ TEST_F(BackgroundOwnerTest, StartFailsAfterTenSecondsWhenTheOwnerDoesNotAnswer) 
     EXPECT_TRUE(waitUntilOperating());
 }
 
+TEST_F(BackgroundOwnerTest, SavedSettingsSurviveOwnersAndAStartCommandsLimitAppliesToThatRunOnly) {
+    saveHistoryBeyondACap();
+    const auto startInBackground = [&](const std::wstring& options = L"") {
+        EXPECT_EQ(installedCli(L"start --background" + options).first, 0u);
+    };
+    std::unique_ptr<ChildProcess> process;
+    EXPECT_EQ(limitInUseAfter([&] {
+        startInBackground();
+        EXPECT_EQ(settings("setMaxDatabaseSize", {{"maxDatabaseSizeMiB", 512}}).at("maxDatabaseSizeMiB"),
+            nlohmann::json({{"saved", 512}, {"inUse", 2048}, {"default", 2048}}));
+        static_cast<void>(settings("trackProcessGroup", {{"name", "Cursor.exe"}}));
+    }), 2048);
+
+    EXPECT_EQ(limitInUseAfter([&] { startInBackground(L" --max-db-size-mib 64"); }), 64);
+    EXPECT_EQ(limitInUseAfter([&] { startInBackground(); }), 512);
+    EXPECT_EQ(limitInUseAfter([&] { process = startOwner(); }), 512);
+    // As at sign-in, when nobody reads what it prints.
+    EXPECT_EQ(limitInUseAfter([&] { process = std::make_unique<ChildProcess>(quote(backgroundExecutable)); }), 512);
+    EXPECT_EQ(limitInUseAfter([&] {
+        process = std::make_unique<ChildProcess>(quote(installation / "sentinel.exe") + L" start --max-db-size-mib 64", true);
+    }), 64);
+
+    startInBackground();
+    ASSERT_TRUE(waitUntilOperating());
+    EXPECT_EQ(countSavedTicks(), 150);
+    EXPECT_EQ(settings("setMaxDatabaseSize", {{"maxDatabaseSizeMiB", 1}}), nlohmann::json::parse(R"({
+        "maxDatabaseSizeMiB": {"saved": 1, "inUse": 512, "default": 2048}, "trackedProcessGroups": ["Cursor"]})"));
+    ASSERT_EQ(installedCli(L"stop").first, 0u);
+    startInBackground();
+    ASSERT_TRUE(waitUntilOperating());
+    // The saved limit is kept to, not only reported.
+    EXPECT_LT(countSavedTicks(), 150);
+}
+
+TEST_F(BackgroundOwnerTest, TrackingAQuietGroupSavesItWithoutARestartOrANewGeneration) {
+    // A copy of this size and idleness is never among the busiest: it only waits at a gate.
+    const std::filesystem::path quiet = installation / "Quiet-Group.exe";
+    std::filesystem::copy_file(executableDirectory() / "sentinel_test_background.exe", quiet);
+    ASSERT_EQ(installedCli(L"start --background").first, 0u);
+    ASSERT_TRUE(waitUntilOperating());
+    const Gate gate(START_GATE, channel);
+    const ChildProcess running(quote(quiet));
+    const std::string ownerId = MonitoringClient(channel).read().ownerId;
+    const auto isSaved = [&] {
+        const MonitoringStatus status = MonitoringClient(channel).read();
+        return std::ranges::any_of(status.snapshot->processes->groups,
+            [](const auto& group) { return group.name == L"quiet-group.exe"; });
+    };
+    std::this_thread::sleep_for(2500ms);
+    EXPECT_FALSE(isSaved());
+
+    static_cast<void>(settings("trackProcessGroup", {{"name", "QUIET-GROUP.EXE"}}));
+
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!isSaved() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(50ms);
+    EXPECT_TRUE(isSaved());
+    const MonitoringStatus status = MonitoringClient(channel).read();
+    EXPECT_EQ(status.ownerId, ownerId);
+    EXPECT_EQ(status.generation, 1u);
+}
+
+TEST_F(BackgroundOwnerTest, DamagedSettingsFileIsReportedAndMonitoringStartsWithDefaults) {
+    std::ofstream(directory / "settings.json") << R"({"formatVersion": 1, "maxDatabaseSizeMiB": 5)";
+
+    ASSERT_EQ(installedCli(L"start --background").first, 0u);
+
+    ASSERT_TRUE(waitUntilOperating());
+    const MonitoringStatus status = MonitoringClient(channel).read();
+    EXPECT_EQ(status.health.state, MonitoringState::Operating);
+    const auto reported = std::ranges::find(status.diagnostics, "settings", &Diagnostic::source);
+    ASSERT_NE(reported, status.diagnostics.end());
+    EXPECT_NE(reported->message.find("settings.json is damaged"), std::string::npos) << reported->message;
+    ASSERT_TRUE(status.health.lastFailure);
+    EXPECT_EQ(status.health.lastFailure->source, "settings");
+    // A second start, which is refused, does not report it again.
+    EXPECT_EQ(installedCli(L"start --background").first, 1u);
+    const std::string log = readFile(directory / "diagnostics.log");
+    EXPECT_NE(log.find("settings.json is damaged"), std::string::npos);
+    EXPECT_EQ(log.find("settings.json is damaged"), log.rfind("settings.json is damaged"));
+    EXPECT_EQ(settings().at("maxDatabaseSizeMiB"), nlohmann::json({{"saved", nullptr}, {"inUse", 2048}, {"default", 2048}}));
+}
+
+/** Makes whoever opens `file` to read it wait until this goes. */
+class HeldFile {
+public:
+    explicit HeldFile(const std::filesystem::path& file)
+        : broken_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+          file_(CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+              OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr)) {
+        operation_.hEvent = broken_.get();
+        // Windows holds up an open that breaks this lock until its holder answers, which this never does.
+        if (DeviceIoControl(file_.get(), FSCTL_REQUEST_OPLOCK_LEVEL_1, nullptr, 0, nullptr, 0, nullptr, &operation_) ||
+            GetLastError() != ERROR_IO_PENDING) throw std::runtime_error("Cannot hold the file");
+    }
+    ~HeldFile() {
+        file_.reset();
+        WaitForSingleObject(broken_.get(), 5000);
+    }
+    HeldFile(const HeldFile&) = delete;
+    HeldFile& operator=(const HeldFile&) = delete;
+private:
+    Handle broken_;
+    OVERLAPPED operation_{};
+    Handle file_;
+};
+
+TEST_F(BackgroundOwnerTest, OwnerReadsTheSettingsOnlyOnceNoOtherOwnerCanStillChangeThem) {
+    std::ofstream(directory / "settings.json")
+        << R"({"formatVersion": 1, "maxDatabaseSizeMiB": 512, "trackedProcessGroups": []})";
+    const std::wstring ownership = L"Global\\Sentinel-" + currentUserSid() + L"-" + channel;
+    std::unique_ptr<ChildProcess> owner;
+    {
+        const HeldFile settingsFile(directory / "settings.json");
+        owner = std::make_unique<ChildProcess>(quote(backgroundExecutable));
+        // The owner cannot get past reading the settings, so it is the only owner by then, or too late.
+        bool isOwner = false;
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (!isOwner && std::chrono::steady_clock::now() < deadline) {
+            isOwner = Handle(OpenMutexW(SYNCHRONIZE, FALSE, ownership.c_str())) != nullptr;
+            std::this_thread::sleep_for(10ms);
+        }
+        EXPECT_TRUE(isOwner) << "It reads settings that an earlier owner may still change";
+        EXPECT_THROW(static_cast<void>(MonitoringClient(channel).read()), NoOwnerError) << "The file was not held";
+    }
+    ASSERT_TRUE(waitUntilOperating());
+    EXPECT_EQ(settings().at("maxDatabaseSizeMiB").at("inUse"), 512);
+}
+
+TEST_F(BackgroundOwnerTest, OwnerKilledWhileItSavesSettingsLeavesTheOldOrTheNewOnesWhole) {
+    for (int round = 0; round < 8; ++round) {
+        ASSERT_EQ(installedCli(L"start --background").first, 0u);
+        const BackgroundOwner owner(channel);
+        const std::uint64_t first = settings().at("maxDatabaseSizeMiB").at("inUse");
+        EXPECT_EQ(MonitoringClient(channel).read().health.lastFailure, std::nullopt);
+        std::atomic<std::uint64_t> answered{first};
+        std::atomic<std::uint64_t> sent{first};
+        std::thread changing([&] {
+            try {
+                while (true) {
+                    const std::uint64_t next = ++sent;
+                    if (!MonitoringClient(channel).request("setMaxDatabaseSize", {{"maxDatabaseSizeMiB", next}}).result) return;
+                    answered = next;
+                }
+            } catch (const ConnectionError&) {}
+        });
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (answered == first && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(1ms);
+        // At a different point of a later change in each round.
+        std::this_thread::sleep_for(round * 3ms);
+        owner.kill();
+        changing.join();
+
+        // Whole, and no older than the last change that was answered.
+        const nlohmann::json kept = nlohmann::json::parse(readFile(directory / "settings.json"));
+        EXPECT_GT(answered, first);
+        EXPECT_GE(kept.at("maxDatabaseSizeMiB"), answered.load());
+        EXPECT_LE(kept.at("maxDatabaseSizeMiB"), sent.load());
+    }
+}
+
 /**
  * `sentinel autostart` with a registry location of this test's own in place of the user's
  * `Software\Microsoft\Windows\CurrentVersion`, so it never reads or writes the real sign-in entries.
@@ -4581,10 +4757,7 @@ protected:
         for (std::string line; std::getline(log, line);) found.push_back(nlohmann::json::parse(line));
         return found;
     }
-    void registerCommand(const std::wstring& command) const {
-        ASSERT_EQ(RegSetKeyValueW(HKEY_CURRENT_USER, runKey.c_str(), L"Sentinel", REG_SZ, command.c_str(),
-            static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))), ERROR_SUCCESS);
-    }
+    void registerCommand(const std::wstring& command) const { registerSignInCommand(registry, command); }
 };
 
 TEST_F(AutostartTest, EnableRegistersTheBackgroundExecutableAndDisableRemovesItLeavingTheSessionAlone) {
@@ -4618,13 +4791,124 @@ TEST_F(AutostartTest, DisableSucceedsWhenThereIsNothingToRemove) {
     EXPECT_EQ(installedCli(L"autostart disable").first, 0u);
 }
 
-TEST_F(AutostartTest, EnableAgainReplacesTheCommandAndDropsASizeCapNoLongerGiven) {
-    ASSERT_EQ(installedCli(L"autostart enable --max-db-size-mib 512").first, 0u);
-    EXPECT_EQ(registeredCommand(), quote(backgroundExecutable) + L" --max-db-size-mib 512");
-    ASSERT_EQ(installedCli(L"autostart enable --max-db-size-mib 64").first, 0u);
-    EXPECT_EQ(registeredCommand(), quote(backgroundExecutable) + L" --max-db-size-mib 64");
+TEST_F(AutostartTest, EnableWithALimitHasTheRunningOwnerSaveItAndLeavesItOutOfTheCommand) {
+    // From an earlier version, whose limit would override the saved one at sign-in.
+    registerCommand(L"\"C:\\earlier\\sentinel-background.exe\" --max-db-size-mib 256");
+    ASSERT_EQ(installedCli(L"start --background").first, 0u);
+
+    const auto [code, printed] = installedCli(L"autostart enable --max-db-size-mib 512");
+
+    EXPECT_EQ(code, 0u) << printed;
+    EXPECT_NE(printed.find("512 MiB"), std::string::npos) << printed;
+    EXPECT_EQ(registeredCommand(), quote(backgroundExecutable));
+    EXPECT_EQ(settings().at("maxDatabaseSizeMiB"), nlohmann::json({{"saved", 512}, {"inUse", 2048}, {"default", 2048}}));
+    EXPECT_EQ(installedCli(L"stop").first, 0u);
+    std::unique_ptr<ChildProcess> started;
+    EXPECT_EQ(limitInUseAfter([&] { started = signIn(); }), 512);
+}
+
+TEST_F(AutostartTest, EnableWithALimitButNoOwnerIsRefusedWithoutAnyChangeAndWithoutALimitStillWorks) {
+    const auto expectRefused = [&](const std::optional<std::wstring>& command) {
+        const auto [code, printed] = installedCli(L"autostart enable --max-db-size-mib 512");
+        EXPECT_EQ(code, 1u) << printed;
+        EXPECT_NE(printed.find("start --background"), std::string::npos) << printed;
+        EXPECT_EQ(registeredCommand(), command);
+        EXPECT_FALSE(std::filesystem::exists(directory / "settings.json"));
+    };
+    expectRefused(std::nullopt);
+
     ASSERT_EQ(installedCli(L"autostart enable").first, 0u);
     EXPECT_EQ(registeredCommand(), quote(backgroundExecutable));
+    expectRefused(quote(backgroundExecutable));
+    registerCommand(quote(backgroundExecutable) + L" --max-db-size-mib 64");
+    expectRefused(quote(backgroundExecutable) + L" --max-db-size-mib 64");
+}
+
+TEST_F(AutostartTest, EnableWithALimitChangesNothingWhenTheOwnerCannotSaveItOrTheEntryCannotBeMade) {
+    registerCommand(L"earlier");
+    {
+        const ScriptedOwner tooOld(channel, R"({"protocol":2,"error":{"kind":"UnknownMethod","message":"Unknown method"}})");
+        const auto [code, printed] = installedCli(L"autostart enable --max-db-size-mib 512");
+        EXPECT_EQ(code, 1u) << printed;
+        EXPECT_NE(printed.find("too old"), std::string::npos) << printed;
+        EXPECT_EQ(registeredCommand(), L"earlier");
+    }
+    ASSERT_EQ(installedCli(L"start --background").first, 0u);
+    std::filesystem::rename(backgroundExecutable, installation / "moved.exe");
+    const auto [code, printed] = installedCli(L"autostart enable --max-db-size-mib 512");
+    EXPECT_EQ(code, 1u) << printed;
+    EXPECT_NE(printed.find("sentinel-background.exe is missing"), std::string::npos) << printed;
+    EXPECT_EQ(registeredCommand(), L"earlier");
+    EXPECT_EQ(settings().at("maxDatabaseSizeMiB").at("saved"), nullptr);
+}
+
+TEST_F(AutostartTest, EnableSaysTheLimitWasSavedWhenTheEntryCannotThenBeChanged) {
+    const std::wstring earlier = L"\"C:\\earlier\\sentinel-background.exe\" --max-db-size-mib 64";
+    registerCommand(earlier);
+    ASSERT_EQ(installedCli(L"start --background").first, 0u);
+    const ReadOnlySignInEntry entry(registry);
+
+    const auto [code, printed] = installedCli(L"autostart enable --max-db-size-mib 512");
+
+    EXPECT_EQ(code, 1u) << printed;
+    EXPECT_NE(printed.find("The limit was saved"), std::string::npos) << printed;
+    EXPECT_NE(printed.find("sign-in entry was not updated"), std::string::npos) << printed;
+    EXPECT_NE(printed.find("Cannot write the autostart entry"), std::string::npos) << printed;
+    EXPECT_EQ(registeredCommand(), earlier);
+    EXPECT_EQ(settings().at("maxDatabaseSizeMiB").at("saved"), 512);
+}
+
+TEST_F(AutostartTest, QueryThatChangesTheLimitRemovesOneFromTheSignInEntryAndARefusedOrFailedOneDoesNot) {
+    const std::wstring path = L"\"C:\\another folder\\sentinel-background.exe\"";
+    const std::wstring withLimit = path + L" --max-db-size-mib 64";
+    registerCommand(withLimit);
+    const auto setLimit = [&](int mebibytes) {
+        return installedCli(L"query setMaxDatabaseSize --params " + jsonArgument({{"maxDatabaseSizeMiB", mebibytes}}));
+    };
+    EXPECT_EQ(setLimit(512).first, 1u) << "No owner is running";
+    EXPECT_EQ(registeredCommand(), withLimit);
+    ASSERT_EQ(installedCli(L"start --background").first, 0u);
+    EXPECT_EQ(setLimit(0).first, 2u) << "The owner refuses it";
+    EXPECT_EQ(installedCli(L"query settings").first, 0u);
+    EXPECT_EQ(registeredCommand(), withLimit);
+
+    const auto [code, printed] = setLimit(512);
+
+    EXPECT_EQ(code, 0u) << printed;
+    EXPECT_EQ(nlohmann::json::parse(printed).at("result"), settings());
+    EXPECT_EQ(settings().at("maxDatabaseSizeMiB").at("saved"), 512);
+    EXPECT_EQ(registeredCommand(), path);
+}
+
+TEST_F(AutostartTest, QueryThatSavesTheLimitButCannotRemoveOneFromTheSignInEntrySaysSoAndFails) {
+    const std::wstring withLimit = quote(backgroundExecutable) + L" --max-db-size-mib 64";
+    registerCommand(withLimit);
+    ASSERT_EQ(installedCli(L"start --background").first, 0u);
+    const ReadOnlySignInEntry entry(registry);
+
+    const auto [code, printed] = installedCli(L"query setMaxDatabaseSize --params " +
+        jsonArgument({{"maxDatabaseSizeMiB", 512}}));
+
+    EXPECT_EQ(code, 1u) << printed;
+    EXPECT_NE(printed.find("The limit was saved"), std::string::npos) << printed;
+    EXPECT_NE(printed.find("sign-in entry was not updated"), std::string::npos) << printed;
+    EXPECT_EQ(registeredCommand(), withLimit);
+    EXPECT_EQ(settings().at("maxDatabaseSizeMiB").at("saved"), 512);
+}
+
+TEST_F(AutostartTest, EnableAgainReplacesTheCommandButKeepsTheLimitOfAnEarlierVersion) {
+    registerCommand(L"\"C:\\earlier\\sentinel-background.exe\" --max-db-size-mib 512");
+    const auto [code, printed] = installedCli(L"autostart enable");
+    EXPECT_EQ(code, 0u) << printed;
+    EXPECT_NE(printed.find("512 MiB"), std::string::npos) << printed;
+    EXPECT_EQ(registeredCommand(), quote(backgroundExecutable) + L" --max-db-size-mib 512");
+
+    // Anything else is not a limit that works, so it goes.
+    for (const std::wstring& options : {L" --max-db-size-mib 0", L" --max-db-size-mib", L" --unknown 5", L""}) {
+        registerCommand(L"\"C:\\earlier\\sentinel-background.exe\"" + options);
+        ASSERT_EQ(installedCli(L"autostart enable").first, 0u);
+        EXPECT_EQ(registeredCommand(), quote(backgroundExecutable)) << options;
+    }
 }
 
 TEST_F(AutostartTest, EnableChangesNothingWhenItIsRefused) {
@@ -4648,9 +4932,8 @@ TEST_F(AutostartTest, EnableChangesNothingWhenItIsRefused) {
 }
 
 TEST_F(AutostartTest, EnableRefusesACommandLongerThanTheTwoHundredSixtyCharactersWindowsAllows) {
-    const std::wstring cap = L" --max-db-size-mib 512";
-    // The quoted path and the cap come to exactly 260 characters in the first folder.
-    const std::size_t folderLength = 260 - cap.size() - std::wstring(L"\"\\sentinel-background.exe\"").size();
+    // The quoted path comes to exactly 260 characters in the first folder.
+    const std::size_t folderLength = 260 - std::wstring(L"\"\\sentinel-background.exe\"").size();
     const std::wstring parent = (directory / L"").wstring();
     ASSERT_LT(parent.size(), folderLength);
     const std::filesystem::path fits = parent + std::wstring(folderLength - parent.size(), L'a');
@@ -4661,7 +4944,7 @@ TEST_F(AutostartTest, EnableRefusesACommandLongerThanTheTwoHundredSixtyCharacter
         std::ofstream(folder / "sentinel-background.exe") << "only its presence matters";
     }
     const auto enableFrom = [&](const std::filesystem::path& folder) {
-        return runCliPrinting(L"autostart enable" + cap, directory / "output.txt", folder / "sentinel.exe");
+        return runCliPrinting(L"autostart enable", directory / "output.txt", folder / "sentinel.exe");
     };
 
     const auto [code, printed] = enableFrom(fits);
@@ -4672,13 +4955,14 @@ TEST_F(AutostartTest, EnableRefusesACommandLongerThanTheTwoHundredSixtyCharacter
     const auto [longCode, refused] = enableFrom(tooLong);
     EXPECT_EQ(longCode, 1u) << refused;
     EXPECT_NE(refused.find("260"), std::string::npos) << refused;
-    EXPECT_EQ(registeredCommand(), quote(fits / "sentinel-background.exe") + cap);
+    EXPECT_EQ(registeredCommand(), quote(fits / "sentinel-background.exe"));
 }
 
 TEST_F(AutostartTest, StatusSaysWhetherAutostartIsOnWithItsCommandAndWhetherTheExecutableExists) {
     EXPECT_EQ(status(), "Autostart: off\r\n");
 
-    ASSERT_EQ(installedCli(L"autostart enable --max-db-size-mib 512").first, 0u);
+    // As an earlier version registered it.
+    registerCommand(quote(backgroundExecutable) + L" --max-db-size-mib 512");
     const std::string command = "\"" + sentinel::text::toUtf8(backgroundExecutable.wstring()) + "\" --max-db-size-mib 512";
     EXPECT_EQ(status(), "Autostart: on\r\nCommand: " + command + "\r\nExecutable: found\r\nStartup apps: on\r\n");
 
@@ -4713,9 +4997,10 @@ TEST_F(AutostartTest, StatusAndEnableSayWhenStartupAppsHasTheEntryOffAndNeverCha
         EXPECT_NE(printed.find("Startup apps: off"), std::string::npos) << printed;
         EXPECT_NE(printed.find("Task Manager"), std::string::npos) << printed;
 
-        const auto [code, enabled] = installedCli(L"autostart enable --max-db-size-mib 64");
+        registerCommand(L"earlier");
+        const auto [code, enabled] = installedCli(L"autostart enable");
         EXPECT_EQ(code, 0u) << enabled;
-        EXPECT_EQ(registeredCommand(), quote(backgroundExecutable) + L" --max-db-size-mib 64");
+        EXPECT_EQ(registeredCommand(), quote(backgroundExecutable));
         EXPECT_NE(enabled.find("turn it back on in Task Manager"), std::string::npos) << enabled;
         EXPECT_EQ(enabled.find("Autostart is on"), std::string::npos) << enabled;
 
@@ -4778,7 +5063,7 @@ private:
     HANDLE pipe_;
 };
 
-TEST_F(AutostartTest, TheRegisteredCommandStartsAnOwnerWithItsSizeCapThatStopsWithSentinelStop) {
+TEST_F(AutostartTest, TheRegisteredCommandStartsAnOwnerThatStopsWithSentinelStopAndALimitItContainsKeepsWorking) {
     saveHistoryBeyondACap();
     const auto countTicksAfterSignIn = [&] {
         const auto started = signIn();
@@ -4795,7 +5080,7 @@ TEST_F(AutostartTest, TheRegisteredCommandStartsAnOwnerWithItsSizeCapThatStopsWi
 
     ASSERT_EQ(installedCli(L"autostart enable").first, 0u);
     EXPECT_EQ(countTicksAfterSignIn(), 150);
-    ASSERT_EQ(installedCli(L"autostart enable --max-db-size-mib 1").first, 0u);
+    registerCommand(quote(backgroundExecutable) + L" --max-db-size-mib 1");
     const int capped = countTicksAfterSignIn();
     EXPECT_GE(capped, 0);
     EXPECT_LT(capped, 150);
@@ -4825,7 +5110,7 @@ TEST_F(AutostartTest, AFailedStartAtSignInIsLoggedAndReportedUntilAnOwnerStarts)
     ASSERT_EQ(installedCli(L"autostart disable").first, 0u);
     const std::string latest = status();
     EXPECT_NE(latest.find("Autostart: off"), std::string::npos) << latest;
-    EXPECT_NE(latest.find("Invalid database size cap"), std::string::npos) << latest;
+    EXPECT_NE(latest.find("Invalid database size limit"), std::string::npos) << latest;
     EXPECT_EQ(latest.find(reason), std::string::npos) << latest;
 
     ASSERT_EQ(installedCli(L"start --background").first, 0u);

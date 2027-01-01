@@ -3,6 +3,7 @@
 #include "channel.h"
 #include "sentinel/monitoring/client.h"
 #include "sentinel/monitoring/owner_host.h"
+#include "sentinel/monitoring_config.h"
 #include "sentinel/paths.h"
 #include "sentinel/storage/archive_manager.h"
 #include "sentinel/storage/sqlite_store.h"
@@ -182,8 +183,8 @@ void printUsage() {
 
 /** Print the owner's raw response; a typed error exits with QUERY_REFUSED, a transport failure with 1. */
 [[nodiscard]] int queryCommand(const std::string& method, const nlohmann::json& params) {
-    const sentinel::monitoring::MonitoringClient client(sentinel::launch::monitoringChannel());
-    const sentinel::monitoring::Response response = client.request(method, params);
+    const sentinel::monitoring::Response response =
+        sentinel::launch::requestForUser(sentinel::launch::monitoringChannel(), method, params);
     std::cout << response.raw << '\n';
     return response.error ? QUERY_REFUSED : 0;
 }
@@ -203,22 +204,20 @@ void printUsage() {
 
 [[nodiscard]] int startCommand(int argc, char* argv[]) {
     bool isBackground = false;
-    std::optional<std::string> databaseSizeCap;
+    std::optional<std::uint64_t> databaseSizeLimit;
     for (int index = 2; index < argc; ++index) {
         const std::string_view option = argv[index];
         if (option == "--background" && !isBackground) {
             isBackground = true;
-        } else if (option == "--max-db-size-mib" && !databaseSizeCap && index + 1 < argc) {
-            databaseSizeCap = argv[++index];
+        } else if (option == "--max-db-size-mib" && !databaseSizeLimit && index + 1 < argc) {
+            databaseSizeLimit = sentinel::parseDatabaseSizeLimit(argv[++index]);
         } else {
             printUsage(); return 1;
         }
     }
-    const sentinel::MonitoringConfig config = databaseSizeCap ?
-        sentinel::monitoring::configWithDatabaseSizeCap(*databaseSizeCap) : sentinel::MonitoringConfig{};
     if (isBackground) {
         const sentinel::launch::OwnerLifetime lifetime =
-            sentinel::launch::startBackgroundOwner(config.maxDatabaseSizeMiB, sentinel::launch::monitoringChannel());
+            sentinel::launch::startBackgroundOwner(databaseSizeLimit, sentinel::launch::monitoringChannel());
         std::cout << "Sentinel monitoring owner started in the background\n";
         if (lifetime == sentinel::launch::OwnerLifetime::MayEndWithCaller) {
             std::cerr << "Warning: the owner may end with this terminal, which ends everything started from it; "
@@ -228,7 +227,7 @@ void printUsage() {
     }
     // Reports the stop when it goes, by which time the host has ended the worker and pipe owner.
     const ConsoleStopHandler console;
-    sentinel::monitoring::runOwner(config, sentinel::launch::monitoringChannel(), console.stopRequested());
+    sentinel::monitoring::runOwner(databaseSizeLimit, sentinel::launch::monitoringChannel(), console.stopRequested());
     return 0;
 }
 
@@ -297,14 +296,32 @@ void printText(const std::string& text) {
     return 0;
 }
 
+/** Have the running owner save `mebibytes` as the limit that owners started without the option use. */
+void saveDatabaseSizeLimit(std::uint64_t mebibytes) {
+    using namespace sentinel::monitoring;
+    try {
+        const Response response = MonitoringClient(sentinel::launch::monitoringChannel())
+            .request(SET_MAX_DATABASE_SIZE_METHOD, {{"maxDatabaseSizeMiB", mebibytes}});
+        if (!response.error) return;
+        if (response.error->kind != ErrorKind::UnknownMethod) throw RequestError(*response.error);
+        throw std::runtime_error("The running monitoring owner is too old to save a size limit, so nothing was changed; "
+            "stop it, and start it again from this version");
+    } catch (const NoOwnerError&) {
+        throw std::runtime_error("Only a running monitoring owner can save a size limit, so nothing was changed; "
+            "start Sentinel first, with `sentinel start --background`");
+    }
+}
+
 [[nodiscard]] int autostartEnableCommand(int argc, char* argv[]) {
-    std::optional<std::uint64_t> databaseSizeCap;
+    std::optional<std::uint64_t> databaseSizeLimit;
     if (argc == 5 && std::string_view(argv[3]) == "--max-db-size-mib") {
-        databaseSizeCap = sentinel::monitoring::configWithDatabaseSizeCap(argv[4]).maxDatabaseSizeMiB;
+        databaseSizeLimit = sentinel::parseDatabaseSizeLimit(argv[4]);
     } else if (argc != 3) {
         printUsage(); return 1;
     }
-    const sentinel::launch::AutostartEntry entry = sentinel::launch::enableAutostart(databaseSizeCap);
+    const sentinel::launch::AutostartEntry entry = databaseSizeLimit ?
+        sentinel::launch::enableAutostart([&] { saveDatabaseSizeLimit(*databaseSizeLimit); }) :
+        sentinel::launch::enableAutostart();
     switch (entry.startupApps) {
     case sentinel::launch::StartupAppsSwitch::On:
         std::cout << "Autostart is on: monitoring will start at each sign-in\n";
@@ -317,6 +334,13 @@ void printText(const std::string& text) {
         std::cout << "Autostart is registered, but Windows may not run it: Sentinel cannot tell whether it is on; "
                      "check Startup apps in Task Manager\n";
         break;
+    }
+    if (databaseSizeLimit) {
+        std::cout << "The database size limit of " << *databaseSizeLimit << " MiB is saved. "
+                     "It applies when monitoring next starts\n";
+    } else if (entry.maxDatabaseSizeMiB) {
+        std::cout << "The entry keeps its database size limit of " << *entry.maxDatabaseSizeMiB << " MiB, "
+                     "which overrides the saved one at sign-in; `--max-db-size-mib` saves a limit instead\n";
     }
     std::cout << "This command did not start monitoring now; `sentinel start --background` does\n";
     return 0;

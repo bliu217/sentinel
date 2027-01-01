@@ -463,7 +463,7 @@ TEST(ProcessAggregator, TopByCpuSelectionUsesPartialGroupCpu) {
     EXPECT_EQ(selected.groups[0].name, L"Cursor");
 }
 
-TEST(ProcessAggregator, RetainsPinnedGroupsAndTopCpuAndMemory) {
+TEST(ProcessAggregator, RetainsTrackedGroupsAndTopCpuAndMemory) {
     ProcessGroupSnapshot snapshot;
     snapshot.groups = {
         {.name = L"Cursor", .cpuUsagePercent = 1.0, .workingSetBytes = 1},
@@ -481,7 +481,7 @@ TEST(ProcessAggregator, RetainsPinnedGroupsAndTopCpuAndMemory) {
     EXPECT_EQ(selected.groups[3].name, L"memory.exe");
 }
 
-TEST(ProcessAggregator, UnpinnedGroupsHaveNoSpecialTreatment) {
+TEST(ProcessAggregator, UntrackedGroupsHaveNoSpecialTreatment) {
     ProcessGroupSnapshot snapshot;
     snapshot.groups = {
         {.name = L"Cursor", .cpuUsagePercent = 1.0, .workingSetBytes = 1},

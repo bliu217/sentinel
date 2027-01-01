@@ -6,6 +6,7 @@ add_library(sentinel_engine STATIC
     src/monitoring/monitor.cpp
     src/monitoring/history.cpp
     src/monitoring/diagnostic_log.cpp
+    src/monitoring/settings.cpp
     src/monitoring/power_notifications.cpp
     src/paths.cpp
     src/telemetry/system_collector.cpp

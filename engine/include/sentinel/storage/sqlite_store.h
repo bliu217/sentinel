@@ -275,21 +275,28 @@ public:
     /**
      * Record that a monitoring owner started at `now`. The first owner start on a database begins
      * gap tracking there: earlier history is never given gaps. Otherwise the time since the last
-     * saved tick is recorded as an OwnerStopped gap when the previous owner recorded a clean stop,
-     * and as OwnerInterrupted when it did not.
+     * saved tick, packed or not, is recorded as an OwnerStopped gap when the previous owner recorded a
+     * clean stop, and as OwnerInterrupted when it did not.
      */
     void recordOwnerStart(std::chrono::system_clock::time_point now);
     /** Record that the monitoring owner stopped cleanly, so the next owner start reads its downtime as OwnerStopped. */
     void recordCleanStop(std::chrono::system_clock::time_point now);
     /**
-     * Delete ticks before `cutoff` with their anomalies, the anomalies observed before it whose tick's row
-     * is already gone, and the gaps that ended by then; a gap spanning the cutoff keeps only its part from
-     * the cutoff on. Gaps are then recorded since no earlier than `cutoff`.
+     * Delete ticks before `cutoff`, packed or not, with their anomalies, the anomalies observed before it
+     * whose tick is already gone, and the gaps that ended by then; a gap spanning the cutoff keeps only its
+     * part from the cutoff on. Gaps are then recorded since no earlier than `cutoff`. A block that spans the
+     * cutoff is packed again without the deleted ticks, which can take the database slightly past its cap
+     * until `enforceCap`. A block that cannot be read is deleted with its anomalies once every tick it
+     * could hold is before `cutoff`. Its description is saved twice, in its row and in an index; only
+     * when both are damaged is its age unknown, and the block never deleted. Damage to one is repaired from
+     * the other when it stands in the way of deleting.
      */
     void pruneBefore(std::chrono::system_clock::time_point cutoff);
     /**
-     * Delete the oldest ticks with their anomalies, and the gaps before the oldest one kept, until the
-     * database fits its cap. Anomalies whose tick's row is already gone are left to retention.
+     * Delete the oldest ticks, packed or not, with their anomalies, and the gaps before the oldest one
+     * kept, until the database fits its cap. Throws when it does not fit even with only the latest tick.
+     * Blocks that cannot be read go in their turn, as `pruneBefore` describes. Anomalies whose tick is
+     * already gone are left to retention.
      */
     void enforceCap();
     /**
@@ -298,8 +305,7 @@ public:
      * `before` is packed, so no tick from then on is, and repeated calls do not leave small blocks.
      * 0 means no such run is left. Packed ticks keep their ids and anomalies and read back unchanged.
      * A failure throws and leaves every tick as it was. Ticks with per-process rows from old versions
-     * are never packed. Every read and a retried save see packed ticks, but so far retention, the size
-     * cap and `recordOwnerStart` do not, so no owner may pack yet.
+     * are never packed.
      */
     [[nodiscard]] std::int64_t packOldestTicks(std::chrono::system_clock::time_point before);
     [[nodiscard]] std::vector<StoredTick> readTicks(
@@ -308,14 +314,13 @@ public:
         std::int64_t afterUtcMilliseconds = INT64_MIN,
         std::int64_t afterId = 0,
         std::int64_t limit = 256) const;
-    /** How many ticks are not packed. */
-    [[nodiscard]] std::int64_t countTicks() const;
     [[nodiscard]] const std::string& storeId() const noexcept { return storeId_; }
     /** Report how this owner connection journals and syncs its writes. */
     [[nodiscard]] JournalSettings journalSettings() const;
 
 private:
-    [[nodiscard]] bool deleteOldest(std::int64_t count);
+    /** Delete some of the oldest ticks as `enforceCap` describes, or return false when only the latest is left. */
+    [[nodiscard]] bool deleteOldest();
     /** Forget gaps before `cutoffUtcMilliseconds` and advance the time gaps are recorded since to it. */
     void forgetGapsBefore(std::int64_t cutoffUtcMilliseconds);
     [[nodiscard]] std::uint64_t allocatedBytes() const;

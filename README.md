@@ -41,7 +41,7 @@ In monitoring status, the process source's `isBaseline` and `hasCpuBaseline` des
 
 The aggregator combines `Cursor.exe` processes into **Cursor** and `vmmemWSL` or `vmmem` (with or without `.exe`) into **WSL**. Other processes are grouped by executable name. It sums working-set bytes and private committed bytes over every member. Group CPU is the clamped sum over the members that had a CPU measurement on that pass, and each group reports its member count and measured-member count, so a new helper process lowers the measured count instead of blanking the group's CPU. Group CPU is unavailable only when no member was measured. History saved before measured-member counts existed reports that count as unknown. Working set is resident memory and may include shared pages, so summed group memory is an estimate rather than exclusive RAM ownership. WSL here refers to its Windows VM host process, not individual Linux processes.
 
-Each pass keeps the top 10 groups by CPU and the top 10 by working set. Additional process groups can be pinned through `MonitoringConfig`.
+Each pass keeps the top 10 groups by CPU and the top 10 by working set. It also keeps every [tracked process group](#settings) that is running, however quiet.
 
 ### Attribution
 
@@ -51,7 +51,7 @@ System and process samples include a UTC timestamp for persistence while keeping
 
 ## Persistence
 
-The monitor writes each available system sample, the selected process groups, and every anomaly event with its captured process-group context to SQLite in one transaction per tick. Selection keeps the top 10 by CPU, the top 10 by working set, and any configured pinned groups, with duplicates stored once. New ticks do not store per-PID process rows. Events keep both the original episode timestamp and the later observation timestamp. The owner's database uses write-ahead logging with normal synchronisation: readers never block its saves, and a power loss can lose roughly the last second of telemetry but cannot corrupt history. Anomalies are stored apart from their tick's row, so removing only that row keeps them until retention expires them; retention and the size cap delete ticks together with their anomalies. Existing databases convert on the owner's next start. Stored event types and states have fixed integer values. The database records its format version, and Sentinel refuses to open one written in a newer format than it understands.
+The monitor writes each available system sample, the selected process groups, and every anomaly event with its captured process-group context to SQLite in one transaction per tick. Selection keeps the top 10 by CPU, the top 10 by working set, and any tracked process groups, with duplicates stored once. New ticks do not store per-PID process rows. Events keep both the original episode timestamp and the later observation timestamp. The owner's database uses write-ahead logging with normal synchronisation: readers never block its saves, and a power loss can lose roughly the last second of telemetry but cannot corrupt history. Anomalies are stored apart from their tick's row, so removing only that row keeps them until retention expires them; retention and the size cap delete ticks together with their anomalies. Existing databases convert on the owner's next start. Stored event types and states have fixed integer values. The database records its format version, and Sentinel refuses to open one written in a newer format than it understands.
 
 The database also records **monitoring gaps**: intervals in which the owner saved no ticks, with their cause, so missing ticks are explained rather than silent:
 
@@ -172,7 +172,7 @@ build-release\sentinel.exe archive create cursor-investigation --name "Cursor la
 build-release\sentinel.exe archive add cursor-investigation --from 2026-09-24T18:00:00Z --to 2026-09-24T19:00:00Z --app cursor.exe --events cpu,memory,collection-lag --include-samples
 ```
 
-Sentinel stores runtime data under `%LOCALAPPDATA%\Sentinel\`, using Windows known folders rather than an environment variable lookup. `sentinel.db` holds system samples, selected process groups, and anomaly events, and `diagnostics.log` holds monitoring diagnostics. Existing per-PID rows from older versions remain readable. Records older than 30 days are removed at startup and then hourly while the owner runs; a 2 GiB default database cap may remove older records sooner. Monitoring gaps go with the ticks around them: a gap that ended before the oldest kept record is removed, one spanning it keeps only its later part, and `recordedSince` advances to that point. The cap covers `sentinel.db` itself; its write-ahead log, `sentinel.db-wal`, is kept to about 4 MiB beyond it. A retention failure while operating is reported as a diagnostic and retried an hour later without interrupting monitoring. The `--max-db-size-mib` option changes that cap for a monitoring run. Persistence failures pause collection and trigger up to three engine recovery attempts after 1, 2, and 4 seconds. The budget replenishes after 60 seconds of successful persistence. Exhaustion leaves the owner reachable in `Failed` until it is stopped, with `sentinel stop`, or Ctrl+C for a foreground owner, and started again.
+Sentinel stores runtime data under `%LOCALAPPDATA%\Sentinel\`, using Windows known folders rather than an environment variable lookup. `sentinel.db` holds system samples, selected process groups, and anomaly events, `settings.json` holds the saved [settings](#settings), and `diagnostics.log` holds monitoring diagnostics. Existing per-PID rows from older versions remain readable. Records older than 30 days are removed at startup and then hourly while the owner runs; a 2 GiB default database cap may remove older records sooner. Monitoring gaps go with the ticks around them: a gap that ended before the oldest kept record is removed, one spanning it keeps only its later part, and `recordedSince` advances to that point. The cap covers `sentinel.db` itself; its write-ahead log, `sentinel.db-wal`, is kept to about 4 MiB beyond it. A retention failure while operating is reported as a diagnostic and retried an hour later without interrupting monitoring. The database size limit can be changed in the [settings](#settings), or with `--max-db-size-mib` for one monitoring run. Persistence failures pause collection and trigger up to three engine recovery attempts after 1, 2, and 4 seconds. The budget replenishes after 60 seconds of successful persistence. Exhaustion leaves the owner reachable in `Failed` until it is stopped, with `sentinel stop`, or Ctrl+C for a foreground owner, and started again.
 
 `archive create` makes a permanent project folder under the Windows Documents known folder at `Sentinel\investigations\`. `archive add` copies records from the half-open UTC range `[from, to)` into `anomalies.jsonl` and, when requested, `samples.jsonl`. Repeating the same selection does not duplicate records. Application names match case-insensitively. An anomaly record contains its captured process groups, while a sample record contains the selected process groups for that tick. An application filter selects matching groups; known executable names such as `cursor.exe` also match their group names. System samples remain in the chosen range. The manifest records project metadata, contents, and committed file lengths so an interrupted append can be repaired on the next add. `archive add` opens the database read-only, without migrating, vacuuming, or writing it, so it works with or without a running owner and never delays the owner's saves. It may leave SQLite's empty `sentinel.db-wal` and `sentinel.db-shm` side files, which the next owner reuses. If an older version of Sentinel was interrupted mid-save, `archive add` asks you to start Sentinel once so the owner can roll that save back. Archives are not pruned with SQLite. Automatic archive rules and generated project READMEs are future work.
 
@@ -192,7 +192,9 @@ them and allow no exception; an owner started there ends with them. The command 
 and prints a warning when it can tell: Windows does not reveal every such case.
 
 `sentinel start` runs the owner in the terminal instead, until it is stopped or the terminal
-closes. Both accept `--max-db-size-mib`.
+closes. Both use the saved database size limit, or the default of 2048 MiB when none is saved (see
+[Settings](#settings)). With `--max-db-size-mib`, either uses that limit for that run instead, and leaves the
+saved one as it is.
 
 A cooperative stop also works during recovery backoff. It is recorded in diagnostics and, as a
 clean stop, in the database, so the next owner reports the downtime as an `OwnerStopped` gap. An
@@ -246,7 +248,7 @@ response envelope. Exit codes:
 | --- | --- |
 | 0 | The owner returned a `result`. |
 | 2 | The owner refused the request with a typed `error`. |
-| 1 | The owner is unreachable, the transport failed, or the command line is invalid (including `--params` that is not JSON). |
+| 1 | The owner is unreachable, the transport failed, the command line is invalid (including `--params` that is not JSON), or a limit was saved that one in the sign-in entry still overrides (see [Settings](#settings)). |
 
 `sentinel status` is the shortcut for `sentinel query status` and uses the same exit
 codes. It now prints the full protocol 2 envelope `{"protocol": 2, "result": {...}}`
@@ -265,6 +267,55 @@ owner and are not transmitted.
 The `stop` method takes no parameters and answers with an empty `result`; the owner begins to
 stop only after answering. It was added without changing the protocol number, so an older owner
 answers `UnknownMethod`. `sentinel stop` is its client. The MCP adapter and the desktop helper offer no way to call it.
+
+### Settings
+
+The owner keeps two settings in `%LOCALAPPDATA%\Sentinel\settings.json`, which only it writes:
+
+- **Database size limit:** how large `sentinel.db` may grow before the oldest history goes. A change applies
+  when the owner next starts.
+- **Tracked process groups:** up to 20 process groups that every tick saves while they are running, however
+  quiet they are. A change applies from the next sampling pass, without a restart.
+
+Four owner methods read and change them, each answered with the settings as they then are:
+
+| Method | Parameters | What it does |
+| --- | --- | --- |
+| `settings` | none | Changes nothing. |
+| `setMaxDatabaseSize` | `maxDatabaseSizeMiB`: a whole number of mebibytes, at least 1 | Saves the limit. |
+| `trackProcessGroup` | `name`: a process group, such as `notepad.exe` | Tracks the group. |
+| `untrackProcessGroup` | `name` | Stops tracking it. History already saved stays. |
+
+```bat
+build-release\sentinel.exe query settings
+build-release\sentinel.exe query setMaxDatabaseSize --params "{\"maxDatabaseSizeMiB\":4096}"
+build-release\sentinel.exe query trackProcessGroup --params "{\"name\":\"notepad.exe\"}"
+```
+
+```json
+{"maxDatabaseSizeMiB": {"saved": 4096, "inUse": 2048, "default": 2048}, "trackedProcessGroups": ["notepad.exe"]}
+```
+
+`saved` is `null` until a limit is saved, and an owner then starts with `default`. `inUse` is the limit this
+owner keeps to, so a `saved` limit that differs from it needs a restart to apply. They also differ while an
+owner runs with a limit from its start command. That limit is never saved. An entry for
+[autostart](#autostart) from an earlier version may contain one, which overrides the saved limit at every sign-in.
+So `sentinel query setMaxDatabaseSize` removes it once the new limit is saved. If it cannot, it says that the limit
+was saved but the entry was not updated, and exits with 1. A change that is refused or fails leaves the entry alone.
+
+Names match as `anomalies` matches them, so `cursor.exe` tracks **Cursor**, and results use canonical names. A
+21st group, a group already tracked, an empty name, and untracking a group that is not tracked are
+`InvalidParams`, as is a size Sentinel cannot keep to. The settings can be read and changed whatever the
+monitoring state, including `Recovering` and `Failed`. Changing them never delays a sampling pass or a save.
+
+A change is answered once it is on disk. If it cannot be saved, the answer is `Unavailable` and nothing
+changes. An interrupted change leaves the old settings or the new ones, never a mixture. With no file, the
+defaults apply. When the file is damaged, the owner reports that as a `settings` diagnostic and monitors with the
+defaults, and the next change replaces the file. When it cannot be read, or a newer version of Sentinel wrote
+it, the owner does the same but refuses changes, so that none overwrites settings that may be good.
+
+An owner from before these methods answers `UnknownMethod`. The MCP adapter offers no way to call them: an
+agent must not change what Sentinel records.
 
 **History queries.** The owner answers history queries itself; clients never open `sentinel.db` (see
 ADR 0003). Each query uses its own read-only connection, separate from collection
@@ -321,7 +372,7 @@ reduced for parts of the range in the future or older than retention, which hold
 no ticks.
 
 A tick saves the process groups its sampling pass selected (the busiest by CPU and by
-memory, plus pinned groups), so a group's statistics cover the ticks that saved it.
+memory, plus tracked process groups), so a group's statistics cover the ticks that saved it.
 Group names in both queries below match as `anomalies` matches them, and results
 always use canonical names. History saved under any name of a group, such as
 `vmmemwsl` for **WSL**, counts as that group.
@@ -451,9 +502,16 @@ sentinel autostart disable
 
 - **Enable:** `enable` registers the `sentinel-background.exe` beside the `sentinel.exe` you run, as the
   value `Sentinel` in your user's `Run` registry key. It fails and changes nothing when that executable is
-  missing, the size cap is invalid, or the command line would exceed the 260 characters Windows allows.
-- **Change:** run `enable` again. It replaces the whole entry, so a size cap you no longer give is dropped.
-  Also run it again from the new folder after moving Sentinel; the entry keeps pointing to the old one.
+  missing or the command line would exceed the 260 characters Windows allows.
+- **Limit the database size:** with `--max-db-size-mib`, `enable` also asks the running owner to save that limit
+  in the [settings](#settings), which applies when an owner next starts, at sign-in or otherwise. The limit is
+  not written into the entry. With no owner running, or one too old to save it, the command fails and changes
+  nothing: run `sentinel start --background` first. If the limit is saved but Windows then refuses the change to
+  the entry, the command says so and fails. Without the option, `enable` needs no owner.
+- **An entry from an earlier version** may contain a limit. It keeps working, and overrides the saved one at
+  sign-in, until you change the limit with `enable --max-db-size-mib`, `sentinel query setMaxDatabaseSize` or the desktop app. Running `enable`
+  without the option keeps it, and says so.
+- **Move:** after moving Sentinel, run `enable` again from the new folder; the entry keeps pointing to the old one.
 - **Remove:** `disable` removes the entry, and succeeds when there is none.
 - **Check:** `status` prints whether autostart is on, the registered command, whether its executable
   exists, and whether Windows has Sentinel off in Startup apps. It exits with 0 whenever it could read all
@@ -471,7 +529,7 @@ itself is unusable. Finding an owner already running is not a failure.
 
 `sentinel-desktop-helper.exe` connects the planned Electron app to Sentinel (ADR 0008). The app's main
 process starts it and exchanges JSON with it over stdin and stdout. It asks the owner for any of its
-methods, starts the owner in the background, and manages autostart. It cannot stop the owner (ADR 0006), and
+methods, including those that change the [settings](#settings), starts the owner in the background, and manages autostart. It cannot stop the owner (ADR 0006), and
 it links no engine code, so it can never open `sentinel.db`.
 
 Each request is one JSON object on one line, in UTF-8, and so is each reply:
@@ -486,17 +544,18 @@ order asked, so give each request in flight an id of its own. Unknown fields of 
 
 | `command` | What it does | `result` |
 | --- | --- | --- |
-| `query` | Sends the owner `method` and, optionally, `params`, as `sentinel query` does. | The owner's `result`, unchanged. |
-| `start` | Starts the owner in the background, as `sentinel start --background` does, and replies once it answers. | `{mayEndWithCaller}`: `true` when Windows may end the owner along with whatever started the helper. |
+| `query` | Sends the owner `method` and, optionally, `params`, as `sentinel query` does, which includes removing a limit from the sign-in entry after a successful `setMaxDatabaseSize`. | The owner's `result`, unchanged. |
+| `start` | Starts the owner in the background with the saved [settings](#settings), as `sentinel start --background` does, and replies once it answers. | `{mayEndWithCaller}`: `true` when Windows may end the owner along with whatever started the helper. |
 | `autostartStatus` | Reads the sign-in entry. | `{entry}`: `null` when autostart is off. |
-| `autostartEnable` | Registers the `sentinel-background.exe` beside the helper, as `sentinel autostart enable` does. It replaces an existing entry, including its size cap. | `{entry}` as it then is. |
+| `autostartEnable` | Registers the `sentinel-background.exe` beside the helper, as `sentinel autostart enable` does. It replaces an existing entry, but keeps a size limit that an earlier version put in it. | `{entry}` as it then is. |
 | `autostartDisable` | Removes the entry, if there is one. | `{entry}`, which is `null`. |
 
 An `entry` has `command`, the registered command line; `hasExecutable`, whether its executable exists; and
 `startupApps`, the switch in Task Manager's Startup apps: `On`, `Off`, or `Unknown`. Monitoring starts at
 sign-in only when `hasExecutable` is `true` and `startupApps` is not `Off`. Only the user can change that
 switch, so `autostartEnable` succeeds while it is `Off`. Autostart commands take effect one at a time in the
-order sent, so one that waits for an unresponsive network path holds up the later ones, but no other request.
+order sent, so one that waits for an unresponsive network path holds up the later ones, and the reply to a
+`setMaxDatabaseSize`, but no other request.
 None starts or stops an owner now.
 
 A request that fails gets `error` instead of `result`, with `source`, `kind`, and a `message` in English:
@@ -519,7 +578,7 @@ and the `reason` described above. Recovering and `Failed` monitoring are not err
 | `LaunchFailed` | `start` | Windows did not run `sentinel-background.exe`. |
 | `OwnerEnded` | `start` | The new owner ended before it answered; `message` is its reason. |
 | `NotAnswering` | `start` | The new owner has not answered after 10 seconds. It is left alone and may still start. |
-| `AutostartFailed` | `autostart...` | The entry could not be read or changed, for the reason in `message`. |
+| `AutostartFailed` | `autostart...`, `query` | The entry could not be read or changed, for the reason in `message`. For `setMaxDatabaseSize`, the limit was saved, but the one in the entry is still there. |
 | `StopNotAllowed` | any | The request asked to stop the owner. The owner was not asked. |
 | `InvalidRequest` | any | The line is not a request: not a JSON object, nested over 64 deep, or without a usable `id`, `command`, or `method`. `id` is `null` when the request has no usable one. |
 | `UnknownCommand` | any | The helper has no such `command`. |
@@ -538,7 +597,7 @@ Sentinel's evidence. It is an MCP server over stdio that the client launches. It
 MCP 2025-11-25 handshake (and 2025-06-18 when a client asks for it) and answers the stateless
 `server/discover` probe with "method not found", so clients fall back to the handshake. It links
 only `sentinel_client`, so it keeps the client's same-user pipe security and can never open
-`sentinel.db` (ADR 0005). It never starts, stops, or restarts the owner: one must be
+`sentinel.db` (ADR 0005). It never changes the settings, and never starts, stops, or restarts the owner: one must be
 running, such as from `sentinel start --background`, for its tools to answer, and when it is not, each tool says so. Starting the owner later
 needs no re-registration or client restart.
 

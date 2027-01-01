@@ -46,4 +46,6 @@ std::wstring fromAnsiCodePage(std::string_view value) {
     return convertToWide(CP_ACP, 0, value, "Invalid text in the active code page");
 }
 
+std::string messageOf(const std::exception& error) { return toUtf8(fromAnsiCodePage(error.what())); }
+
 }  // namespace sentinel::text

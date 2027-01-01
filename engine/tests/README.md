@@ -30,12 +30,13 @@ that is never shown, so that a failure of this test shows nothing to the user ei
 | --- | --- |
 | `cpu_math_test.cpp` | `fileTimeToU64` dword packing; CPU % for idle-only, busy-only, mixed load, zero delta, backwards counters, idle exceeding total |
 | `anomaly_detector_test.cpp` | CPU/memory episode confirmation, threshold boundaries, simultaneous anomalies, and sampling-delay detection |
-| `persistence_test.cpp` | Write-ahead logging and conversion of rollback-journal databases, fixed stored event values, read-only reads of unmigrated and per-process databases and of ticks left in the write-ahead log, refusal of an interrupted rollback-journal save, SQLite restart, selected process-group persistence, measured-member counts and their upgrade to coverage unknown, legacy PID reads, retention, size cap, anomalies that go with their ticks under retention and the cap, or outlive their tick's row and then go by retention alone, conversion of databases that tied them to it, also when interrupted at any point or already at the size cap, monitoring gaps with their fixed stored causes, retention, and recorded-since time, ticks packed into compressed blocks (reading back exactly, which runs are packed, retried saves, per-process and older history left or packed unchanged, order when the clock moved backwards, failures and interruptions at any point, damaged blocks and block descriptions, data that claims too much, reading while packing), history queries over packed ticks (equal answers from unpacked, half-packed, interleaved and fully packed history, the time limit while unpacking, damaged blocks, each tick counted once while packing goes on), refusal of a newer database or block format, archive filtering, deduplication, the same records from packed and unpacked history, and interrupted-append recovery |
+| `persistence_test.cpp` | Write-ahead logging and conversion of rollback-journal databases, fixed stored event values, read-only reads of unmigrated and per-process databases and of ticks left in the write-ahead log, refusal of an interrupted rollback-journal save, SQLite restart, selected process-group persistence, measured-member counts and their upgrade to coverage unknown, legacy PID reads, retention, size cap, anomalies that go with their ticks under retention and the cap, or outlive their tick's row and then go by retention alone, conversion of databases that tied them to it, also when interrupted at any point or already at the size cap, monitoring gaps with their fixed stored causes, retention, and recorded-since time, ticks packed into compressed blocks (reading back exactly, which runs are packed, retried saves, per-process and older history left or packed unchanged, order when the clock moved backwards, failures and interruptions at any point, damaged blocks and block descriptions, data that claims too much, reading while packing), deletion of packed ticks (the same history left by retention as from unpacked ticks, the size cap, a save that finds the database full of blocks, a full database where the rest of a cut block takes more space, the latest tick kept, failures and interruptions at any point while cutting a block, unreadable blocks and blocks whose description or index entry is damaged, anomalies told from their packed ticks without unpacking) and the gap an owner start records after them, history queries over packed ticks (equal answers from unpacked, half-packed, interleaved and fully packed history, the time limit while unpacking, damaged blocks, each tick counted once while packing goes on), refusal of a newer database or block format, archive filtering, deduplication, the same records from packed and unpacked history, and interrupted-append recovery |
 | `tick_block_unpacker_test.cpp` | Blocks unpacked in order with helper threads, without, and when the Windows thread pool has no thread to give; the limit on helpers, over all queries and by number of processors and queries; a damaged block reported in its turn |
 | `event_attribution_test.cpp` | CPU events with Cursor/WSL context, missing process snapshots, and selected-group retention |
 | `process_telemetry_test.cpp` | Configuration validation, system process list decoding (idle process, malformed entries), real-Windows collector smoke tests, process CPU math and invalid deltas, first-sample baselines, process source baseline flags, PID reuse, disappearance, Cursor/WSL grouping, partial group CPU with measured-member counts, and top-group selection |
 | `text_encoding_test.cpp` | UTF-8/UTF-16 round trips, empty text, and rejection of invalid UTF-8 and unpaired surrogates |
 | `monitoring_test.cpp` | The monitoring owner and shared client; see below |
+| `settings_test.cpp` | The saved settings and the owner methods that change them; see below |
 | `install_test.cpp` | Installing exactly the four executables, the default folder of the person installing and prefixes given instead, a prefix relative to the folder the command runs in, refusal without any change while an owner runs, starts during the install, or cannot be asked, replacing an adapter that a client is running, later deletion of its old copies, and putting everything back after a failure halfway, also when the new adapter is already running |
 | `monitoring_test_owner.cpp` | `sentinel_test_owner`: a separate-process owner, plus helpers that send Ctrl+C or Ctrl+Break to, or close, another process's console |
 | `monitoring_cli_paths.cpp` | Data-path substitutes linked into `sentinel_test_cli` and `sentinel_test_background`, so the production entry points never touch the user's data |
@@ -44,7 +45,7 @@ that is never shown, so that a failure of this test shows nothing to the user ei
 | `test_environment.h` | How the substitutes above read their environment variables |
 | `monitoring_cli_gate.h` | How both hold a process at a gate while a test looks at it |
 | `current_user_sid.h` | The current user's SID, for tests that open an owner endpoint themselves |
-| `test_support.h` | What the test executables share: an owner scripted by hand, gates, jobs, a process run over stdio pipes, and the check that an executable links no engine code |
+| `test_support.h` | What the test executables share: an owner scripted by hand, gates, jobs, a process run over stdio pipes, a sign-in entry at a test's own location and one that cannot be changed, and the check that an executable links no engine code |
 
 `SystemCollector` stays out of unit tests. Its CPU transform logic is tested separately; the Win32 reads are thin wrappers.
 
@@ -170,10 +171,28 @@ key of each test's own, deleted afterwards: the exact command `enable` registers
 refusals that change nothing, up to the 260-character limit; `disable` with and without an entry; `status` for a
 missing executable, for each kind of Startup apps value, which is never written, and, with a failing exit code, beside
 a diagnostic log that cannot be read; and neither command
-starting or stopping an owner. Signing in is simulated by running the registered command as it stands: it starts an owner, with the registered size cap in effect,
+starting or stopping an owner. Signing in is simulated by running the registered command as it stands: it starts an owner, with a registered size limit in effect,
 a failure is logged and reported until an owner starts, and an owner already running is neither.
 A failed `start --background` is not reported as an autostart failure. Real sign-ins, and the production
 registry location, are checked by hand.
+
+The saved settings are exercised by `SettingsTest` (`settings_test.cpp`) over the owner's pipe, with controlled
+sampling passes and a settings file of each test's own: the defaults without a file; the saved limit beside the one in
+use until the next owner; refused limits, names and parameters, which change nothing; a tracked group saved on
+every tick from the next pass until it is untracked, in one generation; matching whatever the case, in any script,
+and by executable alias; the 20-group limit; changes while `Recovering` and `Failed`, kept by the next owner; a write
+held up while passes, saves and reads go on, and a change answered during a slow pass; a write that Windows refuses;
+a new file cut short before it took the old one's place; damaged files of many kinds; a file that cannot be read or is from
+a newer version, which no change replaces; and changes sent at once. `BackgroundOwnerTest` checks the same
+file through the production entry points: each way to start with and without the size option, a quiet process of
+the test's own that is saved once tracked, the diagnostic of a damaged file, an owner held while it reads the file, which no other can then own or change, and owners killed while they save changes, which leave
+settings that are whole and no older than the last answered change. A power loss during a write is not tested.
+
+`AutostartTest` also checks that `enable --max-db-size-mib` has the running owner save the limit, that it changes
+nothing without an owner, with one too old to save it, or when the entry cannot be made, and that a limit an earlier version registered
+keeps working and is kept by `enable` alone. `sentinel query setMaxDatabaseSize` removes such a limit, but not when
+no owner runs or the owner refuses, and both commands say so when the limit was saved but the entry cannot be changed. The desktop helper's tests change the settings through a real owner,
+which removes such a limit from the sign-in command, and the MCP adapter's tests check that no tool reaches the settings methods.
 
 The `anomalies` history query is exercised the same way, against an owner reading a real
 temporary SQLite database: the half-open occurrence range with captured process groups
