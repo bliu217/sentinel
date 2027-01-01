@@ -3393,6 +3393,40 @@ TEST(HistorySummaries, QueriesGiveUpAtTheirTimeLimitWhileAddingThemUp) {
     }
 }
 
+TEST(HistorySummaries, TheEarliestOfEqualTicksDecidesAlsoWhenTheClockMovedBackwardsAfterALaterOneWasPacked) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    // One group beyond ASCII, with equal private bytes and an equal share of members measured.
+    const auto save = [&store](int second, const wchar_t* name, std::size_t members) {
+        store.writeTick(at(second), std::nullopt, sentinel::telemetry::ProcessGroupSnapshot{.time = {.utc = at(second)},
+            .groups = {{.name = name, .workingSetBytes = 1, .privateBytes = 7, .processCount = members,
+                .measuredProcessCount = members / 2}}}, {});
+    };
+    save(1200, L"\u00e9diteur.exe", 4);
+    save(1201, L"\u00c9DITEUR.exe", 8);
+    const auto expectTheEarliest = [&](const std::string& name, int members) {
+        const nlohmann::json range{{"from", 0}, {"to", 25 * HOUR}};
+        nlohmann::json ranking = range;
+        ranking.update({{"metric", "Memory"}, {"limit", 1}});
+        const nlohmann::json group = askHistory(database, "topProcessGroups", ranking).at("groups").at(0);
+        EXPECT_EQ(group.at("name"), name);
+        EXPECT_EQ(group.at("lowestCoverage").at("processCount"), members);
+        nlohmann::json series = range;
+        series.update({{"bucket", 100 * HOUR}, {"groups", {"\xC3\x89" "diteur.exe", "never.exe"}}});
+        const nlohmann::json answer = askHistory(database, "processGroupSeries", series);
+        EXPECT_EQ(answer.at("savedGroupNames"), nlohmann::json({name}));
+        EXPECT_EQ(answer.at("groups").at(0).at("buckets").at(0).at("lowestCoverage").at("processCount"), members);
+    };
+    while (packOldestTicks(store, at(10'000)) != 0) {}
+    expectTheEarliest("\xC3\xA9" "diteur.exe", 4);
+    save(1100, L"\u00c9diteur.exe", 2);
+    expectTheEarliest("\xC3\x89" "diteur.exe", 2);
+    while (packOldestTicks(store, at(10'000)) != 0) {}
+    ASSERT_EQ(countRows(database, "ticks"), 0);
+    expectTheEarliest("\xC3\x89" "diteur.exe", 2);
+}
+
 TEST(HistorySummaries, TicksWithPerProcessRowsCountBesideSummaries) {
     TemporaryDirectory directory;
     std::map<std::string, std::filesystem::path> databases;
