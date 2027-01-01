@@ -3221,6 +3221,56 @@ TEST(PackedHistory, QueriesCountEachTickOnceWhileTicksArePacked) {
     }
 }
 
+namespace {
+
+/** Make the ticks in every block of `database` unreadable, so that only its summaries can answer for them. */
+void damageEveryBlock(const std::filesystem::path& database) { executeSql(database, "UPDATE tick_blocks SET data=x''"); }
+
+constexpr std::int64_t HOUR = 3'600'000;
+
+/**
+ * Questions over more than 24 hours that the history of `saveHistoryInEveryForm` lies in, whose buckets, if any,
+ * line up with the 5-minute stretches that history summaries cover.
+ */
+[[nodiscard]] std::vector<std::pair<std::string, nlohmann::json>> askOverLongRange(std::int64_t from, std::int64_t to) {
+    std::vector<std::pair<std::string, nlohmann::json>> questions;
+    for (const std::int64_t bucket : {std::int64_t{300'000}, std::int64_t{900'000}, 100 * HOUR}) {
+        nlohmann::json params{{"from", from}, {"to", to}, {"bucket", bucket}};
+        questions.emplace_back("systemSeries", params);
+        params["groups"] = {"cursor", "vmmem.exe", "\xC3\x89" "DITEUR.exe", "OLD.exe", "idle.exe", "first.exe"};
+        questions.emplace_back("processGroupSeries", params);
+        params["groups"] = {"Cursor.exe", "never.exe", "brief.exe"};
+        questions.emplace_back("processGroupSeries", params);
+    }
+    for (const char* metric : {"Cpu", "CpuTime", "Memory"}) {
+        for (const int limit : {2, 100}) {
+            questions.emplace_back("topProcessGroups",
+                nlohmann::json{{"from", from}, {"to", to}, {"metric", metric}, {"limit", limit}});
+        }
+    }
+    return questions;
+}
+
+}  // namespace
+
+TEST(HistorySummaries, AnswerALongRangeAsItsTicksDo) {
+    TemporaryDirectory directory;
+    const auto databases = saveHistoryInEveryForm(directory.path);
+    const auto questions = askOverLongRange(0, 25 * HOUR);
+    expectSameAnswersInEveryForm(databases, questions);
+
+    std::vector<nlohmann::json> expected;
+    for (const auto& [method, params] : questions) expected.push_back(askHistory(databases.at("unpacked"), method, params));
+    for (const char* state : {"interleaved", "packed"}) {
+        damageEveryBlock(databases.at(state));
+        for (std::size_t index = 0; index < questions.size(); ++index) {
+            const auto& [method, params] = questions[index];
+            SCOPED_TRACE(std::string(state) + " " + method + " " + params.dump());
+            expectSameAnswer(askHistory(databases.at(state), method, params), expected[index]);
+        }
+    }
+}
+
 TEST(ArchiveManager, WritesFilteredJsonlAndDeduplicatesRepeatedAdds) {
     TemporaryDirectory directory;
     sentinel::storage::SQLiteStore store(directory.path / "sentinel.db");
