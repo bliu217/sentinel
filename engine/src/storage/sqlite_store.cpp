@@ -1,5 +1,6 @@
 #include "sentinel/storage/sqlite_store.h"
 
+#include "storage/format_version.h"
 #include "storage/tick_block.h"
 #include "sentinel/telemetry/process_aggregator.h"
 #include "sentinel/text_encoding.h"
@@ -71,13 +72,17 @@ public:
     }
     /** Read a UTF-8 text column of the current row as UTF-16; NULL reads as empty text. */
     [[nodiscard]] std::wstring readWideText(int column) const {
-        const char* value = reinterpret_cast<const char*>(sqlite3_column_text(statement_, column));
-        return text::fromUtf8(value != nullptr ? value : "");
+        return text::fromUtf8(readText(column));
     }
     /** An integer column of the current row, or nothing when it is NULL. */
     [[nodiscard]] std::optional<std::int64_t> readOptionalInteger(int column) const {
         if (sqlite3_column_type(statement_, column) == SQLITE_NULL) return std::nullopt;
         return sqlite3_column_int64(statement_, column);
+    }
+    /** A number column of the current row, or nothing when it is NULL. */
+    [[nodiscard]] std::optional<double> readOptionalNumber(int column) const {
+        if (sqlite3_column_type(statement_, column) == SQLITE_NULL) return std::nullopt;
+        return sqlite3_column_double(statement_, column);
     }
     /** A UTF-8 text column of the current row; NULL reads as empty text. */
     [[nodiscard]] std::string readText(int column) const {
@@ -145,8 +150,7 @@ constexpr std::int64_t DATABASE_FORMAT_VERSION = 1;
 [[nodiscard]] std::int64_t readFormatVersion(sqlite3* db) {
     const std::int64_t version = scalar(db, "PRAGMA user_version");
     if (version > DATABASE_FORMAT_VERSION) {
-        throw SQLiteError(SQLITE_ERROR, "The Sentinel database was written by a newer version of Sentinel (format " +
-            std::to_string(version) + "; this version reads up to " + std::to_string(DATABASE_FORMAT_VERSION) + ")");
+        throw SQLiteError(SQLITE_ERROR, newerFormatMessage("The Sentinel database", version, DATABASE_FORMAT_VERSION));
     }
     return version;
 }
@@ -220,23 +224,29 @@ void bindProcessGroup(Statement& statement, std::int64_t ownerId, std::size_t or
     statement.reset();
 }
 
+#define PROCESS_GROUP_COLUMNS \
+    "group_name,cpu_percent,working_set_bytes,private_bytes,process_count,measured_process_count"
+
+/** The columns of PROCESS_GROUP_COLUMNS, in order. */
+struct ProcessGroupColumn {
+    enum : int { NAME, CPU, WORKING_SET, PRIVATE, MEMBERS, MEASURED };
+};
+
 /** Read a row whose columns are PROCESS_GROUP_COLUMNS, in order. */
 [[nodiscard]] telemetry::ProcessGroup readProcessGroup(const Statement& statement) {
+    using Column = ProcessGroupColumn;
     sqlite3_stmt* const row = statement.get();
     telemetry::ProcessGroup group;
-    group.name = statement.readWideText(0);
-    if (sqlite3_column_type(row, 1) != SQLITE_NULL) group.cpuUsagePercent = sqlite3_column_double(row, 1);
-    group.workingSetBytes = static_cast<std::uint64_t>(sqlite3_column_int64(row, 2));
-    group.privateBytes = static_cast<std::uint64_t>(sqlite3_column_int64(row, 3));
-    group.processCount = static_cast<std::size_t>(sqlite3_column_int64(row, 4));
-    if (sqlite3_column_type(row, 5) != SQLITE_NULL) {
-        group.measuredProcessCount = static_cast<std::size_t>(sqlite3_column_int64(row, 5));
+    group.name = statement.readWideText(Column::NAME);
+    group.cpuUsagePercent = statement.readOptionalNumber(Column::CPU);
+    group.workingSetBytes = static_cast<std::uint64_t>(sqlite3_column_int64(row, Column::WORKING_SET));
+    group.privateBytes = static_cast<std::uint64_t>(sqlite3_column_int64(row, Column::PRIVATE));
+    group.processCount = static_cast<std::size_t>(sqlite3_column_int64(row, Column::MEMBERS));
+    if (const auto measured = statement.readOptionalInteger(Column::MEASURED)) {
+        group.measuredProcessCount = static_cast<std::size_t>(*measured);
     }
     return group;
 }
-
-#define PROCESS_GROUP_COLUMNS \
-    "group_name,cpu_percent,working_set_bytes,private_bytes,process_count,measured_process_count"
 
 /** Metadata keys: when gap tracking began (UTC ms), and the time the last owner stopped cleanly (UTC ms). */
 constexpr const char* GAPS_RECORDED_SINCE = "gaps_recorded_since_utc_ms";
@@ -849,8 +859,6 @@ bool isTickSaved(sqlite3* db, const std::string& identity, Clock::time_point tic
 /** A tick's place in history: its time, then its id. */
 using TickPosition = std::pair<std::int64_t, std::int64_t>;
 
-[[nodiscard]] TickPosition positionOf(const StoredTick& tick) { return {tick.utcMilliseconds, tick.id}; }
-
 /** Take `tick` out of its block, whose group names are `names`. Its anomalies are not in the block. */
 [[nodiscard]] StoredTick unpackTick(const PackedTick& tick, const std::vector<std::wstring>& names) {
     StoredTick output{.id = tick.id, .utcMilliseconds = tick.utcMilliseconds};
@@ -865,7 +873,7 @@ using TickPosition = std::pair<std::int64_t, std::int64_t>;
         output.processContext.emplace();
         output.processContext->time.utc = fromMillis(*tick.processUtcMilliseconds);
         for (const PackedProcessGroup& group : tick.groups) {
-            output.processContext->groups.push_back({.name = names[group.name], .cpuUsagePercent = group.cpuPercent,
+            output.processContext->groups.push_back({.name = names[group.nameIndex], .cpuUsagePercent = group.cpuPercent,
                 .workingSetBytes = static_cast<std::uint64_t>(group.workingSetBytes),
                 .privateBytes = static_cast<std::uint64_t>(group.privateBytes),
                 .processCount = static_cast<std::size_t>(group.processCount),
@@ -882,8 +890,11 @@ public:
         : blocks_(db), found_(blocks_.find(std::max(fromUtcMilliseconds, after.first), toUtcMilliseconds)),
           from_(fromUtcMilliseconds), to_(toUtcMilliseconds), after_(after) {}
 
-    /** The next tick if it comes before `position`, or nothing. It stays next until taken. */
-    [[nodiscard]] bool isNextBefore(TickPosition position) {
+    /**
+     * Whether `take` has a tick from before `position` to give. Unpacks every block that could hold one,
+     * and throws TickBlockError when such a block is unreadable.
+     */
+    [[nodiscard]] bool unpackBefore(TickPosition position) {
         // A block that starts later than the next tick so far holds nothing that precedes it.
         for (;;) {
             const std::int64_t reached = unpacked_.empty() ? position.first
@@ -893,6 +904,7 @@ public:
         }
         return !unpacked_.empty() && unpacked_.begin()->first < position;
     }
+    /** Remove and return the earliest unpacked tick. Only after `unpackBefore` answered true. */
     [[nodiscard]] StoredTick take() { return std::move(unpacked_.extract(unpacked_.begin()).mapped()); }
 
 private:
@@ -919,6 +931,13 @@ private:
     std::map<TickPosition, StoredTick> unpacked_;
 };
 
+#define TICK_COLUMNS "id,utc_ms,system_utc_ms,cpu_percent,memory_used_bytes,memory_available_bytes,process_utc_ms"
+
+/** The columns of TICK_COLUMNS, in order, and the one `gatherTicks` reads after them. */
+struct TickColumn {
+    enum : int { ID, UTC, SYSTEM_UTC, CPU, MEMORY_USED, MEMORY_AVAILABLE, PROCESS_UTC, REPLAY_IDENTITY };
+};
+
 /** Reads the rows of ticks that are not packed. Read-only connections may lack tables later versions added. */
 class TickRowReader {
 public:
@@ -930,19 +949,21 @@ public:
 
     /** Read the current row of `ticks`, whose columns are TICK_COLUMNS, and its process groups. */
     [[nodiscard]] StoredTick read(const Statement& ticks) {
+        using Column = TickColumn;
+        sqlite3_stmt* const row = ticks.get();
         StoredTick tick;
-        tick.id = sqlite3_column_int64(ticks.get(), 0);
-        tick.utcMilliseconds = sqlite3_column_int64(ticks.get(), 1);
-        if (sqlite3_column_type(ticks.get(), 2) != SQLITE_NULL) {
+        tick.id = sqlite3_column_int64(row, Column::ID);
+        tick.utcMilliseconds = sqlite3_column_int64(row, Column::UTC);
+        if (const auto systemUtc = ticks.readOptionalInteger(Column::SYSTEM_UTC)) {
             tick.system = telemetry::SystemSample{
-                .cpuUsagePercent = sqlite3_column_double(ticks.get(), 3),
-                .memoryUsedBytes = static_cast<std::uint64_t>(sqlite3_column_int64(ticks.get(), 4)),
-                .memoryAvailableBytes = static_cast<std::uint64_t>(sqlite3_column_int64(ticks.get(), 5)),
-                .utcTimestamp = fromMillis(sqlite3_column_int64(ticks.get(), 2))};
+                .cpuUsagePercent = sqlite3_column_double(row, Column::CPU),
+                .memoryUsedBytes = static_cast<std::uint64_t>(sqlite3_column_int64(row, Column::MEMORY_USED)),
+                .memoryAvailableBytes = static_cast<std::uint64_t>(sqlite3_column_int64(row, Column::MEMORY_AVAILABLE)),
+                .utcTimestamp = fromMillis(*systemUtc)};
         }
-        if (sqlite3_column_type(ticks.get(), 6) != SQLITE_NULL) {
+        if (const auto processUtc = ticks.readOptionalInteger(Column::PROCESS_UTC)) {
             tick.processContext.emplace();
-            tick.processContext->time.utc = fromMillis(sqlite3_column_int64(ticks.get(), 6));
+            tick.processContext->time.utc = fromMillis(*processUtc);
             if (groups_) {
                 groups_->bind(1, tick.id);
                 while (groups_->stepRow()) tick.processContext->groups.push_back(readProcessGroup(*groups_));
@@ -978,8 +999,6 @@ private:
     std::unique_ptr<Statement> legacyProcesses_;
 };
 
-#define TICK_COLUMNS "id,utc_ms,system_utc_ms,cpu_percent,memory_used_bytes,memory_available_bytes,process_utc_ms"
-
 /**
  * Makes every read on a connection see the database as it was at the first one, so a tick packed in
  * between is neither missed nor read twice. Statements must be gone before it ends.
@@ -1000,19 +1019,18 @@ private:
 
 /** Read one page of ticks, packed or not, without writing, so it serves both the owner and read-only connections. */
 [[nodiscard]] std::vector<StoredTick> readStoredTicks(sqlite3* db,
-    Clock::time_point from, Clock::time_point to,
-    std::int64_t afterUtcMilliseconds, std::int64_t afterId, std::int64_t limit) {
+    Clock::time_point from, Clock::time_point to, TickPosition after, std::int64_t limit) {
     std::vector<StoredTick> output;
     const ReadSnapshot snapshot(db);
     Statement ticks(db, "SELECT " TICK_COLUMNS " FROM ticks WHERE utc_ms>=?1 AND utc_ms<?2 "
         "AND (utc_ms>?3 OR (utc_ms=?3 AND id>?4)) ORDER BY utc_ms,id LIMIT ?5");
     ticks.bind(1, millis(from));
     ticks.bind(2, millis(to));
-    ticks.bind(3, afterUtcMilliseconds);
-    ticks.bind(4, afterId);
+    ticks.bind(3, after.first);
+    ticks.bind(4, after.second);
     ticks.bind(5, limit);
     TickRowReader rows(db);
-    PackedTickReader packedTicks(db, millis(from), millis(to), {afterUtcMilliseconds, afterId});
+    PackedTickReader packedTicks(db, millis(from), millis(to), after);
     Statement anomalies(db, "SELECT id,event_type,state,value,occurred_utc_ms,observed_utc_ms "
         "FROM anomalies WHERE tick_id=?1 ORDER BY id");
     AnomalyContextReader context(db);
@@ -1020,9 +1038,9 @@ private:
     // As in SQLite, a negative limit means none.
     while (limit < 0 || std::cmp_less(output.size(), limit)) {
         const TickPosition row = hasRow
-            ? TickPosition{sqlite3_column_int64(ticks.get(), 1), sqlite3_column_int64(ticks.get(), 0)}
+            ? TickPosition{sqlite3_column_int64(ticks.get(), TickColumn::UTC), sqlite3_column_int64(ticks.get(), TickColumn::ID)}
             : TickPosition{INT64_MAX, INT64_MAX};
-        if (packedTicks.isNextBefore(row)) {
+        if (packedTicks.unpackBefore(row)) {
             output.push_back(packedTicks.take());
         } else if (hasRow) {
             output.push_back(rows.read(ticks));
@@ -1061,23 +1079,27 @@ private:
     Statement groups(db, "SELECT " PROCESS_GROUP_COLUMNS " FROM tick_process_groups WHERE tick_id=?1 ORDER BY group_order");
     while (ticks.stepRow()) {
         sqlite3_stmt* const row = ticks.get();
-        PackedTick tick{.id = sqlite3_column_int64(row, 0), .utcMilliseconds = sqlite3_column_int64(row, 1)};
-        if (const auto systemUtc = ticks.readOptionalInteger(2)) {
-            tick.system = PackedSystemSample{*systemUtc, sqlite3_column_double(row, 3),
-                sqlite3_column_int64(row, 4), sqlite3_column_int64(row, 5)};
+        PackedTick tick{.id = sqlite3_column_int64(row, TickColumn::ID),
+            .utcMilliseconds = sqlite3_column_int64(row, TickColumn::UTC)};
+        if (const auto systemUtc = ticks.readOptionalInteger(TickColumn::SYSTEM_UTC)) {
+            tick.system = PackedSystemSample{*systemUtc, sqlite3_column_double(row, TickColumn::CPU),
+                sqlite3_column_int64(row, TickColumn::MEMORY_USED), sqlite3_column_int64(row, TickColumn::MEMORY_AVAILABLE)};
         }
-        tick.processUtcMilliseconds = ticks.readOptionalInteger(6);
-        if (sqlite3_column_type(row, 7) != SQLITE_NULL) tick.replayIdentity = ticks.readText(7);
+        tick.processUtcMilliseconds = ticks.readOptionalInteger(TickColumn::PROCESS_UTC);
+        if (sqlite3_column_type(row, TickColumn::REPLAY_IDENTITY) != SQLITE_NULL) {
+            tick.replayIdentity = ticks.readText(TickColumn::REPLAY_IDENTITY);
+        }
         if (tick.processUtcMilliseconds) groups.bind(1, tick.id);
         while (tick.processUtcMilliseconds && groups.stepRow()) {
+            using Column = ProcessGroupColumn;
             sqlite3_stmt* const groupRow = groups.get();
-            const auto [name, isNew] = names.try_emplace(groups.readText(0), static_cast<std::uint32_t>(names.size()));
+            const auto [name, isNew] = names.try_emplace(groups.readText(Column::NAME), static_cast<std::uint32_t>(names.size()));
             if (isNew) block.groupNames.push_back(name->first);
-            tick.groups.push_back({.name = name->second,
-                .cpuPercent = sqlite3_column_type(groupRow, 1) == SQLITE_NULL
-                    ? std::nullopt : std::optional(sqlite3_column_double(groupRow, 1)),
-                .workingSetBytes = sqlite3_column_int64(groupRow, 2), .privateBytes = sqlite3_column_int64(groupRow, 3),
-                .processCount = sqlite3_column_int64(groupRow, 4), .measuredProcessCount = groups.readOptionalInteger(5)});
+            tick.groups.push_back({.nameIndex = name->second, .cpuPercent = groups.readOptionalNumber(Column::CPU),
+                .workingSetBytes = sqlite3_column_int64(groupRow, Column::WORKING_SET),
+                .privateBytes = sqlite3_column_int64(groupRow, Column::PRIVATE),
+                .processCount = sqlite3_column_int64(groupRow, Column::MEMBERS),
+                .measuredProcessCount = groups.readOptionalInteger(Column::MEASURED)});
         }
         groups.reset();
         block.ticks.push_back(std::move(tick));
@@ -1218,7 +1240,7 @@ std::int64_t SQLiteStore::packOldestTicks(Clock::time_point before) {
 std::vector<StoredTick> SQLiteStore::readTicks(
     Clock::time_point from, Clock::time_point to,
     std::int64_t afterUtcMilliseconds, std::int64_t afterId, std::int64_t limit) const {
-    return readStoredTicks(db_, from, to, afterUtcMilliseconds, afterId, limit);
+    return readStoredTicks(db_, from, to, {afterUtcMilliseconds, afterId}, limit);
 }
 
 SQLiteReader::SQLiteReader(const std::filesystem::path& path, std::function<bool()> shouldStop) {
@@ -1270,7 +1292,7 @@ SQLiteReader::~SQLiteReader() { sqlite3_close(db_); }
 std::vector<StoredTick> SQLiteReader::readTicks(
     Clock::time_point from, Clock::time_point to,
     std::int64_t afterUtcMilliseconds, std::int64_t afterId, std::int64_t limit) const {
-    return readStoredTicks(db_, from, to, afterUtcMilliseconds, afterId, limit);
+    return readStoredTicks(db_, from, to, {afterUtcMilliseconds, afterId}, limit);
 }
 
 std::vector<StoredAnomaly> SQLiteReader::readAnomalies(const AnomalyQuery& query) const {

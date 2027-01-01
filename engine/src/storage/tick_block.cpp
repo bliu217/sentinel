@@ -1,5 +1,7 @@
 #include "storage/tick_block.h"
 
+#include "storage/format_version.h"
+
 #include <windows.h>
 #include <compressapi.h>
 #include <sqlite3.h>
@@ -166,17 +168,17 @@ void transferSystemSamples(Stream& stream, const std::vector<PackedTick*>& ticks
 template<class Stream>
 void transferGroups(Stream& stream, const std::vector<PackedProcessGroup*>& groups, std::size_t nameCount) {
     for (PackedProcessGroup* group : groups) {
-        std::uint64_t name = group->name;
-        stream.transferUnsigned(name);
-        if (name >= nameCount) throw std::runtime_error("unknown group name");
-        group->name = static_cast<std::uint32_t>(name);
+        std::uint64_t nameIndex = group->nameIndex;
+        stream.transferUnsigned(nameIndex);
+        if (nameIndex >= nameCount) throw std::runtime_error("unknown group name");
+        group->nameIndex = static_cast<std::uint32_t>(nameIndex);
     }
     for (PackedProcessGroup* group : groups) stream.transferPresence(group->cpuPercent);
     for (PackedProcessGroup* group : groups) stream.transferPresence(group->measuredProcessCount);
     for (std::int64_t PackedProcessGroup::* const value : {&PackedProcessGroup::workingSetBytes,
             &PackedProcessGroup::privateBytes, &PackedProcessGroup::processCount}) {
         std::vector<std::int64_t> previous(nameCount);
-        for (PackedProcessGroup* group : groups) transferNext(stream, group->*value, previous[group->name]);
+        for (PackedProcessGroup* group : groups) transferNext(stream, group->*value, previous[group->nameIndex]);
     }
     for (PackedProcessGroup* group : groups) {
         if (group->measuredProcessCount) transferDifference(stream, *group->measuredProcessCount, group->processCount);
@@ -339,8 +341,7 @@ TickBlock decodeTickBlock(const EncodedTickBlock& encoded) {
     // Checked first: a version that only looks newer because it is damaged is damage.
     if (!isIntact(header)) throw TickBlockError(SQLITE_CORRUPT, "A block of packed history is damaged");
     if (header.formatVersion > FORMAT_VERSION) {
-        throw TickBlockError(SQLITE_ERROR, "Packed history was written by a newer version of Sentinel (block format " +
-            std::to_string(header.formatVersion) + "; this version reads up to " + std::to_string(FORMAT_VERSION) + ")");
+        throw TickBlockError(SQLITE_ERROR, newerFormatMessage("A block of packed history", header.formatVersion, FORMAT_VERSION));
     }
     if (header.formatVersion != FORMAT_VERSION || header.dataChecksum != checksumOf(encoded.data)) {
         throw TickBlockError(SQLITE_CORRUPT, "A block of packed history is damaged");

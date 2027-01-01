@@ -21,7 +21,7 @@ constexpr std::chrono::milliseconds TICK_BLOCK_LENGTH = std::chrono::minutes(5);
 /** One process group of a packed tick, holding its saved values as SQLite does. */
 struct PackedProcessGroup {
     /** Index into `TickBlock::groupNames`. */
-    std::uint32_t name{};
+    std::uint32_t nameIndex{};
     std::optional<double> cpuPercent;
     std::int64_t workingSetBytes{};
     std::int64_t privateBytes{};
