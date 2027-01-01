@@ -39,7 +39,8 @@ void EpisodeTicks::add(std::int64_t utcMilliseconds, const telemetry::SystemSamp
     if (!peak_ || percent > peak_->percent) peak_ = EpisodePeak{percent, utcMilliseconds};
 }
 
-EpisodeFinder::EpisodeFinder(const EpisodeQuery& query, const std::vector<MonitoringGap>& gaps, std::optional<std::int64_t> firstTick)
+EpisodeFinder::EpisodeFinder(const EpisodeQuery& query, const std::vector<MonitoringGap>& gaps,
+    std::optional<std::int64_t> firstTick)
     : query_(query), firstTick_(firstTick) {
     for (const MonitoringGap& gap : gaps) {
         (gap.cause == GapCause::Suspension ? suspensions_ : generationGaps_).push_back({millis(gap.start), millis(gap.end)});
@@ -81,7 +82,7 @@ const TimeSpan* EpisodeFinder::findGenerationGap(std::int64_t fromUtcMillisecond
 
 void EpisodeFinder::keepUnstarted(const EpisodeEvent& stopped) {
     const std::int64_t end = stopped.occurredUtcMilliseconds;
-    // It held on every saved tick of its generation until then that no earlier episode of its type comes after.
+    // It held from before the oldest tick saved since its type's previous event and since its generation began.
     std::int64_t from = firstTick_.value_or(end);
     if (const auto latest = latest_.find(stopped.type); latest != latest_.end()) from = std::max(from, latest->second);
     const auto later = std::ranges::lower_bound(generationGaps_, end, {}, &TimeSpan::fromUtcMilliseconds);
