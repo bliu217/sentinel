@@ -1,6 +1,7 @@
 #include "sentinel/storage/archive_manager.h"
 #include "sentinel/storage/sqlite_store.h"
 #include "sentinel/telemetry/process_aggregator.h"
+#include "sentinel/text_encoding.h"
 
 #include <nlohmann/json.hpp>
 #include <gtest/gtest.h>
@@ -10,6 +11,7 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 
 using namespace std::chrono_literals;
 
@@ -92,6 +94,57 @@ public:
 [[nodiscard]] std::string contents(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+/** Run `sql` on its own connection, enforcing foreign keys as the owner does. */
+void executeSql(const std::filesystem::path& database, const char* sql) {
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open16(database.c_str(), &db), SQLITE_OK);
+    const auto close = std::unique_ptr<sqlite3, decltype(&sqlite3_close)>(db, &sqlite3_close);
+    ASSERT_EQ(sqlite3_exec(db, "PRAGMA foreign_keys=ON", nullptr, nullptr, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, sql, nullptr, nullptr, nullptr), SQLITE_OK) << sqlite3_errmsg(db);
+}
+
+[[nodiscard]] std::int64_t countRows(const std::filesystem::path& database, const std::string& tableAndFilter) {
+    sqlite3* db = nullptr;
+    sqlite3_stmt* query = nullptr;
+    std::int64_t count = -1;
+    if (sqlite3_open16(database.c_str(), &db) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, ("SELECT count(*) FROM " + tableAndFilter).c_str(), -1, &query, nullptr) == SQLITE_OK &&
+        sqlite3_step(query) == SQLITE_ROW) count = sqlite3_column_int64(query, 0);
+    sqlite3_finalize(query);
+    sqlite3_close(db);
+    return count;
+}
+
+/** No query reaches a row whose owner is gone, so orphans are looked for in the tables themselves. */
+void expectNoOrphans(const std::filesystem::path& database) {
+    EXPECT_EQ(countRows(database, "anomalies WHERE tick_id NOT IN (SELECT id FROM ticks)"), 0);
+    EXPECT_EQ(countRows(database, "anomaly_process_context WHERE anomaly_id NOT IN (SELECT id FROM anomalies)"), 0);
+    EXPECT_EQ(countRows(database, "anomaly_process_groups WHERE anomaly_id NOT IN (SELECT id FROM anomalies)"), 0);
+}
+
+/** Every saved anomaly with its captured process groups, in order, as comparable JSON. */
+[[nodiscard]] nlohmann::json allAnomalies(const std::filesystem::path& database) {
+    const sentinel::storage::SQLiteReader reader(database);
+    nlohmann::json output = nlohmann::json::array();
+    for (const auto& anomaly : reader.readAnomalies({.from = at(0), .to = at(1000), .limit = 1000})) {
+        nlohmann::json context;
+        if (anomaly.processContext) {
+            context = {{"sampled", anomaly.processContext->sampledAt.utc.time_since_epoch().count()},
+                {"groups", nlohmann::json::array()}};
+            for (const auto& group : anomaly.processContext->groups) {
+                context["groups"].push_back({sentinel::text::toUtf8(group.name),
+                    group.cpuUsagePercent ? nlohmann::json(*group.cpuUsagePercent) : nlohmann::json(nullptr),
+                    group.workingSetBytes, group.privateBytes, group.processCount,
+                    group.measuredProcessCount ? nlohmann::json(*group.measuredProcessCount) : nlohmann::json(nullptr)});
+            }
+        }
+        output.push_back({{"id", anomaly.id}, {"type", anomaly.type}, {"state", anomaly.state},
+            {"value", anomaly.value}, {"occurred", anomaly.occurredUtcMilliseconds},
+            {"observed", anomaly.observedUtcMilliseconds}, {"context", context}});
+    }
+    return output;
 }
 
 }  // namespace
@@ -719,6 +772,99 @@ TEST(SQLiteStore, PersistsAnomalyContextIndependentlyOfTickProcessGroups) {
     EXPECT_EQ(context.groups[1].name, L"WSL");
     EXPECT_FALSE(context.groups[1].cpuUsagePercent);
     EXPECT_FALSE(ticks[0].anomalies[1].processContext);
+}
+
+TEST(SQLiteStore, RemovingOnlyATicksRowKeepsItsAnomaliesTheirOrderCapturedGroupsAndTickId) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    {
+        sentinel::storage::SQLiteStore store(database);
+        store.writeTick(at(12), system(12), selectedProcessGroups(12), {attributedEvent(12, 10), event(12, 10)});
+    }
+    const nlohmann::json before = allAnomalies(database);
+    ASSERT_EQ(before.size(), 2u);
+    ASSERT_EQ(before[0]["context"]["groups"].size(), 2u);
+
+    executeSql(database, "DELETE FROM ticks");
+    EXPECT_EQ(allAnomalies(database), before);
+
+    sentinel::storage::SQLiteStore store(database);
+    EXPECT_EQ(allAnomalies(database), before);
+    // A tick saved later never takes the removed tick's id, and so never its anomalies.
+    store.writeTick(at(13), system(13), std::nullopt, {});
+    const auto later = store.readTicks(at(13), at(14));
+    ASSERT_EQ(later.size(), 1u);
+    EXPECT_EQ(later[0].id, 2);
+    EXPECT_TRUE(later[0].anomalies.empty());
+    // The anomalies still name the tick they were detected on: with its row back, they are its again.
+    executeSql(database, "INSERT INTO ticks(id,utc_ms) VALUES(1,12000)");
+    const auto restored = store.readTicks(at(12), at(13));
+    ASSERT_EQ(restored.size(), 1u);
+    ASSERT_EQ(restored[0].anomalies.size(), 2u);
+    EXPECT_EQ(restored[0].anomalies[0].id, before[0]["id"]);
+    EXPECT_EQ(restored[0].anomalies[1].id, before[1]["id"]);
+}
+
+TEST(SQLiteStore, RetentionDeletesAnomaliesWithTheirTicksAndLeavesNoOrphans) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    store.writeTick(at(20), system(20), selectedProcessGroups(20), {attributedEvent(20, 19), event(20, 20)});
+    // Each of these was observed on the other side of the cutoff from its tick, which alone decides.
+    store.writeTick(at(29), system(29), selectedProcessGroups(29), {attributedEvent(31, 31)});
+    store.writeTick(at(30), system(30), selectedProcessGroups(30), {attributedEvent(29, 28)});
+    ASSERT_EQ(allAnomalies(database).size(), 4u);
+
+    store.pruneBefore(at(30));
+    EXPECT_EQ(store.countTicks(), 1);
+    const nlohmann::json kept = allAnomalies(database);
+    ASSERT_EQ(kept.size(), 1u);
+    EXPECT_EQ(kept[0]["observed"], 29000);
+    EXPECT_EQ(kept[0]["context"]["groups"].size(), 2u);
+    EXPECT_EQ(countRows(database, "anomaly_process_context"), 1);
+    EXPECT_EQ(countRows(database, "anomaly_process_groups"), 2);
+    expectNoOrphans(database);
+}
+
+TEST(SQLiteStore, SizeCapDeletesAnomaliesWithTheirTicksAndLeavesNoOrphans) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database, 128 * 1024);
+    for (int second = 1; second <= 400; ++second) {
+        store.writeTick(at(second), system(second), selectedProcessGroups(second), {attributedEvent(second, second)});
+    }
+    const std::int64_t ticks = store.countTicks();
+    ASSERT_LT(ticks, 400);
+    // One anomaly was saved per tick, so as many are left, and they are the newest.
+    const nlohmann::json kept = allAnomalies(database);
+    ASSERT_EQ(kept.size(), static_cast<std::size_t>(ticks));
+    EXPECT_EQ(kept.front()["observed"], (400 - ticks + 1) * 1000);
+    EXPECT_EQ(kept.back()["observed"], 400'000);
+    EXPECT_EQ(countRows(database, "anomaly_process_context"), ticks);
+    EXPECT_EQ(countRows(database, "anomaly_process_groups"), ticks * 2);
+    expectNoOrphans(database);
+}
+
+TEST(SQLiteStore, AnomaliesThatOutlivedTheirTicksRowStillExpire) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database, 128 * 1024);
+    for (const int second : {10, 20, 30}) {
+        store.writeTick(at(second), system(second), std::nullopt, {attributedEvent(second, second)});
+    }
+    executeSql(database, "DELETE FROM ticks");
+    store.pruneBefore(at(20));
+    const nlohmann::json kept = allAnomalies(database);
+    ASSERT_EQ(kept.size(), 2u);
+    EXPECT_EQ(kept[0]["observed"], 20'000);
+    EXPECT_EQ(countRows(database, "anomaly_process_groups"), 4);
+
+    for (int second = 101; second <= 500; ++second) {
+        store.writeTick(at(second), system(second), selectedProcessGroups(second), {});
+    }
+    ASSERT_LT(store.countTicks(), 400);
+    EXPECT_TRUE(allAnomalies(database).empty());
+    expectNoOrphans(database);
 }
 
 TEST(SQLiteStore, KeepsCandidateUtcWhenWallClockChangesBeforeConfirmation) {

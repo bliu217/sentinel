@@ -252,6 +252,27 @@ void inTransaction(sqlite3* db, Work&& work) {
     }
 }
 
+/**
+ * Delete the ticks whose ids `idQuery` selects, given its one parameter, and their anomalies.
+ * An anomaly outlives its tick's row, so it is deleted here by name; its captured process groups
+ * follow it by foreign key.
+ */
+void deleteTicks(sqlite3* db, const std::string& idQuery, std::int64_t parameter) {
+    for (const char* target : {"anomalies WHERE tick_id", "ticks WHERE id"}) {
+        Statement remove(db, (std::string("DELETE FROM ") + target + " IN (" + idQuery + ")").c_str());
+        remove.bind(1, parameter);
+        remove.stepDone();
+    }
+}
+
+/** Delete the anomalies observed before `cutoffUtcMilliseconds` whose tick's row is already gone. */
+void deleteTicklessAnomaliesBefore(sqlite3* db, std::int64_t cutoffUtcMilliseconds) {
+    Statement remove(db, "DELETE FROM anomalies WHERE observed_utc_ms<?1 "
+        "AND NOT EXISTS (SELECT 1 FROM ticks t WHERE t.id=anomalies.tick_id)");
+    remove.bind(1, cutoffUtcMilliseconds);
+    remove.stepDone();
+}
+
 [[nodiscard]] std::string newStoreId() {
     std::random_device source;
     constexpr char digits[] = "0123456789abcdef";
@@ -304,7 +325,7 @@ SQLiteStore::SQLiteStore(const std::filesystem::path& path, std::uint64_t maxByt
             "process_count INTEGER NOT NULL, PRIMARY KEY(tick_id,group_order));");
         addMeasuredProcessCount(db_, "tick_process_groups");
         execute(db_, "CREATE TABLE IF NOT EXISTS anomalies ("
-            "id INTEGER PRIMARY KEY AUTOINCREMENT, tick_id INTEGER NOT NULL REFERENCES ticks(id) ON DELETE CASCADE,"
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, tick_id INTEGER NOT NULL,"
             "event_type INTEGER NOT NULL, state INTEGER NOT NULL, value REAL NOT NULL,"
             "occurred_utc_ms INTEGER NOT NULL, observed_utc_ms INTEGER NOT NULL);");
         execute(db_, "CREATE INDEX IF NOT EXISTS anomalies_tick ON anomalies(tick_id);");
@@ -541,9 +562,9 @@ void SQLiteStore::forgetGapsBefore(std::int64_t cutoffUtcMilliseconds) {
 
 void SQLiteStore::pruneBefore(Clock::time_point cutoff) {
     inTransaction(db_, [&] {
-        Statement remove(db_, "DELETE FROM ticks WHERE utc_ms < ?1");
-        remove.bind(1, millis(cutoff));
-        remove.stepDone();
+        deleteTicks(db_, "SELECT id FROM ticks WHERE utc_ms<?1", millis(cutoff));
+        // What no longer has a tick row goes by time.
+        deleteTicklessAnomaliesBefore(db_, millis(cutoff));
         forgetGapsBefore(millis(cutoff));
     });
     execute(db_, "PRAGMA incremental_vacuum;");
@@ -559,10 +580,9 @@ bool SQLiteStore::deleteOldest(std::int64_t count) {
         cutoff = sqlite3_column_int64(oldestKept.get(), 0);
     }
     inTransaction(db_, [&] {
-        Statement remove(db_, "DELETE FROM ticks WHERE id IN (SELECT id FROM ticks ORDER BY utc_ms,id LIMIT ?1)");
-        remove.bind(1, count);
-        remove.stepDone();
-        // Gaps before the oldest tick kept go with the ticks around them.
+        deleteTicks(db_, "SELECT id FROM ticks ORDER BY utc_ms,id LIMIT ?1", count);
+        // Anomalies without a tick row, and gaps, go with the ticks around them.
+        deleteTicklessAnomaliesBefore(db_, cutoff);
         forgetGapsBefore(cutoff);
     });
     return true;
