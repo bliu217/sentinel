@@ -287,8 +287,9 @@ public:
      * part from the cutoff on. Gaps are then recorded since no earlier than `cutoff`. A block that spans the
      * cutoff is packed again without the deleted ticks, which can take the database slightly past its cap
      * until `enforceCap`. A block that cannot be read is deleted with its anomalies once every tick it
-     * could hold is before `cutoff`. That is known even when its description is damaged, from a separate
-     * copy of that; only when the copy is damaged too is the block never deleted.
+     * could hold is before `cutoff`. Its description is saved twice, in its row and in an index; only
+     * when both are damaged is its age unknown, and the block never deleted. Damage to one is repaired from
+     * the other when it stands in the way of deleting.
      */
     void pruneBefore(std::chrono::system_clock::time_point cutoff);
     /**

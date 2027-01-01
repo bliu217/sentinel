@@ -1649,6 +1649,27 @@ void packEverything(sentinel::storage::SQLiteStore& store, const std::filesystem
     ASSERT_EQ(countRows(database, "ticks"), 0);
 }
 
+/** Which copies of a block's description are damaged: the one in its row, the one in the index, or both. */
+enum class Damaged { Row, IndexEntry, Both };
+
+/** Apply `change`, the rest of an UPDATE, to the descriptions of packed blocks in the copies `damaged` names. */
+void damageDescriptions(const std::filesystem::path& database, Damaged damaged, const std::string& change) {
+    const std::string update = "UPDATE tick_blocks SET " + change + ";";
+    const std::string columns = "(first_utc_ms,tick_count,format_version,data_checksum,header_checksum)";
+    const std::string restore = "UPDATE tick_blocks SET " + columns + "=(SELECT first_utc_ms,tick_count,format_version,"
+        "data_checksum,header_checksum FROM intact WHERE intact.id=tick_blocks.id);";
+    executeSql(database, "CREATE TABLE intact AS SELECT * FROM tick_blocks;"
+        "CREATE TABLE hidden AS SELECT * FROM sqlite_master WHERE name='tick_blocks_header'");
+    if (damaged != Damaged::Row) executeSql(database, update.c_str());
+    if (damaged != Damaged::Both) {
+        // Hidden from SQLite, the index is not kept up with the table.
+        executeSql(database, "PRAGMA writable_schema=ON; DELETE FROM sqlite_master WHERE name='tick_blocks_header'");
+        executeSql(database, (damaged == Damaged::Row ? update : restore).c_str());
+        executeSql(database, "PRAGMA writable_schema=ON; INSERT INTO sqlite_master SELECT * FROM hidden");
+    }
+    executeSql(database, "DROP TABLE intact; DROP TABLE hidden");
+}
+
 }  // namespace
 
 TEST(PackedHistoryDeletion, RetentionLeavesTheSameHistoryAsWithUnpackedTicks) {
@@ -1972,8 +1993,10 @@ TEST(PackedHistoryDeletion, RetentionDeletesAnUnreadableBlockOnceAllItsTicksMust
 }
 
 TEST(PackedHistoryDeletion, RetentionDeletesABlockWhoseDescriptionIsDamagedOnceAllItsTicksMustHaveExpired) {
-    for (const std::string damage : {"first_utc_ms=1", "first_utc_ms=9000000", "tick_count=2", "header_checksum=0"}) {
-        SCOPED_TRACE(damage);
+    for (const auto& [damaged, damage] : {std::pair{Damaged::IndexEntry, "first_utc_ms=1"}, {Damaged::IndexEntry, "first_utc_ms=9000000"},
+            {Damaged::IndexEntry, "tick_count=2"}, {Damaged::IndexEntry, "header_checksum=0"}, {Damaged::Row, "first_utc_ms=1"},
+            {Damaged::Row, "header_checksum=0"}}) {
+        SCOPED_TRACE(std::to_string(static_cast<int>(damaged)) + damage);
         TemporaryDirectory directory;
         const auto database = directory.path / "sentinel.db";
         sentinel::storage::SQLiteStore store(database);
@@ -1983,12 +2006,13 @@ TEST(PackedHistoryDeletion, RetentionDeletesABlockWhoseDescriptionIsDamagedOnceA
         store.writeTick(at(1000), system(1000), std::nullopt, {event(1000, 1000)});
         ASSERT_EQ(store.packOldestTicks(at(10'000)), 1);
         store.writeTick(at(6000), system(6000), std::nullopt, {event(6000, 6000)});
-        executeSql(database, ("UPDATE tick_blocks SET " + damage + " WHERE id=1").c_str());
+        // Unreadable data too, or retention would know each tick of the block.
+        damageDescriptions(database, damaged, std::string("data=x'00',") + damage + " WHERE id=1");
+        expectRefusedAs("damaged", [&] { static_cast<void>(store.readTicks(at(5000), at(5001))); });
         store.pruneBefore(atMilliseconds(5'299'999));
         EXPECT_EQ(countRows(database, "tick_blocks WHERE id=2"), 0);
         EXPECT_EQ(countRows(database, "tick_blocks WHERE id=1"), 1);
         EXPECT_EQ(allAnomalies(database, 10'000).size(), 2u);
-        expectRefusedAs("damaged", [&] { static_cast<void>(store.readTicks(at(6000), at(6001))); });
         store.pruneBefore(atMilliseconds(5'300'000));
         EXPECT_EQ(countRows(database, "tick_blocks"), 0);
         EXPECT_EQ(store.readTicks(at(0), at(10'000)).size(), 1u);
@@ -2002,35 +2026,55 @@ TEST(PackedHistoryDeletion, ABlockWhoseAgeIsNowhereIntactIsKept) {
     sentinel::storage::SQLiteStore store(database);
     saveVariedTicks(store, 1000, 1020);
     packEverything(store, database);
-    executeSql(database, "UPDATE tick_blocks SET first_utc_ms=1; UPDATE tick_block_header_copies SET first_utc_ms=1");
+    damageDescriptions(database, Damaged::Both, "first_utc_ms=1");
     store.pruneBefore(at(900'000));
     EXPECT_EQ(countRows(database, "tick_blocks"), 1);
+    expectRefusedAs("damaged", [&] { static_cast<void>(store.readTicks(at(0), at(1))); });
 }
 
-TEST(PackedHistoryDeletion, RetentionDeletesBlocksThatTheIndexAndTheTableDescribeDifferently) {
-    for (const bool isIndexDamaged : {false, true}) {
-        SCOPED_TRACE(isIndexDamaged);
+TEST(PackedHistoryDeletion, DeletingABlockKeepsTheOnlyIntactDescriptionOfEveryOther) {
+    for (const Damaged damaged : {Damaged::Row, Damaged::IndexEntry}) {
+        SCOPED_TRACE(static_cast<int>(damaged));
         TemporaryDirectory directory;
         const auto database = directory.path / "sentinel.db";
-        {
-            sentinel::storage::SQLiteStore store(database);
-            saveVariedTicks(store, 1000, 1700);
-            packEverything(store, database);
-        }
-        executeSql(database, "CREATE TABLE intact AS SELECT * FROM tick_blocks");
-        const char* const damage = "UPDATE tick_blocks SET first_utc_ms=5000000 WHERE id=1";
-        if (isIndexDamaged) executeSql(database, damage);
-        // Hidden from SQLite, the index is not kept up with the table.
-        executeSql(database, "CREATE TABLE hidden AS SELECT * FROM sqlite_master WHERE name='tick_blocks_header';"
-            "PRAGMA writable_schema=ON; DELETE FROM sqlite_master WHERE name='tick_blocks_header'");
-        executeSql(database, isIndexDamaged
-            ? "UPDATE tick_blocks SET first_utc_ms=(SELECT first_utc_ms FROM intact WHERE id=1) WHERE id=1" : damage);
-        executeSql(database, "PRAGMA writable_schema=ON; INSERT INTO sqlite_master SELECT * FROM hidden");
         sentinel::storage::SQLiteStore store(database);
-        store.pruneBefore(at(1650));
-        EXPECT_EQ(store.readTicks(at(0), at(10'000)).size(), 50u);
+        saveVariedTicks(store, 1000, 1700);
+        packEverything(store, database);
+        const nlohmann::json saved = allTicks(database);
+        damageDescriptions(database, damaged, "first_utc_ms=first_utc_ms+5000000");
+        // SQLite deletes no block that its index describes differently.
+        store.pruneBefore(at(1350));
+        EXPECT_EQ(countRows(database, "tick_blocks"), 2);
+        EXPECT_EQ(allTicks(database), nlohmann::json(std::vector<nlohmann::json>(saved.begin() + 350, saved.end())));
         EXPECT_EQ(readInteger(database, "SELECT count(*) FROM pragma_integrity_check WHERE integrity_check<>'ok'"), 0);
+        store.pruneBefore(at(1650));
+        EXPECT_EQ(allTicks(database), nlohmann::json(std::vector<nlohmann::json>(saved.begin() + 650, saved.end())));
     }
+}
+
+TEST(PackedHistoryDeletion, RepairingTheIndexOfAFullDatabaseMayTakeMoreSpace) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    {
+        sentinel::storage::SQLiteStore store(database);
+        saveNoisyTicks(store, 1000, 1700);
+        packEverything(store, database);
+    }
+    // The index lacks most blocks.
+    executeSql(database, "CREATE TABLE hidden AS SELECT * FROM sqlite_master WHERE name='tick_blocks_header';"
+        "PRAGMA writable_schema=ON; DELETE FROM sqlite_master WHERE name='tick_blocks_header'");
+    executeSql(database, "UPDATE tick_blocks SET first_utc_ms=1 WHERE id=1;"
+        "INSERT INTO tick_blocks(first_utc_ms,tick_count,format_version,data_checksum,header_checksum,data) "
+        "WITH RECURSIVE copy(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM copy WHERE n<1000) "
+        "SELECT first_utc_ms,tick_count,format_version,data_checksum,header_checksum,x'00' FROM tick_blocks,copy WHERE id=3");
+    executeSql(database, "PRAGMA writable_schema=ON; INSERT INTO sqlite_master SELECT * FROM hidden");
+    executeSql(database, "DROP TABLE hidden");
+    { const sentinel::storage::SQLiteStore trimmed(database); }
+    ASSERT_EQ(readInteger(database, "PRAGMA freelist_count"), 0);
+    sentinel::storage::SQLiteStore full(database, std::filesystem::file_size(database));
+    full.pruneBefore(at(1300));
+    EXPECT_EQ(countRows(database, "tick_blocks NOT INDEXED"), 1002);
+    EXPECT_EQ(countRows(database, "tick_blocks INDEXED BY tick_blocks_header"), 1002);
 }
 
 TEST(PackedHistoryDeletion, RetentionTellsWhichAnomaliesHaveAPackedTickWithoutUnpackingIt) {
@@ -2053,9 +2097,10 @@ TEST(PackedHistoryDeletion, RetentionTellsWhichAnomaliesHaveAPackedTickWithoutUn
 }
 
 TEST(PackedHistoryDeletion, TheSizeCapDeletesUnreadableBlocksInTheirTurn) {
-    for (const std::string damage : {"data=randomblob(length(data)) WHERE id<=3", "data=randomblob(length(data))",
-            "first_utc_ms=1 WHERE id<=3", "first_utc_ms=9000000"}) {
-        SCOPED_TRACE(damage);
+    for (const auto& [damaged, damage] : {std::pair{Damaged::Both, "data=randomblob(length(data)) WHERE id<=3"},
+            {Damaged::Both, "data=randomblob(length(data))"}, {Damaged::IndexEntry, "data=randomblob(length(data)),first_utc_ms=1 WHERE id<=3"},
+            {Damaged::IndexEntry, "data=randomblob(length(data)),first_utc_ms=9000000"}, {Damaged::Row, "data=randomblob(length(data)),first_utc_ms=1"}}) {
+        SCOPED_TRACE(std::to_string(static_cast<int>(damaged)) + damage);
         TemporaryDirectory directory;
         const auto database = directory.path / "sentinel.db";
         {
@@ -2063,7 +2108,7 @@ TEST(PackedHistoryDeletion, TheSizeCapDeletesUnreadableBlocksInTheirTurn) {
             saveNoisyTicks(store, 1000, 2500);
             packEverything(store, database);
         }
-        executeSql(database, ("UPDATE tick_blocks SET " + damage).c_str());
+        damageDescriptions(database, damaged, damage);
         { const sentinel::storage::SQLiteStore trimmed(database); }
         sentinel::storage::SQLiteStore store(database, std::filesystem::file_size(database));
         // Too large for the space that is left.
@@ -2172,11 +2217,7 @@ TEST(TickPacking, ABlockThatTheIndexAndTheTableDescribeDifferentlyIsNeverReadWro
         ASSERT_EQ(store.packOldestTicks(at(1301)), 300);
         ASSERT_EQ(store.packOldestTicks(at(1601)), 300);
     }
-    // Hidden from SQLite, the index is not kept up with the table.
-    executeSql(database, "CREATE TABLE hidden AS SELECT * FROM sqlite_master WHERE name='tick_blocks_header';"
-        "PRAGMA writable_schema=ON; DELETE FROM sqlite_master WHERE name='tick_blocks_header'");
-    executeSql(database, "UPDATE tick_blocks SET first_utc_ms=5000000 WHERE id=1");
-    executeSql(database, "PRAGMA writable_schema=ON; INSERT INTO sqlite_master SELECT * FROM hidden");
+    damageDescriptions(database, Damaged::Row, "first_utc_ms=5000000 WHERE id=1");
     ASSERT_EQ(readInteger(database, "SELECT max(first_utc_ms) FROM tick_blocks NOT INDEXED"), 5'000'000);
     ASSERT_LT(readInteger(database, "SELECT max(first_utc_ms) FROM tick_blocks INDEXED BY tick_blocks_header"), 2'000'000);
     const sentinel::storage::SQLiteReader reader(database);
