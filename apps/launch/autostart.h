@@ -1,8 +1,13 @@
 #pragma once
 
+#include "sentinel/monitoring/client.h"
+
+#include <nlohmann/json.hpp>
+
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <stdexcept>
 #include <string>
 
 namespace sentinel::launch {
@@ -28,6 +33,12 @@ struct AutostartEntry {
     StartupAppsSwitch startupApps{StartupAppsSwitch::On};
 };
 
+/** The owner saved a database size limit, but the sign-in entry, where another would override it, could not be changed. */
+class SignInEntryNotUpdatedError : public std::runtime_error {
+public:
+    explicit SignInEntryNotUpdatedError(const std::runtime_error& reason);
+};
+
 /**
  * Register the `sentinel-background.exe` beside this executable to start at every sign-in, replacing
  * any earlier entry but keeping a database size limit in its command. Throws, changing nothing, when that
@@ -38,12 +49,24 @@ struct AutostartEntry {
 
 /**
  * The same, but without a limit in the command, because `saveLimit` saves one instead. It is called once
- * nothing but Windows refusing the change can fail; when it throws, nothing is registered.
+ * nothing but Windows refusing the change can fail, which throws `SignInEntryNotUpdatedError`; when
+ * `saveLimit` throws, nothing is registered.
  */
 [[nodiscard]] AutostartEntry enableAutostart(const std::function<void()>& saveLimit);
 
-/** Remove a database size limit from the registered command, if it has one, and leave the rest as it is. */
-void removeAutostartSizeLimit();
+/** Carries out a change of the sign-in entry and returns, or throws what it throws, once that is done. */
+using EntryChanger = std::function<void(const std::function<void()>& change)>;
+
+/**
+ * Send the owner on `channel` a request of the user's, as `MonitoringClient::request` does. Once the owner
+ * has saved a new database size limit for it, also remove a limit from the sign-in entry, which would
+ * override the saved one, and leave the rest of the entry as it is. Any other request, and a change that is
+ * refused or fails, leaves the entry alone. A caller that changes the entry from several threads gives
+ * `changeEntry` to do so one at a time. Throws `SignInEntryNotUpdatedError` when the limit was saved but
+ * the one in the entry could not be removed.
+ */
+[[nodiscard]] monitoring::Response requestForUser(const std::wstring& channel, const std::string& method,
+    const nlohmann::json& params, const EntryChanger& changeEntry = [](const auto& change) { change(); });
 
 /** Remove the entry, if there is one. */
 void disableAutostart();

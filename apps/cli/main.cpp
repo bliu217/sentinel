@@ -183,8 +183,8 @@ void printUsage() {
 
 /** Print the owner's raw response; a typed error exits with QUERY_REFUSED, a transport failure with 1. */
 [[nodiscard]] int queryCommand(const std::string& method, const nlohmann::json& params) {
-    const sentinel::monitoring::MonitoringClient client(sentinel::launch::monitoringChannel());
-    const sentinel::monitoring::Response response = client.request(method, params);
+    const sentinel::monitoring::Response response =
+        sentinel::launch::requestForUser(sentinel::launch::monitoringChannel(), method, params);
     std::cout << response.raw << '\n';
     return response.error ? QUERY_REFUSED : 0;
 }

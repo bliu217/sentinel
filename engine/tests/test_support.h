@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 #include <windows.h>
+#include <sddl.h>
 
 #include <array>
 #include <chrono>
@@ -228,6 +229,39 @@ private:
     Handle input_;
     Handle output_;
     Handle process_;
+};
+
+/** Put `command` in the sign-in entry at the test's own `registry` location, as a version of Sentinel did. */
+inline void registerSignInCommand(const std::wstring& registry, const std::wstring& command) {
+    ASSERT_EQ(RegSetKeyValueW(HKEY_CURRENT_USER, (registry + L"\\Run").c_str(), L"Sentinel", REG_SZ, command.c_str(),
+        static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))), ERROR_SUCCESS);
+}
+
+/** While this lives, Windows lets the existing sign-in entry at the test's own `registry` location be read, but not changed. */
+class ReadOnlySignInEntry {
+public:
+    explicit ReadOnlySignInEntry(const std::wstring& registry) {
+        HKEY opened{};
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, (registry + L"\\Run").c_str(), 0, WRITE_DAC, &opened) != ERROR_SUCCESS) {
+            throw std::runtime_error("Cannot open the test's sign-in entry");
+        }
+        key_.reset(opened);
+        allow(L"D:P(A;;KR;;;WD)");
+    }
+    ~ReadOnlySignInEntry() { allow(L"D:P(A;;KA;;;WD)"); }
+    ReadOnlySignInEntry(const ReadOnlySignInEntry&) = delete;
+    ReadOnlySignInEntry& operator=(const ReadOnlySignInEntry&) = delete;
+private:
+    void allow(const wchar_t* policy) const {
+        PSECURITY_DESCRIPTOR descriptor{};
+        EXPECT_TRUE(ConvertStringSecurityDescriptorToSecurityDescriptorW(policy, SDDL_REVISION_1, &descriptor, nullptr));
+        EXPECT_EQ(RegSetKeySecurity(key_.get(), DACL_SECURITY_INFORMATION, descriptor), ERROR_SUCCESS);
+        LocalFree(descriptor);
+    }
+    struct KeyCloser {
+        void operator()(HKEY key) const noexcept { RegCloseKey(key); }
+    };
+    std::unique_ptr<HKEY__, KeyCloser> key_;
 };
 
 /** Check that the built `executable`, which must never open `sentinel.db`, links no engine code. */

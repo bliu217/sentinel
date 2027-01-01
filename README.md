@@ -248,7 +248,7 @@ response envelope. Exit codes:
 | --- | --- |
 | 0 | The owner returned a `result`. |
 | 2 | The owner refused the request with a typed `error`. |
-| 1 | The owner is unreachable, the transport failed, or the command line is invalid (including `--params` that is not JSON). |
+| 1 | The owner is unreachable, the transport failed, the command line is invalid (including `--params` that is not JSON), or a limit was saved that one in the sign-in entry still overrides (see [Settings](#settings)). |
 
 `sentinel status` is the shortcut for `sentinel query status` and uses the same exit
 codes. It now prints the full protocol 2 envelope `{"protocol": 2, "result": {...}}`
@@ -300,6 +300,8 @@ build-release\sentinel.exe query trackProcessGroup --params "{\"name\":\"notepad
 owner keeps to, so a `saved` limit that differs from it needs a restart to apply. They also differ while an
 owner runs with a limit from its start command. That limit is never saved. An entry for
 [autostart](#autostart) from an earlier version may contain one, which overrides the saved limit at every sign-in.
+So `sentinel query setMaxDatabaseSize` removes it once the new limit is saved. If it cannot, it says that the limit
+was saved but the entry was not updated, and exits with 1. A change that is refused or fails leaves the entry alone.
 
 Names match as `anomalies` matches them, so `cursor.exe` tracks **Cursor**, and results use canonical names. A
 21st group, a group already tracked, an empty name, and untracking a group that is not tracked are
@@ -504,9 +506,10 @@ sentinel autostart disable
 - **Limit the database size:** with `--max-db-size-mib`, `enable` also asks the running owner to save that limit
   in the [settings](#settings), which applies when an owner next starts, at sign-in or otherwise. The limit is
   not written into the entry. With no owner running, or one too old to save it, the command fails and changes
-  nothing: run `sentinel start --background` first. Without the option, `enable` needs no owner.
+  nothing: run `sentinel start --background` first. If the limit is saved but Windows then refuses the change to
+  the entry, the command says so and fails. Without the option, `enable` needs no owner.
 - **An entry from an earlier version** may contain a limit. It keeps working, and overrides the saved one at
-  sign-in, until you change the limit with `enable --max-db-size-mib` or in the desktop app. Running `enable`
+  sign-in, until you change the limit with `enable --max-db-size-mib`, `sentinel query setMaxDatabaseSize` or the desktop app. Running `enable`
   without the option keeps it, and says so.
 - **Move:** after moving Sentinel, run `enable` again from the new folder; the entry keeps pointing to the old one.
 - **Remove:** `disable` removes the entry, and succeeds when there is none.
@@ -541,7 +544,7 @@ order asked, so give each request in flight an id of its own. Unknown fields of 
 
 | `command` | What it does | `result` |
 | --- | --- | --- |
-| `query` | Sends the owner `method` and, optionally, `params`, as `sentinel query` does. After a successful `setMaxDatabaseSize` it also removes a limit from the sign-in entry, which would override the saved one. | The owner's `result`, unchanged. |
+| `query` | Sends the owner `method` and, optionally, `params`, as `sentinel query` does, which includes removing a limit from the sign-in entry after a successful `setMaxDatabaseSize`. | The owner's `result`, unchanged. |
 | `start` | Starts the owner in the background with the saved [settings](#settings), as `sentinel start --background` does, and replies once it answers. | `{mayEndWithCaller}`: `true` when Windows may end the owner along with whatever started the helper. |
 | `autostartStatus` | Reads the sign-in entry. | `{entry}`: `null` when autostart is off. |
 | `autostartEnable` | Registers the `sentinel-background.exe` beside the helper, as `sentinel autostart enable` does. It replaces an existing entry, but keeps a size limit that an earlier version put in it. | `{entry}` as it then is. |

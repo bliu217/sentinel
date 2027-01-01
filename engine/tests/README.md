@@ -44,7 +44,7 @@ that is never shown, so that a failure of this test shows nothing to the user ei
 | `test_environment.h` | How the substitutes above read their environment variables |
 | `monitoring_cli_gate.h` | How both hold a process at a gate while a test looks at it |
 | `current_user_sid.h` | The current user's SID, for tests that open an owner endpoint themselves |
-| `test_support.h` | What the test executables share: an owner scripted by hand, gates, jobs, a process run over stdio pipes, and the check that an executable links no engine code |
+| `test_support.h` | What the test executables share: an owner scripted by hand, gates, jobs, a process run over stdio pipes, a sign-in entry at a test's own location and one that cannot be changed, and the check that an executable links no engine code |
 
 `SystemCollector` stays out of unit tests. Its CPU transform logic is tested separately; the Win32 reads are thin wrappers.
 
@@ -189,7 +189,8 @@ settings that are whole and no older than the last answered change. A power loss
 
 `AutostartTest` also checks that `enable --max-db-size-mib` has the running owner save the limit, that it changes
 nothing without an owner, with one too old to save it, or when the entry cannot be made, and that a limit an earlier version registered
-keeps working and is kept by `enable` alone. The desktop helper's tests change the settings through a real owner,
+keeps working and is kept by `enable` alone. `sentinel query setMaxDatabaseSize` removes such a limit, but not when
+no owner runs or the owner refuses, and both commands say so when the limit was saved but the entry cannot be changed. The desktop helper's tests change the settings through a real owner,
 which removes such a limit from the sign-in command, and the MCP adapter's tests check that no tool reaches the settings methods.
 
 The `anomalies` history query is exercised the same way, against an owner reading a real

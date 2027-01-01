@@ -4710,10 +4710,7 @@ protected:
         for (std::string line; std::getline(log, line);) found.push_back(nlohmann::json::parse(line));
         return found;
     }
-    void registerCommand(const std::wstring& command) const {
-        ASSERT_EQ(RegSetKeyValueW(HKEY_CURRENT_USER, runKey.c_str(), L"Sentinel", REG_SZ, command.c_str(),
-            static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))), ERROR_SUCCESS);
-    }
+    void registerCommand(const std::wstring& command) const { registerSignInCommand(registry, command); }
 };
 
 TEST_F(AutostartTest, EnableRegistersTheBackgroundExecutableAndDisableRemovesItLeavingTheSessionAlone) {
@@ -4796,6 +4793,60 @@ TEST_F(AutostartTest, EnableWithALimitChangesNothingWhenTheOwnerCannotSaveItOrTh
     EXPECT_NE(printed.find("sentinel-background.exe is missing"), std::string::npos) << printed;
     EXPECT_EQ(registeredCommand(), L"earlier");
     EXPECT_EQ(settings().at("maxDatabaseSizeMiB").at("saved"), nullptr);
+}
+
+TEST_F(AutostartTest, EnableSaysTheLimitWasSavedWhenTheEntryCannotThenBeChanged) {
+    const std::wstring earlier = L"\"C:\\earlier\\sentinel-background.exe\" --max-db-size-mib 64";
+    registerCommand(earlier);
+    ASSERT_EQ(installedCli(L"start --background").first, 0u);
+    const ReadOnlySignInEntry entry(registry);
+
+    const auto [code, printed] = installedCli(L"autostart enable --max-db-size-mib 512");
+
+    EXPECT_EQ(code, 1u) << printed;
+    EXPECT_NE(printed.find("The limit was saved"), std::string::npos) << printed;
+    EXPECT_NE(printed.find("sign-in entry was not updated"), std::string::npos) << printed;
+    EXPECT_NE(printed.find("Cannot write the autostart entry"), std::string::npos) << printed;
+    EXPECT_EQ(registeredCommand(), earlier);
+    EXPECT_EQ(settings().at("maxDatabaseSizeMiB").at("saved"), 512);
+}
+
+TEST_F(AutostartTest, QueryThatChangesTheLimitRemovesOneFromTheSignInEntryAndARefusedOrFailedOneDoesNot) {
+    const std::wstring path = L"\"C:\\another folder\\sentinel-background.exe\"";
+    const std::wstring withLimit = path + L" --max-db-size-mib 64";
+    registerCommand(withLimit);
+    const auto setLimit = [&](int mebibytes) {
+        return installedCli(L"query setMaxDatabaseSize --params " + jsonArgument({{"maxDatabaseSizeMiB", mebibytes}}));
+    };
+    EXPECT_EQ(setLimit(512).first, 1u) << "No owner is running";
+    EXPECT_EQ(registeredCommand(), withLimit);
+    ASSERT_EQ(installedCli(L"start --background").first, 0u);
+    EXPECT_EQ(setLimit(0).first, 2u) << "The owner refuses it";
+    EXPECT_EQ(installedCli(L"query settings").first, 0u);
+    EXPECT_EQ(registeredCommand(), withLimit);
+
+    const auto [code, printed] = setLimit(512);
+
+    EXPECT_EQ(code, 0u) << printed;
+    EXPECT_EQ(nlohmann::json::parse(printed).at("result"), settings());
+    EXPECT_EQ(settings().at("maxDatabaseSizeMiB").at("saved"), 512);
+    EXPECT_EQ(registeredCommand(), path);
+}
+
+TEST_F(AutostartTest, QueryThatSavesTheLimitButCannotRemoveOneFromTheSignInEntrySaysSoAndFails) {
+    const std::wstring withLimit = quote(backgroundExecutable) + L" --max-db-size-mib 64";
+    registerCommand(withLimit);
+    ASSERT_EQ(installedCli(L"start --background").first, 0u);
+    const ReadOnlySignInEntry entry(registry);
+
+    const auto [code, printed] = installedCli(L"query setMaxDatabaseSize --params " +
+        jsonArgument({{"maxDatabaseSizeMiB", 512}}));
+
+    EXPECT_EQ(code, 1u) << printed;
+    EXPECT_NE(printed.find("The limit was saved"), std::string::npos) << printed;
+    EXPECT_NE(printed.find("sign-in entry was not updated"), std::string::npos) << printed;
+    EXPECT_EQ(registeredCommand(), withLimit);
+    EXPECT_EQ(settings().at("maxDatabaseSizeMiB").at("saved"), 512);
 }
 
 TEST_F(AutostartTest, EnableAgainReplacesTheCommandButKeepsTheLimitOfAnEarlierVersion) {

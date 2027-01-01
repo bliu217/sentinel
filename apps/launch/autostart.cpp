@@ -122,8 +122,8 @@ void writeCommand(const std::wstring& command) {
     }
 }
 
-/** Register this installation with `limit` in the command, after `beforeChange`. */
-[[nodiscard]] AutostartEntry registerCommand(std::optional<std::uint64_t> limit, const std::function<void()>& beforeChange) {
+/** The command that starts this installation with `limit`. */
+[[nodiscard]] std::wstring makeCommand(std::optional<std::uint64_t> limit) {
     const std::filesystem::path executable = backgroundExecutable();
     if (!std::filesystem::is_regular_file(executable)) throw MissingBackgroundExecutableError();
     std::wstring command = L"\"" + executable.wstring() + L"\"";
@@ -133,13 +133,22 @@ void writeCommand(const std::wstring& command) {
             " characters, but Windows allows " + std::to_string(MAX_COMMAND_CHARACTERS) +
             "; move Sentinel to a folder with a shorter path");
     }
-    beforeChange();
-    writeCommand(command);
-    return {.command = std::move(command), .maxDatabaseSizeMiB = limit, .hasExecutable = true,
-        .startupApps = readStartupAppsSwitch()};
+    return command;
+}
+
+/** Remove a limit from the registered command, if it has one, and leave the rest as it is. */
+void removeSizeLimit() {
+    const std::optional<std::wstring> command = readCommand();
+    if (!command) return;
+    const std::vector<std::wstring> arguments = splitCommand(*command);
+    if (hasSizeLimit(arguments)) writeCommand(L"\"" + arguments.front() + L"\"");
 }
 
 }  // namespace
+
+SignInEntryNotUpdatedError::SignInEntryNotUpdatedError(const std::runtime_error& reason)
+    : std::runtime_error(std::string("The limit was saved, but the sign-in entry was not updated, and a limit in "
+          "it would override the saved one: ") + reason.what()) {}
 
 AutostartEntry enableAutostart() {
     std::optional<std::uint64_t> limit;
@@ -148,18 +157,34 @@ AutostartEntry enableAutostart() {
     } catch (const std::runtime_error&) {
         // An entry that cannot be read has no limit that works either, and is replaced.
     }
-    return registerCommand(limit, [] {});
+    std::wstring command = makeCommand(limit);
+    writeCommand(command);
+    return {.command = std::move(command), .maxDatabaseSizeMiB = limit, .hasExecutable = true,
+        .startupApps = readStartupAppsSwitch()};
 }
 
 AutostartEntry enableAutostart(const std::function<void()>& saveLimit) {
-    return registerCommand(std::nullopt, saveLimit);
+    std::wstring command = makeCommand(std::nullopt);
+    saveLimit();
+    try {
+        writeCommand(command);
+    } catch (const std::runtime_error& error) {
+        throw SignInEntryNotUpdatedError(error);
+    }
+    return {.command = std::move(command), .hasExecutable = true, .startupApps = readStartupAppsSwitch()};
 }
 
-void removeAutostartSizeLimit() {
-    const std::optional<std::wstring> command = readCommand();
-    if (!command) return;
-    const std::vector<std::wstring> arguments = splitCommand(*command);
-    if (hasSizeLimit(arguments)) writeCommand(L"\"" + arguments.front() + L"\"");
+monitoring::Response requestForUser(const std::wstring& channel, const std::string& method,
+    const nlohmann::json& params, const EntryChanger& changeEntry) {
+    monitoring::Response response = monitoring::MonitoringClient(channel).request(method, params);
+    if (method == monitoring::SET_MAX_DATABASE_SIZE_METHOD && !response.error) {
+        try {
+            changeEntry(removeSizeLimit);
+        } catch (const std::runtime_error& error) {
+            throw SignInEntryNotUpdatedError(error);
+        }
+    }
+    return response;
 }
 
 void disableAutostart() {

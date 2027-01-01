@@ -217,11 +217,7 @@ protected:
             nullptr, value, &size));
         return value;
     }
-    /** Put `command` in the sign-in entry, as a version of Sentinel did. */
-    void registerCommand(const std::wstring& command) const {
-        ASSERT_EQ(RegSetKeyValueW(HKEY_CURRENT_USER, (registry + L"\\Run").c_str(), L"Sentinel", REG_SZ, command.c_str(),
-            static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))), ERROR_SUCCESS);
-    }
+    void registerCommand(const std::wstring& command) const { registerSignInCommand(registry, command); }
     /** Ask the owner for one of its methods through the helper. */
     [[nodiscard]] json query(const std::string& method, const json& params = json::object()) const {
         return helper->ask({{"command", "query"}, {"method", method}, {"params", params}});
@@ -635,21 +631,11 @@ TEST_F(DesktopHelperTest, ChangingTheLimitRemovesOneFromAnExistingSignInCommandA
 TEST_F(DesktopHelperTest, LimitThatWasSavedButStaysInTheSignInCommandIsAnAutostartFailure) {
     registerCommand(quote(backgroundExecutable) + L" --max-db-size-mib 64");
     ASSERT_TRUE(helper->ask({{"command", "start"}}).contains("result"));
-    HKEY opened{};
-    ASSERT_EQ(RegOpenKeyExW(HKEY_CURRENT_USER, (registry + L"\\Run").c_str(), 0, READ_CONTROL | WRITE_DAC, &opened),
-        ERROR_SUCCESS);
-    const std::unique_ptr<HKEY__, decltype(&RegCloseKey)> key(opened, &RegCloseKey);
-    const auto allow = [&](const wchar_t* policy) {
-        PSECURITY_DESCRIPTOR converted{};
-        EXPECT_TRUE(ConvertStringSecurityDescriptorToSecurityDescriptorW(policy, SDDL_REVISION_1, &converted, nullptr));
-        const std::unique_ptr<void, LocalFreer> descriptor(converted);
-        EXPECT_EQ(RegSetKeySecurity(key.get(), DACL_SECURITY_INFORMATION, descriptor.get()), ERROR_SUCCESS);
-    };
-    allow(L"D:P(A;;KR;;;WD)");
-
-    const json reply = query("setMaxDatabaseSize", {{"maxDatabaseSizeMiB", 512}});
-
-    allow(L"D:P(A;;KA;;;WD)");
+    json reply;
+    {
+        const ReadOnlySignInEntry entry(registry);
+        reply = query("setMaxDatabaseSize", {{"maxDatabaseSizeMiB", 512}});
+    }
     EXPECT_EQ(errorOf(reply), "helper:AutostartFailed");
     EXPECT_NE(reply.dump().find("The limit was saved"), std::string::npos) << reply.dump();
     EXPECT_EQ(query("settings").at("result").at("maxDatabaseSizeMiB").at("saved"), 512);

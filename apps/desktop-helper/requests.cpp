@@ -11,6 +11,8 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -104,22 +106,6 @@ void answer(const LineWriter& write, const Json& id, const Action& action) noexc
     }
 }
 
-/** Ask the owner for one of its methods; the reply holds its result or its typed error, unchanged. */
-[[nodiscard]] Json query(const std::string& method, const Json& params) {
-    const monitoring::MonitoringClient client(launch::monitoringChannel());
-    monitoring::Response response;
-    try {
-        response = client.request(method, params);
-    } catch (const std::invalid_argument& error) {
-        throw HelperError(HelperErrorKind::RequestTooLarge, error.what());
-    }
-    if (!response.error) return {{"result", std::move(*response.result)}};
-    // From the raw answer, so that a field or kind this helper predates reaches the app too.
-    Json error = Json::parse(response.raw).at("error");
-    error["source"] = "owner";
-    return {{"error", std::move(error)}};
-}
-
 /** Start the owner in the background, as `sentinel start --background` does. */
 [[nodiscard]] Json startOwner() {
     try {
@@ -206,28 +192,25 @@ private:
     return tasks;
 }
 
-/**
- * Have the owner save its database size limit, and remove an earlier one from the sign-in entry, which
- * would override it. Replies once both are done.
- */
-void answerMaxDatabaseSize(const LineWriter& write, const Json& id, const Json& params) noexcept {
+/** Ask the owner for one of its methods; the reply holds its result or its typed error, unchanged. */
+[[nodiscard]] Json query(const std::string& method, const Json& params) {
+    monitoring::Response response;
     try {
-        const Json reply = run([&] { return query(monitoring::SET_MAX_DATABASE_SIZE_METHOD, params); });
-        if (reply.contains("error")) return answer(write, id, [&] { return reply; });
-        autostartTasks().add([=] {
-            answer(write, id, [&] {
-                try {
-                    launch::removeAutostartSizeLimit();
-                } catch (const std::runtime_error& error) {
-                    throw HelperError(HelperErrorKind::AutostartFailed, "The limit was saved, but the one in the "
-                        "sign-in entry, which overrides it, could not be removed: " + describe(error));
-                }
-                return reply;
-            });
+        response = launch::requestForUser(launch::monitoringChannel(), method, params, [](const auto& change) {
+            const auto task = std::make_shared<std::packaged_task<void()>>(change);
+            autostartTasks().add([task] { (*task)(); });
+            task->get_future().get();
         });
-    } catch (...) {
-        answer(write, id, [failure = std::current_exception()]() -> Json { std::rethrow_exception(failure); });
+    } catch (const std::invalid_argument& error) {
+        throw HelperError(HelperErrorKind::RequestTooLarge, error.what());
+    } catch (const launch::SignInEntryNotUpdatedError& error) {
+        throw HelperError(HelperErrorKind::AutostartFailed, describe(error));
     }
+    if (!response.error) return {{"result", std::move(*response.result)}};
+    // From the raw answer, so that a field or kind this helper predates reaches the app too.
+    Json error = Json::parse(response.raw).at("error");
+    error["source"] = "owner";
+    return {{"error", std::move(error)}};
 }
 
 /** Parse one line; a discarded value when it is not JSON or is nested too deeply. */
@@ -263,10 +246,6 @@ void dispatch(const Json& request, const LineWriter& write) {
         // The desktop app may start the owner but never stop it (ADR 0006).
         if (method == "stop") refuseStop();
         const Json params = request.contains("params") ? request.at("params") : Json::object();
-        if (method == monitoring::SET_MAX_DATABASE_SIZE_METHOD) {
-            std::thread([=] { answerMaxDatabaseSize(write, id, params); }).detach();
-            return;
-        }
         std::thread([=] { answer(write, id, [&] { return query(method, params); }); }).detach();
         return;
     }
