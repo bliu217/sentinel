@@ -282,11 +282,15 @@ public:
     /** Record that the monitoring owner stopped cleanly, so the next owner start reads its downtime as OwnerStopped. */
     void recordCleanStop(std::chrono::system_clock::time_point now);
     /**
-     * Delete ticks before `cutoff`, with the gaps that ended by then; a gap spanning the cutoff
-     * keeps only its part from the cutoff on. Gaps are then recorded since no earlier than `cutoff`.
+     * Delete ticks before `cutoff` with their anomalies, the anomalies observed before it whose tick's row
+     * is already gone, and the gaps that ended by then; a gap spanning the cutoff keeps only its part from
+     * the cutoff on. Gaps are then recorded since no earlier than `cutoff`.
      */
     void pruneBefore(std::chrono::system_clock::time_point cutoff);
-    /** Delete the oldest ticks, and the gaps before the oldest one kept, until the database fits its cap. */
+    /**
+     * Delete the oldest ticks with their anomalies, and the gaps before the oldest one kept, until the
+     * database fits its cap. Anomalies whose tick's row is already gone are left to retention.
+     */
     void enforceCap();
     [[nodiscard]] std::vector<StoredTick> readTicks(
         std::chrono::system_clock::time_point from,
