@@ -30,10 +30,7 @@ void runOwner(std::optional<std::uint64_t> maxDatabaseSizeMiB, const std::wstrin
     OwnershipClaim claim(channel);
     const std::filesystem::path settingsPath = paths::localDataDirectory() / "settings.json";
     const LoadedSettings loaded = loadSettings(settingsPath);
-    MonitoringConfig config;
-    config.trackedProcessGroups = loaded.settings.trackedProcessGroups;
-    config.maxDatabaseSizeMiB =
-        maxDatabaseSizeMiB.value_or(loaded.settings.maxDatabaseSizeMiB.value_or(config.maxDatabaseSizeMiB));
+    const MonitoringConfig config = configFrom(loaded.settings, maxDatabaseSizeMiB);
     Monitor monitor(config, paths::databasePath(), diagnosticLogPath());
     if (loaded.problem) monitor.reportFailure("settings", "read", *loaded.problem);
     SettingsMethods settings(settingsPath, loaded, config.maxDatabaseSizeMiB,

@@ -96,10 +96,7 @@ protected:
     void startOwner(detail::SettingsInputs inputs = {}) {
         owner.reset();
         const LoadedSettings loaded = loadSettings(file);
-        sentinel::MonitoringConfig config;
-        config.trackedProcessGroups = loaded.settings.trackedProcessGroups;
-        config.maxDatabaseSizeMiB = loaded.settings.maxDatabaseSizeMiB.value_or(config.maxDatabaseSizeMiB);
-        owner = std::make_unique<Owner>(*this, loaded, config, std::move(inputs));
+        owner = std::make_unique<Owner>(*this, loaded, configFrom(loaded.settings), std::move(inputs));
     }
     void SetUp() override {
         std::filesystem::create_directories(directory);

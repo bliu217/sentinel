@@ -1,7 +1,7 @@
 #include "sentinel/monitoring/settings.h"
 
+#include "method_refusal.h"
 #include "settings_file.h"
-#include "sentinel/monitoring_config.h"
 #include "sentinel/telemetry/process_aggregator.h"
 #include "sentinel/text_encoding.h"
 
@@ -24,18 +24,8 @@ using Json = nlohmann::json;
 /** Raised only when a file could no longer be understood by an older Sentinel. */
 constexpr int FORMAT_VERSION = 1;
 
-/** A refusal is returned, never thrown past `answer`. */
-struct Refusal {
-    ProtocolError error;
-};
-
-[[noreturn]] void refuse(ErrorKind kind, std::string message) {
-    throw Refusal{{kind, {}, std::move(message), std::nullopt}};
-}
-
-/** An exception's message as UTF-8: one with a path or Windows's own text is in the ANSI code page. */
-[[nodiscard]] std::string describe(const std::exception& error) {
-    return text::toUtf8(text::fromAnsiCodePage(error.what()));
+[[noreturn]] void refuseUnavailable(std::string message) {
+    throwRefusal({ErrorKind::Unavailable, {}, std::move(message), std::nullopt});
 }
 
 [[nodiscard]] std::uint64_t defaultDatabaseSizeMiB() { return MonitoringConfig{}.maxDatabaseSizeMiB; }
@@ -103,21 +93,19 @@ struct Refusal {
 
 /** Accept only the parameter `name`, and require it. */
 [[nodiscard]] const Json& requireOnly(const Json& params, const char* name) {
-    for (const auto& [given, value] : params.items()) {
-        if (given != name) refuse(ErrorKind::InvalidParams, "Unknown parameter: " + given);
-    }
+    requireKnownParams(params, {name});
     const auto value = params.find(name);
-    if (value == params.end()) refuse(ErrorKind::InvalidParams, std::string(name) + " is required");
+    if (value == params.end()) refuseParams(std::string(name) + " is required");
     return *value;
 }
 
 /** The group that `name` in `params` means, by its canonical name. */
 [[nodiscard]] std::wstring requireGroup(const Json& params) {
     const Json& value = requireOnly(params, "name");
-    if (!value.is_string()) refuse(ErrorKind::InvalidParams, "name must be a process group's name");
+    if (!value.is_string()) refuseParams("name must be a process group's name");
     const std::wstring name = text::fromUtf8(value.get<std::string>());
     if (name.find_first_not_of(L" \t") == std::wstring::npos) {
-        refuse(ErrorKind::InvalidParams, "The process group's name is empty");
+        refuseParams("The process group's name is empty");
     }
     return telemetry::canonicalProcessGroupName(name);
 }
@@ -125,7 +113,7 @@ struct Refusal {
 void setMaxDatabaseSize(SavedSettings& settings, const Json& params) {
     settings.maxDatabaseSizeMiB = parseDatabaseSize(requireOnly(params, "maxDatabaseSizeMiB"));
     if (!settings.maxDatabaseSizeMiB) {
-        refuse(ErrorKind::InvalidParams, "maxDatabaseSizeMiB must be a whole number of mebibytes from 1 to " +
+        refuseParams("maxDatabaseSizeMiB must be a whole number of mebibytes from 1 to " +
             std::to_string(MAX_DATABASE_SIZE_LIMIT_MIB));
     }
 }
@@ -134,10 +122,10 @@ void trackProcessGroup(SavedSettings& settings, const Json& params) {
     std::vector<std::wstring>& groups = settings.trackedProcessGroups;
     std::wstring name = requireGroup(params);
     if (findGroup(groups, name) != groups.end()) {
-        refuse(ErrorKind::InvalidParams, text::toUtf8(name) + " is already tracked");
+        refuseParams(text::toUtf8(name) + " is already tracked");
     }
     if (groups.size() == MAX_TRACKED_PROCESS_GROUPS) {
-        refuse(ErrorKind::InvalidParams, "At most " + std::to_string(MAX_TRACKED_PROCESS_GROUPS) +
+        refuseParams("At most " + std::to_string(MAX_TRACKED_PROCESS_GROUPS) +
             " process groups can be tracked; stop tracking one first");
     }
     groups.push_back(std::move(name));
@@ -147,7 +135,7 @@ void untrackProcessGroup(SavedSettings& settings, const Json& params) {
     const std::wstring name = requireGroup(params);
     const auto found = findGroup(settings.trackedProcessGroups, name);
     if (found == settings.trackedProcessGroups.end()) {
-        refuse(ErrorKind::InvalidParams, text::toUtf8(name) + " is not tracked");
+        refuseParams(text::toUtf8(name) + " is not tracked");
     }
     settings.trackedProcessGroups.erase(found);
 }
@@ -175,6 +163,14 @@ void detail::replaceSettingsFile(const std::filesystem::path& file, const std::s
         "Cannot replace settings.json");
 }
 
+MonitoringConfig configFrom(const SavedSettings& settings, std::optional<std::uint64_t> maxDatabaseSizeMiB) {
+    MonitoringConfig config;
+    config.trackedProcessGroups = settings.trackedProcessGroups;
+    config.maxDatabaseSizeMiB =
+        maxDatabaseSizeMiB.value_or(settings.maxDatabaseSizeMiB.value_or(config.maxDatabaseSizeMiB));
+    return config;
+}
+
 LoadedSettings loadSettings(const std::filesystem::path& file) {
     try {
         const std::optional<std::string> contents = readFile(file);
@@ -190,7 +186,7 @@ LoadedSettings loadSettings(const std::filesystem::path& file) {
         return {.problem = "settings.json is damaged, so the default settings are in use; "
             "the next change to the settings replaces it"};
     } catch (const std::system_error& error) {
-        return unreadable(describe(error));
+        return unreadable(text::messageOf(error));
     }
 }
 
@@ -240,7 +236,7 @@ struct SettingsMethods::Impl {
             // What kept the file from being read at the start may have passed.
             LoadedSettings loaded = loadSettings(file);
             if (loaded.isUnreadable) {
-                refuse(ErrorKind::Unavailable, "Nothing was changed, to keep the settings in the file. " + *loaded.problem);
+                refuseUnavailable("Nothing was changed, to keep the settings in the file. " + *loaded.problem);
             }
             isUnreadable = false;
             adopt(std::move(loaded.settings));
@@ -250,7 +246,7 @@ struct SettingsMethods::Impl {
         try {
             inputs.replaceFile(file, encodeFile(next));
         } catch (const std::system_error& error) {
-            refuse(ErrorKind::Unavailable, "The settings could not be saved, so nothing was changed: " + describe(error));
+            refuseUnavailable("The settings could not be saved, so nothing was changed: " + text::messageOf(error));
         }
         adopt(std::move(next));
     }
@@ -270,7 +266,7 @@ SettingsMethods::~SettingsMethods() = default;
 std::optional<MethodAnswer> SettingsMethods::answer(const std::string& method, const Json& params) {
     try {
         if (method == "settings") {
-            if (!params.empty()) refuse(ErrorKind::InvalidParams, "settings takes no parameters");
+            if (!params.empty()) refuseParams("settings takes no parameters");
         } else if (method == SET_MAX_DATABASE_SIZE_METHOD) {
             impl_->change(setMaxDatabaseSize, params);
         } else if (method == "trackProcessGroup") {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <exception>
 #include <string>
 #include <string_view>
 
@@ -13,5 +14,8 @@ namespace sentinel::text {
 
 /** Convert narrow text in the active ANSI code page, such as `main` arguments, to UTF-16. */
 [[nodiscard]] std::wstring fromAnsiCodePage(std::string_view value);
+
+/** An exception's message as UTF-8: one with a path or Windows's own text is in the ANSI code page. */
+[[nodiscard]] std::string messageOf(const std::exception& error);
 
 }  // namespace sentinel::text

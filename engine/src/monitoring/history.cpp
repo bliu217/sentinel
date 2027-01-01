@@ -1,5 +1,6 @@
 #include "sentinel/monitoring/history.h"
 
+#include "method_refusal.h"
 #include "runtime_inputs.h"
 #include "wire_values.h"
 #include "sentinel/storage/sqlite_store.h"
@@ -20,30 +21,12 @@ namespace {
 using Json = nlohmann::json;
 using SteadyClock = std::chrono::steady_clock;
 
-/** A refusal is returned, never thrown past `answer`. */
-struct Refusal {
-    ProtocolError error;
-};
-
-[[noreturn]] void throwRefusal(ProtocolError error) { throw Refusal{std::move(error)}; }
-
-[[noreturn]] void refuseParams(const std::string& message) {
-    throwRefusal({ErrorKind::InvalidParams, {}, message, std::nullopt});
-}
-
 [[nodiscard]] ProtocolError unreadable(const std::exception& error) {
     return {ErrorKind::Unavailable, {}, std::string("History cannot be read: ") + error.what(), ErrorReason::Unreadable};
 }
 
 [[nodiscard]] ProtocolError timedOut() {
     return {ErrorKind::Unavailable, {}, "The history query exceeded its time limit", ErrorReason::Timeout};
-}
-
-/** Accept only the named parameters, so a misspelt one is refused rather than ignored. */
-void requireKnownParams(const Json& params, const std::set<std::string>& known) {
-    for (const auto& [name, value] : params.items()) {
-        if (!known.contains(name)) refuseParams("Unknown parameter: " + name);
-    }
 }
 
 /**

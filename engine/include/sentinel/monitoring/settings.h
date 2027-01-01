@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sentinel/monitoring/client.h"
+#include "sentinel/monitoring_config.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -37,6 +38,13 @@ struct LoadedSettings {
 
 /** Read the settings file at `file`. Never throws for a file that is missing, damaged or unreadable. */
 [[nodiscard]] LoadedSettings loadSettings(const std::filesystem::path& file);
+
+/**
+ * What an owner that starts with `settings` monitors with. `maxDatabaseSizeMiB`, when given, takes the place
+ * of the saved limit.
+ */
+[[nodiscard]] MonitoringConfig configFrom(const SavedSettings& settings,
+    std::optional<std::uint64_t> maxDatabaseSizeMiB = std::nullopt);
 
 /**
  * The owner's methods that read and change the saved settings, the only writer of their file. They need
