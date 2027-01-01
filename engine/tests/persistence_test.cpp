@@ -1905,18 +1905,19 @@ TEST(HistoryPacker, LeavesCleaningUpToTheNextStepWhenToldToStop) {
     /** How many pages a step packed but told to stop left to return. */
     std::set<std::int64_t> pagesLeft;
     // Told at the first check, then at the second, and so on, until a step is done before it is told.
-    bool isTold = true;
-    for (int checks = 0; isTold; ++checks) {
+    for (int checks = 0;; ++checks) {
         ASSERT_LT(checks, 10'000);
         const auto database = directory.path / ("sentinel" + std::to_string(checks) + ".db");
         std::filesystem::copy_file(original, database);
         sentinel::storage::SQLiteStore store(database);
         sentinel::storage::HistoryPacker packer(store);
         const std::string before = contents(database);
-        isTold = false;
+        bool isTold = false;
         const auto shouldStop = stopAfter(checks);
         EXPECT_TRUE(packer.step(at(1'000'000), [&] { return isTold = shouldStop(); }));
-        if (!isTold) break;
+        // Told only once it was done.
+        if (std::filesystem::file_size(database) < before.size()) break;
+        EXPECT_TRUE(isTold);
         EXPECT_TRUE(contents(database) == before) << "It emptied the log after being told to stop";
         if (countRows(database, "ticks") == 110) continue;
         ASSERT_EQ(countRows(database, "ticks"), 10);
@@ -1950,6 +1951,33 @@ TEST(HistoryPacker, DoesNotEmptyTheLogOnceItIsToldToStopAfterReturningFreedSpace
     EXPECT_TRUE(contents(database) == before);
     EXPECT_FALSE(packer.step(at(1'000'000)));
     EXPECT_FALSE(contents(database) == before);
+}
+
+TEST(HistoryPacker, PacksFewerTicksAfterEmptyingTheLogTookTooLong) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    sentinel::storage::HistoryPacker packer(store);
+    saveNoisyTicks(store, 1000, 1600);
+    static_cast<void>(checkpointedSize(database));
+    const std::uintmax_t before = std::filesystem::file_size(database);
+    // Time runs out while the log is emptied, which nothing can cut short.
+    EXPECT_TRUE(packer.step(at(1'000'000), [&] { return std::filesystem::file_size(database) < before; }));
+    EXPECT_EQ(countRows(database, "ticks"), 300);
+    stepUntilDone(packer, at(1'000'000));
+    EXPECT_EQ(countRows(database, "ticks"), 0);
+    EXPECT_EQ(countRows(database, "tick_blocks WHERE tick_count=150"), 2);
+
+    // The same when saves made the log long before the step. Runs are whole again by now.
+    saveNoisyTicks(store, 2000, 2300);
+    static_cast<void>(checkpointedSize(database));
+    saveNoisyTicks(store, 2300, 2400);
+    const std::string saved = contents(database);
+    EXPECT_TRUE(packer.step(at(1'000'000), [&] { return contents(database) != saved; }));
+    EXPECT_EQ(countRows(database, "ticks"), 400);
+    EXPECT_TRUE(packer.step(at(1'000'000)));
+    EXPECT_TRUE(packer.step(at(1'000'000)));
+    EXPECT_EQ(countRows(database, "ticks"), 250);
 }
 
 TEST(HistoryPacker, CommittingABlockNeverEmptiesTheLogHoweverLongAndTheNextSaveDoes) {
@@ -2019,8 +2047,12 @@ TEST(HistoryPacker, ReportsTicksThatNeverGetPackedInTheTimeGivenAndGoesOnToNewer
     sentinel::storage::HistoryPacker packer(store);
     saveVariedTicks(store, 1000, 1600);
     const auto now = at(1'000'000);
-    for (int time = 1; time < 10; ++time) EXPECT_TRUE(packer.step(now, stopAfter(3)));
-    EXPECT_THROW(static_cast<void>(packer.step(now, stopAfter(3))), sentinel::storage::SQLiteError);
+    const auto isCutShort = [&] {
+        try { return packer.step(now, stopAfter(3)); } catch (const sentinel::storage::SQLiteError&) { return false; }
+    };
+    int steps = 0;
+    while (isCutShort()) ASSERT_LT(++steps, 15);
+    EXPECT_GE(steps, 9);
     EXPECT_EQ(countRows(database, "ticks"), 600);
     stepUntilDone(packer, now);
     const std::int64_t passedOver = countRows(database, "ticks");

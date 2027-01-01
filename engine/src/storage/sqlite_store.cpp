@@ -1812,8 +1812,7 @@ bool HistoryPacker::step(Clock::time_point now, const std::function<bool()>& sho
         // Another connection's lock says nothing about these ticks.
         if (error.code() == SQLITE_BUSY) throw;
         if (error.code() == SQLITE_INTERRUPT) {
-            packedInTimeCount_ = 0;
-            halvings_ = std::min(halvings_ + 1, MOST_HALVINGS);
+            shortenRuns();
             if (++cutShortCount_ < CUT_SHORT_LIMIT) return true;
             cutShortCount_ = 0;
             passOver(*run, now);
@@ -1829,11 +1828,13 @@ bool HistoryPacker::step(Clock::time_point now, const std::function<bool()>& sho
     cutShortCount_ = 0;
     if (halvings_ == 0) {
         isCleanupDue_ = !cleanUp(shouldStop);
-    // On a slow disk cleaning up takes about as long after one short run as after several, so it waits until
-    // they have made the log long.
-    } else if (++packedInTimeCount_ == RUNS_BEFORE_LONGER) {
-        packedInTimeCount_ = 0;
-        --halvings_;
+    } else {
+        // On a slow disk it waits for a step of its own.
+        isCleanupDue_ = true;
+        if (++packedInTimeCount_ == RUNS_BEFORE_LONGER) {
+            packedInTimeCount_ = 0;
+            --halvings_;
+        }
     }
     return true;
 }
@@ -1863,13 +1864,23 @@ void HistoryPacker::removePassedOver(const TickRun& run) {
     });
 }
 
+void HistoryPacker::shortenRuns() {
+    packedInTimeCount_ = 0;
+    halvings_ = std::min(halvings_ + 1, MOST_HALVINGS);
+}
+
 bool HistoryPacker::cleanUp(const std::function<bool()>& shouldStop) {
     const auto isStopped = [&shouldStop] { return shouldStop && shouldStop(); };
+    const auto emptyLog = [&] {
+        store_.emptyLog();
+        // How much the runs before it wrote all over the file decides how long that takes.
+        if (isStopped()) shortenRuns();
+    };
     if (isStopped()) return false;
     // First, as giving space back makes it longer.
-    if (store_.isLogLong()) store_.emptyLog();
+    if (store_.isLogLong()) emptyLog();
     if (!store_.returnFreedSpace(shouldStop) || isStopped()) return false;
-    store_.emptyLog();
+    emptyLog();
     return true;
 }
 

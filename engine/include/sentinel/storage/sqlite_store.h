@@ -492,13 +492,15 @@ private:
     void passOver(const TickRun& run, std::chrono::system_clock::time_point now);
     /** Forget that the ticks of `run` were passed over. */
     void removePassedOver(const TickRun& run);
+    /** Have the next runs be half as long, as a step took longer than it may. */
+    void shortenRuns();
     /** Return the space that packing freed and empty the log. Returns whether `shouldStop` left time to. */
     [[nodiscard]] bool cleanUp(const std::function<bool()>& shouldStop);
 
     SQLiteStore& store_;
     /** The runs passed over, in the order they failed. */
     std::deque<PassedOverRun> passedOver_;
-    /** The last whole block packed still needs `cleanUp`. */
+    /** The last block packed still needs `cleanUp`. */
     bool isCleanupDue_{};
     /** How many times 5 minutes were halved for the length of a run, so that packing one fits a call. */
     int halvings_{};
