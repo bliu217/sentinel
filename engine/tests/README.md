@@ -36,6 +36,7 @@ that is never shown, so that a failure of this test shows nothing to the user ei
 | `process_telemetry_test.cpp` | Configuration validation, system process list decoding (idle process, malformed entries), real-Windows collector smoke tests, process CPU math and invalid deltas, first-sample baselines, process source baseline flags, PID reuse, disappearance, Cursor/WSL grouping, partial group CPU with measured-member counts, and top-group selection |
 | `text_encoding_test.cpp` | UTF-8/UTF-16 round trips, empty text, and rejection of invalid UTF-8 and unpaired surrogates |
 | `monitoring_test.cpp` | The monitoring owner and shared client; see below |
+| `anomaly_episodes_test.cpp` | The `episodes` history query; see below |
 | `settings_test.cpp` | The saved settings and the owner methods that change them; see below |
 | `install_test.cpp` | Installing exactly the four executables, the default folder of the person installing and prefixes given instead, a prefix relative to the folder the command runs in, refusal without any change while an owner runs, starts during the install, or cannot be asked, replacing an adapter that a client is running, later deletion of its old copies, and putting everything back after a failure halfway, also when the new adapter is already running |
 | `monitoring_test_owner.cpp` | `sentinel_test_owner`: a separate-process owner, plus helpers that send Ctrl+C or Ctrl+Break to, or close, another process's console |
@@ -219,6 +220,16 @@ limit. `sentinel query anomalies --params ...` reads a real CLI owner's database
 filtered by type and group alias, and pages it with a `limit` of 5. A `limit` of 0, 201,
 a fraction, a string, or another non-integer is `InvalidParams` for both `anomalies` and
 `gaps`, while 1, 200, and `null` are accepted.
+
+The `episodes` history query is exercised by `anomaly_episodes_test.cpp` against an owner whose own sampling
+passes, detector, recovery and restarts saved the history: whole episodes with their peak and captured groups for
+every way a range can overlap them, episodes of one type kept apart and of two types overlapping, sampling
+delays as moments, pages that split ties, an episode in progress from the moment its start is committed, also
+before the monitor has published that tick, and until its end is confirmed, an end that was not observed after an owner ended, a
+recovery, and a recovery hidden in a suspension gap, answers while `Recovering` and `Failed`, a start deleted by
+retention, also of an episode still in progress, a peak that is absent once the ticks are gone, equal answers from unpacked,
+half-packed and packed history with overlapping blocks, `Timeout` while unpacking, `Unreadable` for a damaged block it
+needs, ticks packed during the query, and an older database without gaps or captured groups.
 
 The `systemSeries` history query is exercised against the same kind of owner: CPU and
 memory minimum, average, and maximum per bucket with the monitoring state, a partial

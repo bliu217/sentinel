@@ -2153,6 +2153,17 @@ TEST_F(MonitoringTest, ProductionCliQueryAnomaliesReadsTheRunningOwnersDatabaseF
     ASSERT_EQ(allCode, 0u) << all;
     EXPECT_EQ(nlohmann::json::parse(all).at("result").at("anomalies").size(), 7u);
 
+    nlohmann::json whole = range;
+    whole["types"] = {"HighMemory"};
+    const auto [episodesCode, episodes] = runCliPrinting(L"query episodes --params " + jsonArgument(whole),
+        directory / "episodes.json");
+    ASSERT_EQ(episodesCode, 0u) << episodes;
+    const auto memory = nlohmann::json::parse(episodes).at("result").at("episodes");
+    ASSERT_EQ(memory.size(), 2u) << episodes;
+    EXPECT_EQ(memory.at(0).at("startUtcMs"), from + 1000);
+    EXPECT_EQ(memory.at(0).at("endUtcMs"), from + 4000);
+    EXPECT_EQ(memory.at(1).at("startUtcMs"), from + 5000);
+
     // A limit of 5 pages the same range, and the next page continues where the first ended.
     nlohmann::json limited = range;
     limited["limit"] = 5;
