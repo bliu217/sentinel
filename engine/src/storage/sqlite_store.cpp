@@ -2128,7 +2128,7 @@ struct GroupRowColumn {
 class GroupRow {
 public:
     explicit GroupRow(const Statement& rows) : row_(rows.get()) {}
-    [[nodiscard]] TickPosition tick() const { 
+    [[nodiscard]] TickPosition tick() const {
         return {sqlite3_column_int64(row_, GroupRowColumn::UTC), sqlite3_column_int64(row_, GroupRowColumn::TICK)};
     }
     /** Lasts until the statement moves on. */
