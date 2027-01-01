@@ -92,6 +92,8 @@ private:
 /** Where a test can hold the owners it starts: before their endpoint exists, or once they have closed. */
 inline constexpr const wchar_t* START_GATE = L"SENTINEL_TEST_START_GATE";
 inline constexpr const wchar_t* EXIT_GATE = L"SENTINEL_TEST_EXIT_GATE";
+/** Where a test can hold a process that reads or changes the sign-in entry, as an unresponsive path in it does. */
+inline constexpr const wchar_t* AUTOSTART_GATE = L"SENTINEL_TEST_AUTOSTART_GATE";
 
 /** Processes started while this lives wait at the gate that `variable` names until it opens. */
 class Gate {

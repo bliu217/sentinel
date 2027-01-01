@@ -9,8 +9,10 @@
 
 #include <nlohmann/json.hpp>
 
+#include <deque>
 #include <exception>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -122,7 +124,7 @@ void answer(const LineWriter& write, const Json& id, const Action& action) noexc
 }
 
 /** Carry out an autostart command and reply with the sign-in entry as it then is. */
-[[nodiscard]] Json answerAutostart(const std::function<std::optional<launch::AutostartEntry>()>& carryOut) {
+[[nodiscard]] Json answerAutostart(std::optional<launch::AutostartEntry> (*carryOut)()) {
     try {
         const std::optional<launch::AutostartEntry> entry = carryOut();
         if (!entry) return {{"result", {{"entry", nullptr}}}};
@@ -134,6 +136,45 @@ void answer(const LineWriter& write, const Json& id, const Action& action) noexc
         throw HelperError("AutostartFailed", describe(error));
     }
 }
+
+/**
+ * Runs tasks one at a time in the order added, on a thread that lasts only while there are any. Used
+ * until the process exits, so that the thread never outlives it.
+ */
+class OrderedTasks {
+public:
+    /**
+     * Run `task`, which must let nothing escape, after those already added. Throws, without adding it, when
+     * no thread can be created.
+     */
+    void add(std::function<void()> task) {
+        const std::lock_guard lock(mutex_);
+        tasks_.push_back(std::move(task));
+        if (isRunning_) return;
+        try {
+            std::thread([this] { run(); }).detach();
+        } catch (...) {
+            tasks_.pop_back();
+            throw;
+        }
+        isRunning_ = true;
+    }
+private:
+    void run() {
+        std::unique_lock lock(mutex_);
+        while (!tasks_.empty()) {
+            const std::function<void()> task = std::move(tasks_.front());
+            tasks_.pop_front();
+            lock.unlock();
+            task();
+            lock.lock();
+        }
+        isRunning_ = false;
+    }
+    std::mutex mutex_;
+    std::deque<std::function<void()>> tasks_;
+    bool isRunning_{false};
+};
 
 /** Parse one line; a discarded value when it is not JSON or is nested too deeply. */
 [[nodiscard]] Json parse(std::string_view line) {
@@ -174,17 +215,18 @@ void dispatch(const Json& request, const LineWriter& write) {
         std::thread([=] { answer(write, id, startOwner); }).detach();
         return;
     }
-    // Quick, and carried out before the next request is read, so that changes happen in the order sent.
-    if (command == "autostartStatus") {
-        return answer(write, id, [] { return answerAutostart(launch::readAutostart); });
-    }
+    // Not on this thread, which a registered executable on an unresponsive network path would hold up, but
+    // one after another, so that changes happen in the order sent.
+    static OrderedTasks autostartTasks;
+    const auto addAutostart = [&](std::optional<launch::AutostartEntry> (*carryOut)()) {
+        autostartTasks.add([=] { answer(write, id, [&] { return answerAutostart(carryOut); }); });
+    };
+    if (command == "autostartStatus") return addAutostart(launch::readAutostart);
     if (command == "autostartEnable") {
-        return answer(write, id, [] { return answerAutostart([] { return launch::enableAutostart(std::nullopt); }); });
+        return addAutostart([]() -> std::optional<launch::AutostartEntry> { return launch::enableAutostart(std::nullopt); });
     }
     if (command == "autostartDisable") {
-        return answer(write, id, [] {
-            return answerAutostart([] { launch::disableAutostart(); return launch::readAutostart(); });
-        });
+        return addAutostart([] { launch::disableAutostart(); return launch::readAutostart(); });
     }
     if (command == "stop") refuseStop();
     throw HelperError("UnknownCommand", "Unknown command: " + command);

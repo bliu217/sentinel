@@ -19,7 +19,8 @@ The desktop helper's tests are in `apps/desktop-helper/tests/desktop_helper_test
 JSON lines to the real helper process, and checks its replies: results and typed errors equal to what
 `sentinel query` prints against the same owner, no owner running apart from one that cannot be reached, a status
 answered while a slow query waits, malformed and unknown requests, refusal to stop the owner, each way a start
-can fail, autostart in each state of the Startup apps switch, and the exit when stdin closes, with the owner left running.
+can fail, a start from a job that ends the helper, autostart in each state of the Startup apps switch, a slow autostart
+command that holds up only later ones, and the exit when stdin closes, also when nobody reads stdout, with the owner left running.
 That a crash of the helper shows no dialog is checked by hand, because nothing a request says makes it crash.
 
 ## Layout
@@ -37,7 +38,7 @@ That a crash of the helper shows no dialog is checked by hand, because nothing a
 | `monitoring_test_owner.cpp` | `sentinel_test_owner`: a separate-process owner, plus helpers that send Ctrl+C or Ctrl+Break to, or close, another process's console |
 | `monitoring_cli_paths.cpp` | Data-path substitutes linked into `sentinel_test_cli` and `sentinel_test_background`, so the production entry points never touch the user's data |
 | `monitoring_cli_channel.cpp` | The owner channel substitute linked into both and into `sentinel_test_desktop_helper`, read from `SENTINEL_TEST_CHANNEL` |
-| `autostart_test_location.cpp` | The registry location substitute linked into `sentinel_test_cli` and `sentinel_test_desktop_helper`, read from `SENTINEL_TEST_REGISTRY_KEY`, so no test touches the user's sign-in entries |
+| `autostart_test_location.cpp` | The registry location substitute linked into `sentinel_test_cli` and `sentinel_test_desktop_helper`, read from `SENTINEL_TEST_REGISTRY_KEY`, so no test touches the user's sign-in entries, with a gate that holds up an autostart command |
 | `test_environment.h` | How the substitutes above read their environment variables |
 | `monitoring_cli_gate.h` | How both hold a process at a gate while a test looks at it |
 | `current_user_sid.h` | The current user's SID, for tests that open an owner endpoint themselves |

@@ -333,6 +333,36 @@ TEST_F(DesktopHelperTest, HelperExitsWhenItsInputClosesWithoutWaitingForARequest
     EXPECT_TRUE(MonitoringClient(channel).request("status").result);
 }
 
+TEST_F(DesktopHelperTest, HelperExitsSoonAfterItsInputClosesWhenTheAppNeitherReadsNorClosesItsOutput) {
+    const MonitoringOwner owner([] { return MonitoringStatus{}; }, channel,
+        [](const std::string&, const json&) -> std::optional<MethodAnswer> { return json(std::string(100'000, 'x')); });
+    const std::string largeReply = json{{"id", 1}, {"command", "query"}, {"method", "gaps"}}.dump();
+    // Refused as soon as it is read, without a thread of its own. Either reply is more than the pipe holds.
+    const std::string refused = json{{"id", std::string(100'000, 'x')}, {"command", "stop"}}.dump();
+    for (const std::string& request : {largeReply, refused}) {
+        StdioProcess unread(installation / "sentinel-desktop-helper.exe");
+        unread.sendLine(request);
+        // Time for a reply to be stuck half-written.
+        std::this_thread::sleep_for(500ms);
+        EXPECT_FALSE(unread.timeToExit(0ms));
+
+        unread.closeInput();
+
+        // Not 0: the app was left part of a line.
+        EXPECT_EQ(unread.exitCode(4s), 1u) << request.substr(0, 80);
+    }
+}
+
+TEST_F(DesktopHelperTest, RepliesReadyWhenTheInputClosesAreAllWrittenInFullBeforeTheHelperExits) {
+    constexpr int COUNT = 200;
+    for (int id = 0; id < COUNT; ++id) helper->send({{"id", id}, {"command", "stop"}, {"padding", std::string(1000, 'x')}});
+
+    helper->closeInput();
+
+    EXPECT_EQ(helper->exitCode(5s), 0u);
+    for (int id = 0; id < COUNT; ++id) EXPECT_EQ(errorOf(helper->awaitReply(id)), "helper:StopNotAllowed") << id;
+}
+
 TEST_F(DesktopHelperTest, StartRepliesOnceTheOwnerAnswersAndTheOwnerOutlivesTheHelper) {
     EXPECT_EQ(errorOf(query("status")), "helper:NotRunning");
 
@@ -455,6 +485,24 @@ TEST_F(DesktopHelperTest, AutostartChangesHappenInTheOrderTheyAreSent) {
         helper->send({{"id", 2 * round + 1}, {"command", "autostartDisable"}});
     }
     EXPECT_EQ(helper->ask({{"command", "autostartStatus"}}).at("result").at("entry"), nullptr);
+}
+
+TEST_F(DesktopHelperTest, SlowAutostartCommandHoldsUpOnlyLaterAutostartCommands) {
+    const MonitoringOwner owner([] { return MonitoringStatus{}; }, channel);
+    const Gate gate(AUTOSTART_GATE, channel);
+    restartHelper();
+    helper->send({{"id", "enable"}, {"command", "autostartEnable"}});
+    helper->send({{"id", "disable"}, {"command", "autostartDisable"}});
+    helper->send({{"id", "status"}, {"command", "query"}, {"method", "status"}});
+
+    EXPECT_TRUE(helper->awaitReply("status", 3s).contains("result"));
+    EXPECT_EQ(helper->awaitReply("enable", 0ms), nullptr);
+    EXPECT_EQ(helper->awaitReply("disable", 0ms), nullptr);
+
+    gate.open();
+    EXPECT_TRUE(helper->awaitReply("enable").at("result").at("entry").is_object());
+    EXPECT_EQ(helper->awaitReply("disable").at("result").at("entry"), nullptr);
+    EXPECT_EQ(registeredCommand(), L"");
 }
 
 TEST_F(DesktopHelperTest, AutostartThatCannotBeChangedSaysWhy) {

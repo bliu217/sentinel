@@ -85,7 +85,7 @@ builds as `sentinel_client` without SQLite or collector dependencies. Both use
 `sentinel_text` (`sentinel/text_encoding.h`) for UTF-8/UTF-16 conversion. `sentinel_owner_host`
 (`sentinel/monitoring/owner_host.h`) runs the owner over both; the CLI and `sentinel-background` link it. `sentinel_launch`
 (`apps/launch/`) starts `sentinel-background` and manages autostart, and links only `sentinel_client`. The MCP adapter
-links only `sentinel_client` (ADR 0005), and the desktop helper only `sentinel_client` and `sentinel_launch` (ADR 0008).
+links only `sentinel_client` (ADR 0005), and the desktop helper only `sentinel_client`, `sentinel_launch`, and `sentinel_production_locations` (ADR 0008).
 Executables are written to the root of the build directory. The planned desktop GUI will live
 in `apps/desktop/` when implemented.
 
@@ -495,8 +495,9 @@ order asked, so give each request in flight an id of its own. Unknown fields of 
 An `entry` has `command`, the registered command line; `hasExecutable`, whether its executable exists; and
 `startupApps`, the switch in Task Manager's Startup apps: `On`, `Off`, or `Unknown`. Monitoring starts at
 sign-in only when `hasExecutable` is `true` and `startupApps` is not `Off`. Only the user can change that
-switch, so `autostartEnable` succeeds while it is `Off`. Autostart commands take effect in the order sent,
-and none starts or stops an owner now.
+switch, so `autostartEnable` succeeds while it is `Off`. Autostart commands take effect one at a time in the
+order sent, so one that waits for an unresponsive network path holds up the later ones, but no other request.
+None starts or stops an owner now.
 
 A request that fails gets `error` instead of `result`, with `source`, `kind`, and a `message` in English:
 
@@ -524,9 +525,11 @@ and the `reason` described above. Recovering and `Failed` monitoring are not err
 | `UnknownCommand` | any | The helper has no such `command`. |
 | `InternalError` | any | Something else went wrong in the helper. |
 
-No error ends the helper. It exits with 0 as soon as its stdin closes, without waiting for requests in flight,
-and the owner keeps running. If the helper itself crashes, it exits with another code and shows no dialog. It
-is a console program, so start it with no window (`windowsHide` in Node).
+No error ends the helper. It exits when its stdin closes, and the owner keeps running. It does not wait for
+requests in flight, so one without a reply may or may not have been carried out. It first writes the replies that
+are ready, which the app has one second to read: the helper exits with 0 when all were written in full, and with 1
+when they were not, so only then can the last line be cut short. If the helper itself crashes, it exits with
+another code and shows no dialog. It is a console program, so start it with no window (`windowsHide` in Node).
 
 ## MCP adapter
 
