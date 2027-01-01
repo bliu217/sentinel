@@ -44,7 +44,7 @@ struct Refusal {
 [[nodiscard]] std::optional<std::uint64_t> parseDatabaseSize(const Json& value) {
     if (!value.is_number_unsigned()) return std::nullopt;
     const auto mebibytes = value.get<std::uint64_t>();
-    return isValidDatabaseSizeCap(mebibytes) ? std::optional(mebibytes) : std::nullopt;
+    return isValidDatabaseSizeLimit(mebibytes) ? std::optional(mebibytes) : std::nullopt;
 }
 
 [[nodiscard]] auto findGroup(std::vector<std::wstring>& groups, const std::wstring& name) {
@@ -126,7 +126,7 @@ void setMaxDatabaseSize(SavedSettings& settings, const Json& params) {
     settings.maxDatabaseSizeMiB = parseDatabaseSize(requireOnly(params, "maxDatabaseSizeMiB"));
     if (!settings.maxDatabaseSizeMiB) {
         refuse(ErrorKind::InvalidParams, "maxDatabaseSizeMiB must be a whole number of mebibytes from 1 to " +
-            std::to_string(MAX_DATABASE_SIZE_CAP_MIB));
+            std::to_string(MAX_DATABASE_SIZE_LIMIT_MIB));
     }
 }
 

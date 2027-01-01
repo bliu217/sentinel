@@ -5110,7 +5110,7 @@ TEST_F(AutostartTest, AFailedStartAtSignInIsLoggedAndReportedUntilAnOwnerStarts)
     ASSERT_EQ(installedCli(L"autostart disable").first, 0u);
     const std::string latest = status();
     EXPECT_NE(latest.find("Autostart: off"), std::string::npos) << latest;
-    EXPECT_NE(latest.find("Invalid database size cap"), std::string::npos) << latest;
+    EXPECT_NE(latest.find("Invalid database size limit"), std::string::npos) << latest;
     EXPECT_EQ(latest.find(reason), std::string::npos) << latest;
 
     ASSERT_EQ(installedCli(L"start --background").first, 0u);

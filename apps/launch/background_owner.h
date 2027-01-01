@@ -55,7 +55,7 @@ enum class OwnerLifetime {
 /**
  * Start a monitoring owner on `channel` with the `sentinel-background.exe` beside this executable,
  * independent of this process and, where Windows allows it, of its terminal. It keeps to
- * `maxDatabaseSizeMiB`, already checked by `parseDatabaseSizeCap`, for this run, or to its saved limit
+ * `maxDatabaseSizeMiB`, already checked by `parseDatabaseSizeLimit`, for this run, or to its saved limit
  * when none is given. Returns once that owner answers `status`.
  * Otherwise throws `OwnerAlreadyRunningError`, `MissingBackgroundExecutableError`, `OwnerEndedError`,
  * `OwnerNotAnsweringError`, or, when Windows does not run the executable, another `std::runtime_error`.

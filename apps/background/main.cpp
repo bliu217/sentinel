@@ -108,12 +108,12 @@ private:
 };
 
 /** The database size limit for this run, if the options give one. */
-[[nodiscard]] std::optional<std::uint64_t> parseDatabaseSizeCap(std::span<wchar_t* const> options) {
+[[nodiscard]] std::optional<std::uint64_t> parseDatabaseSizeLimit(std::span<wchar_t* const> options) {
     if (options.empty()) return std::nullopt;
-    if (options.size() != 2 || std::wstring_view(options[0]) != L"--max-db-size-mib") {
+    if (options.size() != 2 || std::wstring_view(options[0]) != sentinel::launch::DATABASE_SIZE_OPTION) {
         throw std::invalid_argument("Usage: sentinel-background [--max-db-size-mib N]");
     }
-    return sentinel::parseDatabaseSizeCap(sentinel::text::toUtf8(options[1]));
+    return sentinel::parseDatabaseSizeLimit(sentinel::text::toUtf8(options[1]));
 }
 
 }  // namespace
@@ -130,10 +130,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         std::wstring_view(options[0]) == sentinel::launch::LAUNCHED_BY_CALLER;
     if (isLaunchedByCaller) options = options.subspan(1);
     try {
-        const std::optional<std::uint64_t> databaseSizeCap = parseDatabaseSizeCap(options);
+        const std::optional<std::uint64_t> databaseSizeLimit = parseDatabaseSizeLimit(options);
         // Reports the stop when it goes, by which time the host has ended the worker and pipe owner.
         const SessionEndHandler session;
-        sentinel::monitoring::runOwner(databaseSizeCap, sentinel::launch::monitoringChannel(), session.stopRequested());
+        sentinel::monitoring::runOwner(databaseSizeLimit, sentinel::launch::monitoringChannel(), session.stopRequested());
         return 0;
     } catch (const sentinel::monitoring::OwnerAlreadyRunningError& error) {
         if (!isLaunchedByCaller) return 0;

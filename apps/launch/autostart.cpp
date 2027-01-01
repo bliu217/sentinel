@@ -84,7 +84,7 @@ void requireSuccess(LSTATUS result, const std::string& action) {
     const std::vector<std::wstring> arguments = splitCommand(command);
     if (!hasSizeLimit(arguments)) return std::nullopt;
     try {
-        return parseDatabaseSizeCap(text::toUtf8(arguments[2]));
+        return parseDatabaseSizeLimit(text::toUtf8(arguments[2]));
     } catch (const std::exception&) {
         // Not a limit, with which an owner would refuse to start.
         return std::nullopt;

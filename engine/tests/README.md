@@ -170,7 +170,7 @@ key of each test's own, deleted afterwards: the exact command `enable` registers
 refusals that change nothing, up to the 260-character limit; `disable` with and without an entry; `status` for a
 missing executable, for each kind of Startup apps value, which is never written, and, with a failing exit code, beside
 a diagnostic log that cannot be read; and neither command
-starting or stopping an owner. Signing in is simulated by running the registered command as it stands: it starts an owner, with a registered size cap in effect,
+starting or stopping an owner. Signing in is simulated by running the registered command as it stands: it starts an owner, with a registered size limit in effect,
 a failure is logged and reported until an owner starts, and an owner already running is neither.
 A failed `start --background` is not reported as an autostart failure. Real sign-ins, and the production
 registry location, are checked by hand.

@@ -204,20 +204,20 @@ void printUsage() {
 
 [[nodiscard]] int startCommand(int argc, char* argv[]) {
     bool isBackground = false;
-    std::optional<std::uint64_t> databaseSizeCap;
+    std::optional<std::uint64_t> databaseSizeLimit;
     for (int index = 2; index < argc; ++index) {
         const std::string_view option = argv[index];
         if (option == "--background" && !isBackground) {
             isBackground = true;
-        } else if (option == "--max-db-size-mib" && !databaseSizeCap && index + 1 < argc) {
-            databaseSizeCap = sentinel::parseDatabaseSizeCap(argv[++index]);
+        } else if (option == "--max-db-size-mib" && !databaseSizeLimit && index + 1 < argc) {
+            databaseSizeLimit = sentinel::parseDatabaseSizeLimit(argv[++index]);
         } else {
             printUsage(); return 1;
         }
     }
     if (isBackground) {
         const sentinel::launch::OwnerLifetime lifetime =
-            sentinel::launch::startBackgroundOwner(databaseSizeCap, sentinel::launch::monitoringChannel());
+            sentinel::launch::startBackgroundOwner(databaseSizeLimit, sentinel::launch::monitoringChannel());
         std::cout << "Sentinel monitoring owner started in the background\n";
         if (lifetime == sentinel::launch::OwnerLifetime::MayEndWithCaller) {
             std::cerr << "Warning: the owner may end with this terminal, which ends everything started from it; "
@@ -227,7 +227,7 @@ void printUsage() {
     }
     // Reports the stop when it goes, by which time the host has ended the worker and pipe owner.
     const ConsoleStopHandler console;
-    sentinel::monitoring::runOwner(databaseSizeCap, sentinel::launch::monitoringChannel(), console.stopRequested());
+    sentinel::monitoring::runOwner(databaseSizeLimit, sentinel::launch::monitoringChannel(), console.stopRequested());
     return 0;
 }
 
@@ -313,14 +313,14 @@ void saveDatabaseSizeLimit(std::uint64_t mebibytes) {
 }
 
 [[nodiscard]] int autostartEnableCommand(int argc, char* argv[]) {
-    std::optional<std::uint64_t> databaseSizeCap;
+    std::optional<std::uint64_t> databaseSizeLimit;
     if (argc == 5 && std::string_view(argv[3]) == "--max-db-size-mib") {
-        databaseSizeCap = sentinel::parseDatabaseSizeCap(argv[4]);
+        databaseSizeLimit = sentinel::parseDatabaseSizeLimit(argv[4]);
     } else if (argc != 3) {
         printUsage(); return 1;
     }
-    const sentinel::launch::AutostartEntry entry = databaseSizeCap ?
-        sentinel::launch::enableAutostart([&] { saveDatabaseSizeLimit(*databaseSizeCap); }) :
+    const sentinel::launch::AutostartEntry entry = databaseSizeLimit ?
+        sentinel::launch::enableAutostart([&] { saveDatabaseSizeLimit(*databaseSizeLimit); }) :
         sentinel::launch::enableAutostart();
     switch (entry.startupApps) {
     case sentinel::launch::StartupAppsSwitch::On:
@@ -335,8 +335,8 @@ void saveDatabaseSizeLimit(std::uint64_t mebibytes) {
                      "check Startup apps in Task Manager\n";
         break;
     }
-    if (databaseSizeCap) {
-        std::cout << "The database size limit of " << *databaseSizeCap << " MiB is saved. "
+    if (databaseSizeLimit) {
+        std::cout << "The database size limit of " << *databaseSizeLimit << " MiB is saved. "
                      "It applies when monitoring next starts\n";
     } else if (entry.maxDatabaseSizeMiB) {
         std::cout << "The entry keeps its database size limit of " << *entry.maxDatabaseSizeMiB << " MiB, "
