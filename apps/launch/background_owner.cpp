@@ -15,7 +15,7 @@
 
 #include <windows.h>
 
-namespace sentinel::cli {
+namespace sentinel::launch {
 namespace {
 
 // How long a new owner may take to answer before the command reports a failure.
@@ -183,4 +183,4 @@ OwnerLifetime startBackgroundOwner(std::uint64_t maxDatabaseSizeMiB, const std::
         std::to_string(ANSWER_WAIT.count()) + " seconds; it may still start, so check `sentinel status`");
 }
 
-}  // namespace sentinel::cli
+}  // namespace sentinel::launch

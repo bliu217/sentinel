@@ -1,3 +1,3 @@
-add_executable(sentinel main.cpp channel.cpp background_owner.cpp autostart.cpp autostart_location.cpp)
-target_link_libraries(sentinel PRIVATE sentinel_owner_host)
+add_executable(sentinel main.cpp)
+target_link_libraries(sentinel PRIVATE sentinel_owner_host sentinel_launch sentinel_production_locations)
 set_target_properties(sentinel PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")

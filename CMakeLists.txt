@@ -40,6 +40,7 @@ if(SENTINEL_BUILD_TESTS)
 endif()
 
 add_subdirectory(engine)
+add_subdirectory(apps/launch)
 add_subdirectory(apps/background)
 add_subdirectory(apps/cli)
 add_subdirectory(integrations/mcp)

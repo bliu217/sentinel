@@ -123,13 +123,13 @@ private:
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     std::span<wchar_t* const> options(__wargv + 1, static_cast<std::size_t>(__argc - 1));
     const bool isLaunchedByCli = !options.empty() &&
-        std::wstring_view(options[0]) == sentinel::cli::LAUNCHED_BY_CLI;
+        std::wstring_view(options[0]) == sentinel::launch::LAUNCHED_BY_CLI;
     if (isLaunchedByCli) options = options.subspan(1);
     try {
         const sentinel::MonitoringConfig config = parseConfig(options);
         // Reports the stop when it goes, by which time the host has ended the worker and pipe owner.
         const SessionEndHandler session;
-        sentinel::monitoring::runOwner(config, sentinel::cli::monitoringChannel(), session.stopRequested());
+        sentinel::monitoring::runOwner(config, sentinel::launch::monitoringChannel(), session.stopRequested());
         return 0;
     } catch (const sentinel::monitoring::OwnerAlreadyRunningError& error) {
         if (!isLaunchedByCli) return 0;

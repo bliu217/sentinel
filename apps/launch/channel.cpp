@@ -2,8 +2,8 @@
 
 #include "sentinel/monitoring/client.h"
 
-namespace sentinel::cli {
+namespace sentinel::launch {
 
 std::wstring monitoringChannel() { return monitoring::DEFAULT_CHANNEL; }
 
-}  // namespace sentinel::cli
+}  // namespace sentinel::launch

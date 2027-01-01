@@ -70,6 +70,7 @@ When the owner was also recovering when the machine slept, that one gap is `Susp
 - `engine/src/`: telemetry collectors, detection, attribution, storage, and Windows data paths.
 - `engine/tests/`: engine unit and integration tests.
 - `apps/cli/`: the `sentinel` command-line executable.
+- `apps/launch/`: the library that starts the background owner and manages autostart.
 - `apps/background/`: `sentinel-background`, the monitoring owner without a console or a visible window.
 - `integrations/mcp/`: the `sentinel-mcp` MCP adapter (the `sentinel_mcp` server library and a thin
   `main`) and its tests.
@@ -81,7 +82,8 @@ The root CMake project coordinates the engine, the CLI, and the MCP adapter. The
 `sentinel_engine`; `sentinel_telemetry` remains a CMake alias. The shared client
 builds as `sentinel_client` without SQLite or collector dependencies. Both use
 `sentinel_text` (`sentinel/text_encoding.h`) for UTF-8/UTF-16 conversion. `sentinel_owner_host`
-(`sentinel/monitoring/owner_host.h`) runs the owner over both; the CLI and `sentinel-background` link it. The MCP adapter
+(`sentinel/monitoring/owner_host.h`) runs the owner over both; the CLI and `sentinel-background` link it. `sentinel_launch`
+(`apps/launch/`) starts `sentinel-background` and manages autostart, and links only `sentinel_client`. The MCP adapter
 links only `sentinel_client` (ADR 0005).
 Executables are written to the root of the build directory. The planned desktop GUI will live
 in `apps/desktop/` when implemented.

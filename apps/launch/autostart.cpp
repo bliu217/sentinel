@@ -13,7 +13,7 @@
 #include <windows.h>
 #include <shellapi.h>
 
-namespace sentinel::cli {
+namespace sentinel::launch {
 namespace {
 
 constexpr const wchar_t* VALUE_NAME = L"Sentinel";
@@ -120,4 +120,4 @@ std::optional<AutostartEntry> readAutostart() {
         .startupApps = readStartupAppsSwitch()};
 }
 
-}  // namespace sentinel::cli
+}  // namespace sentinel::launch

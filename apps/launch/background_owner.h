@@ -4,7 +4,7 @@
 #include <filesystem>
 #include <string>
 
-namespace sentinel::cli {
+namespace sentinel::launch {
 
 /** Why nothing can be launched or registered when `backgroundExecutable` is not there. */
 inline constexpr const char* MISSING_BACKGROUND_EXECUTABLE =
@@ -35,4 +35,4 @@ enum class OwnerLifetime {
  */
 [[nodiscard]] OwnerLifetime startBackgroundOwner(std::uint64_t maxDatabaseSizeMiB, const std::wstring& channel);
 
-}  // namespace sentinel::cli
+}  // namespace sentinel::launch

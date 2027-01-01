@@ -16,16 +16,13 @@ set_target_properties(sentinel_test_owner PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$
 add_dependencies(sentinel_tests sentinel_test_owner)
 # The production CLI entry point, with its data paths, owner channel, and registry location read from the environment.
 add_executable(sentinel_test_cli "${PROJECT_SOURCE_DIR}/apps/cli/main.cpp"
-    "${PROJECT_SOURCE_DIR}/apps/cli/background_owner.cpp" "${PROJECT_SOURCE_DIR}/apps/cli/autostart.cpp"
     monitoring_cli_paths.cpp monitoring_cli_channel.cpp autostart_test_location.cpp)
-target_include_directories(sentinel_test_cli PRIVATE "${PROJECT_SOURCE_DIR}/apps/cli")
-target_link_libraries(sentinel_test_cli PRIVATE sentinel_owner_host)
+target_link_libraries(sentinel_test_cli PRIVATE sentinel_owner_host sentinel_launch)
 set_target_properties(sentinel_test_cli PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 # The production background entry point, with the same substitutes; the tests install it beside the CLI.
 add_executable(sentinel_test_background WIN32 "${PROJECT_SOURCE_DIR}/apps/background/main.cpp"
     monitoring_cli_paths.cpp monitoring_cli_channel.cpp)
-target_include_directories(sentinel_test_background PRIVATE "${PROJECT_SOURCE_DIR}/apps/cli")
-target_link_libraries(sentinel_test_background PRIVATE sentinel_owner_host)
+target_link_libraries(sentinel_test_background PRIVATE sentinel_owner_host sentinel_launch)
 set_target_properties(sentinel_test_background PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 add_dependencies(sentinel_tests sentinel_test_cli sentinel_test_background sentinel sentinel-background)
 include(GoogleTest)

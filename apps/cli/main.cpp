@@ -182,7 +182,7 @@ void printUsage() {
 
 /** Print the owner's raw response; a typed error exits with QUERY_REFUSED, a transport failure with 1. */
 [[nodiscard]] int queryCommand(const std::string& method, const nlohmann::json& params) {
-    const sentinel::monitoring::MonitoringClient client(sentinel::cli::monitoringChannel());
+    const sentinel::monitoring::MonitoringClient client(sentinel::launch::monitoringChannel());
     const sentinel::monitoring::Response response = client.request(method, params);
     std::cout << response.raw << '\n';
     return response.error ? QUERY_REFUSED : 0;
@@ -217,10 +217,10 @@ void printUsage() {
     const sentinel::MonitoringConfig config = databaseSizeCap ?
         sentinel::monitoring::configWithDatabaseSizeCap(*databaseSizeCap) : sentinel::MonitoringConfig{};
     if (isBackground) {
-        const sentinel::cli::OwnerLifetime lifetime =
-            sentinel::cli::startBackgroundOwner(config.maxDatabaseSizeMiB, sentinel::cli::monitoringChannel());
+        const sentinel::launch::OwnerLifetime lifetime =
+            sentinel::launch::startBackgroundOwner(config.maxDatabaseSizeMiB, sentinel::launch::monitoringChannel());
         std::cout << "Sentinel monitoring owner started in the background\n";
-        if (lifetime == sentinel::cli::OwnerLifetime::MayEndWithTerminal) {
+        if (lifetime == sentinel::launch::OwnerLifetime::MayEndWithTerminal) {
             std::cerr << "Warning: the owner may end with this terminal, which ends everything started from it; "
                          "start it from another terminal to keep it running\n";
         }
@@ -228,13 +228,13 @@ void printUsage() {
     }
     // Reports the stop when it goes, by which time the host has ended the worker and pipe owner.
     const ConsoleStopHandler console;
-    sentinel::monitoring::runOwner(config, sentinel::cli::monitoringChannel(), console.stopRequested());
+    sentinel::monitoring::runOwner(config, sentinel::launch::monitoringChannel(), console.stopRequested());
     return 0;
 }
 
 /** Ask the running owner to stop, and succeed only once its process has exited. */
 [[nodiscard]] int stopCommand() {
-    const sentinel::monitoring::MonitoringClient client(sentinel::cli::monitoringChannel());
+    const sentinel::monitoring::MonitoringClient client(sentinel::launch::monitoringChannel());
     try {
         switch (client.stopOwner(STOP_WAIT)) {
         case sentinel::monitoring::StopOutcome::NotRunning:
@@ -268,8 +268,8 @@ void printText(const std::string& text) {
     WriteConsoleW(output, wide.data(), static_cast<DWORD>(wide.size()), nullptr, nullptr);
 }
 
-[[nodiscard]] std::string describe(const sentinel::cli::AutostartEntry& entry) {
-    using sentinel::cli::StartupAppsSwitch;
+[[nodiscard]] std::string describe(const sentinel::launch::AutostartEntry& entry) {
+    using sentinel::launch::StartupAppsSwitch;
     std::string text = "Autostart: on";
     if (!entry.hasExecutable || entry.startupApps == StartupAppsSwitch::Off) {
         text += ", but monitoring will not start at sign-in";
@@ -287,7 +287,7 @@ void printText(const std::string& text) {
 }
 
 [[nodiscard]] int autostartStatusCommand() {
-    const std::optional<sentinel::cli::AutostartEntry> entry = sentinel::cli::readAutostart();
+    const std::optional<sentinel::launch::AutostartEntry> entry = sentinel::launch::readAutostart();
     // Printed first, so that a log that cannot be read does not hide it.
     printText(entry ? describe(*entry) : "Autostart: off\n");
     if (const std::optional<sentinel::monitoring::Diagnostic> failure = sentinel::monitoring::findAutostartFailure()) {
@@ -304,16 +304,16 @@ void printText(const std::string& text) {
     } else if (argc != 3) {
         printUsage(); return 1;
     }
-    const sentinel::cli::AutostartEntry entry = sentinel::cli::enableAutostart(databaseSizeCap);
+    const sentinel::launch::AutostartEntry entry = sentinel::launch::enableAutostart(databaseSizeCap);
     switch (entry.startupApps) {
-    case sentinel::cli::StartupAppsSwitch::On:
+    case sentinel::launch::StartupAppsSwitch::On:
         std::cout << "Autostart is on: monitoring will start at each sign-in\n";
         break;
-    case sentinel::cli::StartupAppsSwitch::Off:
+    case sentinel::launch::StartupAppsSwitch::Off:
         std::cout << "Autostart is registered, but Windows will not run it: Sentinel is off in Startup apps. "
                      "Only you can change that; turn it back on in Task Manager\n";
         break;
-    case sentinel::cli::StartupAppsSwitch::Unknown:
+    case sentinel::launch::StartupAppsSwitch::Unknown:
         std::cout << "Autostart is registered, but Windows may not run it: Sentinel cannot tell whether it is on; "
                      "check Startup apps in Task Manager\n";
         break;
@@ -328,7 +328,7 @@ void printText(const std::string& text) {
     if (action == "enable") return autostartEnableCommand(argc, argv);
     if (action == "status" && argc == 3) return autostartStatusCommand();
     if (action == "disable" && argc == 3) {
-        sentinel::cli::disableAutostart();
+        sentinel::launch::disableAutostart();
         std::cout << "Autostart is off: monitoring will not start at sign-in. An owner that is running keeps running\n";
         return 0;
     }

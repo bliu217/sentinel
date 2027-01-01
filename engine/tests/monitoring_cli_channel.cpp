@@ -15,7 +15,7 @@ const ExitGate exitGate;
 
 }  // namespace
 
-namespace sentinel::cli {
+namespace sentinel::launch {
 
 /**
  * Substitute only the owner channel when testing the production CLI entry point, as
@@ -26,4 +26,4 @@ std::wstring monitoringChannel() {
     return readTestEnvironment(L"SENTINEL_TEST_CHANNEL").value_or(L"sentinel-cli-test-unset");
 }
 
-}  // namespace sentinel::cli
+}  // namespace sentinel::launch

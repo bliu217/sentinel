@@ -4,7 +4,7 @@
 #include <optional>
 #include <string>
 
-namespace sentinel::cli {
+namespace sentinel::launch {
 
 /** Whether Windows lets a sign-in entry run, as Startup apps in Task Manager or Settings shows it. */
 enum class StartupAppsSwitch {
@@ -36,4 +36,4 @@ void disableAutostart();
 /** The entry as registered now, or nothing when autostart is off. */
 [[nodiscard]] std::optional<AutostartEntry> readAutostart();
 
-}  // namespace sentinel::cli
+}  // namespace sentinel::launch

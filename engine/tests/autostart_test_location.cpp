@@ -1,7 +1,7 @@
 #include "autostart_location.h"
 #include "test_environment.h"
 
-namespace sentinel::cli {
+namespace sentinel::launch {
 
 /**
  * Substitute only where the sign-in entries are kept when testing the production CLI entry point. A
@@ -11,4 +11,4 @@ std::wstring autostartRegistryKey() {
     return readTestEnvironment(L"SENTINEL_TEST_REGISTRY_KEY").value_or(L"Software\\sentinel-cli-test-unset");
 }
 
-}  // namespace sentinel::cli
+}  // namespace sentinel::launch
