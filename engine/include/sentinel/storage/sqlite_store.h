@@ -292,12 +292,23 @@ public:
      * database fits its cap. Anomalies whose tick's row is already gone are left to retention.
      */
     void enforceCap();
+    /**
+     * Pack the oldest run of ticks that still have rows, up to 5 minutes of them, into one losslessly
+     * compressed block (ADR 0009), and return how many it packed. Only a run whose 5 minutes ended by
+     * `before` is packed, so no tick from then on is, and repeated calls do not leave small blocks.
+     * 0 means no such run is left. Packed ticks keep their ids and anomalies and read back unchanged.
+     * A failure throws and leaves every tick as it was. Ticks with per-process rows from old versions
+     * are never packed. So far only `readTicks` and a retried save see packed ticks: history queries,
+     * retention, the size cap and `recordOwnerStart` do not, so no owner may pack yet.
+     */
+    [[nodiscard]] std::int64_t packOldestTicks(std::chrono::system_clock::time_point before);
     [[nodiscard]] std::vector<StoredTick> readTicks(
         std::chrono::system_clock::time_point from,
         std::chrono::system_clock::time_point to,
         std::int64_t afterUtcMilliseconds = INT64_MIN,
         std::int64_t afterId = 0,
         std::int64_t limit = 256) const;
+    /** How many ticks are not packed. */
     [[nodiscard]] std::int64_t countTicks() const;
     [[nodiscard]] const std::string& storeId() const noexcept { return storeId_; }
     /** Report how this owner connection journals and syncs its writes. */
@@ -341,6 +352,11 @@ public:
     SQLiteReader(const SQLiteReader&) = delete;
     SQLiteReader& operator=(const SQLiteReader&) = delete;
 
+    /**
+     * One page of the ticks saved in `[from, to)`, packed or not, in order of time, then id, after the
+     * given position. Throws `SQLiteError` when a block it needs is damaged or in a newer format, or when
+     * any block is damaged so that the time of its ticks is unknown.
+     */
     [[nodiscard]] std::vector<StoredTick> readTicks(
         std::chrono::system_clock::time_point from,
         std::chrono::system_clock::time_point to,
