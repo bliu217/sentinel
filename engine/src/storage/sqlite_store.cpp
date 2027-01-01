@@ -334,7 +334,10 @@ void deleteTicklessAnomaliesBefore(sqlite3* db, std::int64_t cutoffUtcMillisecon
     remove.stepDone();
 }
 
-/** Whether the tick that `identity` was given to, saved at `tickUtc`, is in the database, packed or not. */
+/**
+ * Whether the tick that `identity` was given to, saved at `tickUtc`, is in the database, packed or not.
+ * A tick in a damaged block counts as not saved.
+ */
 [[nodiscard]] bool isTickSaved(sqlite3* db, const std::string& identity, Clock::time_point tickUtc);
 
 [[nodiscard]] std::string newStoreId() {
@@ -830,14 +833,15 @@ bool isTickSaved(sqlite3* db, const std::string& identity, Clock::time_point tic
     row.bind(1, identity);
     if (row.stepRow()) return true;
     // A retry has its tick's time, so only blocks around that time can hold it. A tick just collected has none.
-    try {
-        TickBlockReader blocks(db);
-        for (const TickBlockEntry& entry : blocks.findUnverified(millis(tickUtc))) {
+    TickBlockReader blocks(db);
+    for (const TickBlockEntry& entry : blocks.findUnverified(millis(tickUtc))) {
+        try {
             const TickBlock block = blocks.read(entry);
             if (std::ranges::find(block.ticks, identity, &PackedTick::replayIdentity) != block.ticks.end()) return true;
+        } catch (const TickBlockError&) {
+            // Old history that cannot be read must not stop new history from being saved, so a retried
+            // tick that only this block holds is saved again. The blocks after it can still hold the tick.
         }
-    } catch (const TickBlockError&) {
-        // Old history that cannot be read must not stop new history from being saved.
     }
     return false;
 }

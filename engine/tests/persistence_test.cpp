@@ -1418,6 +1418,33 @@ TEST(TickPacking, RetryingASaveWhoseTickWasPackedSavesNothingMore) {
     EXPECT_EQ(std::ranges::max(ticks, {}, &sentinel::storage::StoredTick::id).id, 21);
 }
 
+TEST(TickPacking, ARetryIsRecognisedInAnIntactBlockBesideADamagedOne) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    const auto save = [&store](const std::string& identity, int second) {
+        return store.saveTick(identity, at(second), system(second), std::nullopt, {}).outcome;
+    };
+    constexpr auto committed = sentinel::storage::CommitOutcome::Committed;
+    // The clock moves back, so two blocks cover the same time.
+    for (int second = 1000; second < 1100; ++second) ASSERT_EQ(save("first:" + std::to_string(second), second), committed);
+    ASSERT_EQ(store.packOldestTicks(at(2000)), 100);
+    for (int second = 1010; second < 1100; ++second) ASSERT_EQ(save("second:" + std::to_string(second), second), committed);
+    ASSERT_EQ(store.packOldestTicks(at(2000)), 90);
+    executeSql(database, "CREATE TABLE intact AS SELECT * FROM tick_blocks");
+    // The data alone, the time it is found by, and a time that hides it.
+    for (const std::string damage : {"data=x'00'", "first_utc_ms=first_utc_ms+1", "first_utc_ms=5000000"}) {
+        SCOPED_TRACE(damage);
+        executeSql(database, ("UPDATE tick_blocks SET " + damage + " WHERE id=1").c_str());
+        EXPECT_EQ(save("second:1050", 1050), committed);
+        EXPECT_EQ(countRows(database, "ticks"), 0);
+        // Whether the damaged block holds this one cannot be known. Saving it, perhaps twice, beats losing it.
+        EXPECT_EQ(save("first:1050", 1050), committed);
+        EXPECT_EQ(countRows(database, "ticks"), 1);
+        executeSql(database, "DELETE FROM ticks; DELETE FROM tick_blocks; INSERT INTO tick_blocks SELECT * FROM intact");
+    }
+}
+
 TEST(TickPacking, TicksWithPerProcessRowsStayUnpacked) {
     TemporaryDirectory directory;
     const auto database = directory.path / "sentinel.db";
