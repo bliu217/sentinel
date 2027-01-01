@@ -1,11 +1,11 @@
 #include "sentinel/mcp/server.h"
 #include "sentinel/monitoring/history.h"
 #include "monitoring/runtime_inputs.h"
+#include "database_query.h"
 #include "test_support.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
-#include <sqlite3.h>
 #include <windows.h>
 
 #include <algorithm>
@@ -67,20 +67,6 @@ private:
 
 namespace detail = sentinel::monitoring::detail;
 
-/** The integer `sql` answers about `database`, for what no tool tells. */
-[[nodiscard]] std::int64_t readInteger(const std::filesystem::path& database, const char* sql) {
-    sqlite3* opened = nullptr;
-    sqlite3_stmt* query = nullptr;
-    std::int64_t answer = -1;
-    if (sqlite3_open_v2(database.string().c_str(), &opened, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK
-            && sqlite3_prepare_v2(opened, sql, -1, &query, nullptr) == SQLITE_OK && sqlite3_step(query) == SQLITE_ROW) {
-        answer = sqlite3_column_int64(query, 0);
-    }
-    sqlite3_finalize(query);
-    sqlite3_close(opened);
-    return answer;
-}
-
 /** 2026-12-09T10:15:30.250Z, when the test owner saves its tick. */
 constexpr std::int64_t TICK_UTC_MS = 1'796'811'330'250;
 /** 2026-12-09T10:16:00Z, what the adapter's own clock reads. */
@@ -99,7 +85,7 @@ struct ControlledCollection final : detail::MonitoringEngine {
     detail::SamplingPass collect() override { return pass; }
     sentinel::storage::WriteResult save(const detail::PendingTick& tick) override { return production->save(tick); }
     void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
-    bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
+    [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
         return production->packHistory(time, shouldStop);
     }
     void recordOwnerStart(std::chrono::system_clock::time_point time) override { production->recordOwnerStart(time); }
@@ -278,7 +264,7 @@ private:
             return production->save(tick);
         }
         void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
-        bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
+        [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
             return production->packHistory(time, shouldStop);
         }
         void recordOwnerStart(std::chrono::system_clock::time_point time) override { production->recordOwnerStart(time); }
@@ -912,7 +898,7 @@ TEST_F(McpServerTest, EveryHistoryToolAnswersTheSameBeforeWhileAndAfterTheOwnerP
     saveTicks(database, ticks);
     saveAnomalies(database, {{100, EventType::HighCpu, EventState::Started, 97, {L"Cursor"}},
         {500, EventType::HighCpu, EventState::Stopped, 12, {}}});
-    const auto countTicksInRows = [&] { return readInteger(database, "SELECT count(*) FROM ticks WHERE id<=1002"); };
+    const auto countUnpacked = [&] { return readInteger(database, "SELECT count(*) FROM ticks WHERE id<=1002"); };
     HistoryOwner owner(channel, directory);
     // Hardly more than an hour after the history began: nothing is old enough to pack.
     owner.passAt(3700s);
@@ -934,13 +920,13 @@ TEST_F(McpServerTest, EveryHistoryToolAnswersTheSameBeforeWhileAndAfterTheOwnerP
     };
     const json unpacked = askAll();
     ASSERT_EQ(unpacked.at(4).at("anomalies").size(), 2u);
-    ASSERT_EQ(countTicksInRows(), 1002);
+    ASSERT_EQ(countUnpacked(), 1002);
     std::set<std::int64_t> states;
     for (auto second = 4700s; second < 4710s; ++second) {
         owner.passAt(second);
         // The same second again: time between two passes, in which the owner packs.
         owner.passAt(second);
-        states.insert(countTicksInRows());
+        states.insert(countUnpacked());
         EXPECT_EQ(askAll(), unpacked);
     }
     EXPECT_GT(states.size(), 2u) << "The history was not packed a little at a time";
@@ -948,7 +934,7 @@ TEST_F(McpServerTest, EveryHistoryToolAnswersTheSameBeforeWhileAndAfterTheOwnerP
     EXPECT_EQ(*states.begin(), 100);
     owner.passAt(5000s);
     owner.passAt(5000s);
-    EXPECT_EQ(countTicksInRows(), 0);
+    EXPECT_EQ(countUnpacked(), 0);
     EXPECT_EQ(askAll(), unpacked);
 }
 

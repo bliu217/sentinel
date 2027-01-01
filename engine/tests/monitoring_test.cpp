@@ -1,6 +1,7 @@
 #include "sentinel/monitoring/client.h"
 #include "sentinel/monitoring/history.h"
 #include "monitoring/runtime_inputs.h"
+#include "database_query.h"
 #include "test_support.h"
 #include "sentinel/text_encoding.h"
 
@@ -104,22 +105,6 @@ public:
     return ChildProcess(quote(executableDirectory() / "sentinel_test_cli.exe") + L" " + arguments).wait();
 }
 
-/** How many ticks saved before `toUtcMs` are not packed, which no query tells; -1 when that cannot be read. */
-[[nodiscard]] std::int64_t countTicksInRows(const std::filesystem::path& database, std::int64_t toUtcMs) {
-    sqlite3* opened = nullptr;
-    sqlite3_stmt* count = nullptr;
-    std::int64_t rows = -1;
-    if (sqlite3_open_v2(database.string().c_str(), &opened, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK
-            && sqlite3_busy_timeout(opened, 5000) == SQLITE_OK
-            && sqlite3_prepare_v2(opened, "SELECT count(*) FROM ticks WHERE utc_ms<?1", -1, &count, nullptr) == SQLITE_OK
-            && sqlite3_bind_int64(count, 1, toUtcMs) == SQLITE_OK && sqlite3_step(count) == SQLITE_ROW) {
-        rows = sqlite3_column_int64(count, 0);
-    }
-    sqlite3_finalize(count);
-    sqlite3_close(opened);
-    return rows;
-}
-
 /** Persist through the production engine; only collection is replaced with a controlled pass. */
 struct ControlledCollection final : detail::MonitoringEngine {
     std::unique_ptr<detail::MonitoringEngine> production;
@@ -129,7 +114,7 @@ struct ControlledCollection final : detail::MonitoringEngine {
     detail::SamplingPass collect() override { return pass; }
     sentinel::storage::WriteResult save(const detail::PendingTick& tick) override { return production->save(tick); }
     void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
-    bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
+    [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
         return production->packHistory(time, shouldStop);
     }
     void recordOwnerStart(std::chrono::system_clock::time_point time) override { production->recordOwnerStart(time); }
@@ -167,7 +152,7 @@ protected:
                 test.hasMaintenanceFailure ? "maintenance unavailable" : ""};
         }
         void applyRetention(std::chrono::system_clock::time_point) override {}
-        bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
+        [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
             return test.packing && test.packing(time, shouldStop);
         }
         void recordOwnerStart(std::chrono::system_clock::time_point) override {}
@@ -788,7 +773,7 @@ TEST_F(MonitoringTest, RealSqliteRecoveryReplaysOnceAndDoesNotInventAnEpisodeEnd
             return result;
         }
         void applyRetention(std::chrono::system_clock::time_point) override {}
-        bool packHistory(std::chrono::system_clock::time_point, const std::function<bool()>&) override { return false; }
+        [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point, const std::function<bool()>&) override { return false; }
         void recordOwnerStart(std::chrono::system_clock::time_point time) override { store.recordOwnerStart(time); }
         void recordCleanStop(std::chrono::system_clock::time_point time) override { store.recordCleanStop(time); }
     };
@@ -1255,7 +1240,7 @@ TEST_F(MonitoringTest, MaintenanceFailureExposesAvailableCodeWithoutLosingSavedT
             return store.saveTick(tick.identity, tick.utc, tick.system, tick.processes, tick.anomalies);
         }
         void applyRetention(std::chrono::system_clock::time_point) override {}
-        bool packHistory(std::chrono::system_clock::time_point, const std::function<bool()>&) override { return false; }
+        [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point, const std::function<bool()>&) override { return false; }
         void recordOwnerStart(std::chrono::system_clock::time_point time) override { store.recordOwnerStart(time); }
         void recordCleanStop(std::chrono::system_clock::time_point time) override { store.recordCleanStop(time); }
     };
@@ -3398,7 +3383,7 @@ struct ProductionEngineWithFailingSaves final : detail::MonitoringEngine {
         return production->save(tick);
     }
     void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
-    bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
+    [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
         return production->packHistory(time, shouldStop);
     }
     void recordOwnerStart(std::chrono::system_clock::time_point time) override { production->recordOwnerStart(time); }

@@ -81,7 +81,7 @@ public:
         return database_.saveTick(tick.identity, tick.utc, tick.system, tick.processes, tick.anomalies, tick.gap);
     }
     void applyRetention(UtcClock::time_point now) override { retention_.apply(now); }
-    bool packHistory(UtcClock::time_point now, const std::function<bool()>& shouldStop) override {
+    [[nodiscard]] bool packHistory(UtcClock::time_point now, const std::function<bool()>& shouldStop) override {
         return packer_.step(now, shouldStop);
     }
     void recordOwnerStart(UtcClock::time_point now) override { database_.recordOwnerStart(now); }
@@ -457,30 +457,35 @@ struct Monitor::Impl {
         if (timeLeft < config.sampleInterval / 2) return;
         // The other half is for the commit, which cannot be cut short.
         const SteadyClock::time_point deadline = now + std::min<SteadyClock::duration>(timeLeft / 2, PACKING_STEP_LIMIT);
-        SteadyClock::duration rest = PACKING_IDLE_INTERVAL;
+        SteadyClock::duration rest{};
         try {
             const bool hasMore = engine->packHistory(inputs.utcNow(), [this, deadline] {
                 return stopRequest.stop_requested() || inputs.steadyNow() >= deadline || hasPowerNotificationSinceApplied();
             });
             packingFailureCount = 0;
-            if (hasMore) rest = PACKING_INTERVAL;
+            rest = hasMore ? SteadyClock::duration(PACKING_INTERVAL) : PACKING_IDLE_INTERVAL;
         } catch (const storage::SQLiteError& error) {
-            rest = failPacking(error.what(), error.code());
+            reportPackingFailure(error.what(), error.code());
+            rest = waitAfterPackingFailures(++packingFailureCount);
         } catch (const std::exception& error) {
-            rest = failPacking(error.what(), std::nullopt);
+            reportPackingFailure(error.what(), std::nullopt);
+            rest = waitAfterPackingFailures(++packingFailureCount);
         }
         const SteadyClock::time_point finished = inputs.steadyNow();
         nextPacking = std::max(now + rest, finished + PACKING_REST_FACTOR * (finished - now));
     }
 
-    /** Report a packing failure, unless it was lately, and return how long to wait before packing again. */
-    [[nodiscard]] SteadyClock::duration failPacking(const std::string& error, std::optional<int> code) {
+    /** Report a packing failure, unless the same one was reported lately. */
+    void reportPackingFailure(const std::string& error, std::optional<int> code) {
         const SteadyClock::time_point now = inputs.steadyNow();
         std::erase_if(reportedPackingFailures, [now](const auto& item) { return now - item.second >= PACKING_REPORT_INTERVAL; });
         if (reportedPackingFailures.try_emplace(error, now).second) report("persistence", "packing", error, code, true);
+    }
+
+    /** How long to wait before packing again after it failed `count` times in a row. */
+    [[nodiscard]] static SteadyClock::duration waitAfterPackingFailures(int count) {
         SteadyClock::duration wait = PACKING_INTERVAL;
-        for (int failure = 0; failure < packingFailureCount && wait < PACKING_RETRY_LIMIT; ++failure) wait *= 2;
-        ++packingFailureCount;
+        for (int failure = 1; failure < count && wait < PACKING_RETRY_LIMIT; ++failure) wait *= 2;
         return std::min<SteadyClock::duration>(wait, PACKING_RETRY_LIMIT);
     }
 
