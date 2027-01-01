@@ -21,9 +21,12 @@ Blocks unpacked to bit-for-bit identical data. Packing one took about 1 ms, and 
 - **MSZIP or LZMS instead of XPRESS Huffman.** 8 to 13% smaller on real data, but at least 20 times slower to pack.
 - **Hour-long blocks.** About 7% smaller, but a pack takes over ten times as long.
 - **Raise the default cap.** Needs no new format, but spends the user's disk instead.
+- **Pack on a separate thread.** A slow disk could then not hold up a sampling pass directly, but packing would compete with saves for the database's write lock.
 
 ## Consequences
 
-Every reader of ticks, including `sentinel archive`, must read both forms and give the same answers from either. Packing must never delay a sampling pass or a save. Deleting a packed tick's row must not delete its anomalies, and its id must survive, because `sentinel archive` uses it to avoid duplicates. An older Sentinel does not see packed history and gives no warning.
+Every reader of ticks, including `sentinel archive`, must read both forms and give the same answers from either. Packing gives way to sampling passes, saves and a clean stop. Deleting a packed tick's row must not delete its anomalies, and its id must survive, because `sentinel archive` uses it to avoid duplicates. An older Sentinel does not see packed history and gives no warning.
+
+Packing runs on the sampling thread, between passes, a little at a time. It stops early when its time is up, but commits, and moving what was written from the write-ahead log into the database, cannot be cut short. So packing must not cause a **Sampling delay** on an ordinary disk, while on a very slow one a delay is accepted as unlikely but possible. This was first written as "must never delay a sampling pass or a save", which no write on that thread can guarantee.
 
 Clients, including the MCP adapter, are unaffected: they ask the owner (ADR 0003) and never see blocks. Ranking process groups over 30 days would still mean unpacking millions of ticks, an estimated 4 to 5 seconds, so a **History summary** serves long ranges.
