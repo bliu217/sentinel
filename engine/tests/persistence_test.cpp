@@ -972,6 +972,49 @@ TEST(SQLiteStore, ExistingDatabaseConvertsWithEveryAnomalyIdAndCapturedGroupUnch
     expectNoOrphans(database);
 }
 
+TEST(SQLiteStore, DatabaseAtItsSizeCapConvertsWithNothingLostAndThenStaysWithinTheCap) {
+    constexpr int capBytes = 128 * 1024;
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    createDatabaseWithCascadingAnomalies(database);
+    {
+        // Fill it as its owner did, until SQLite itself refuses to pass the cap.
+        const Connection db = openConnection(database);
+        ASSERT_NE(db, nullptr);
+        ASSERT_EQ(sqlite3_exec(db.get(), "PRAGMA max_page_count=32", nullptr, nullptr, nullptr), SQLITE_OK);
+        int result = SQLITE_OK;
+        for (int second = 101; result == SQLITE_OK && second < 1000; ++second) {
+            const std::string time = std::to_string(second * 1000);
+            result = sqlite3_exec(db.get(), ("INSERT INTO ticks(utc_ms) VALUES(" + time + ");"
+                "INSERT INTO anomalies(tick_id,event_type,state,value,occurred_utc_ms,observed_utc_ms) "
+                "SELECT max(id),0,0,97.2," + time + "," + time + " FROM ticks;").c_str(), nullptr, nullptr, nullptr);
+        }
+        ASSERT_EQ(result, SQLITE_FULL);
+    }
+    // No page is left for the conversion's second copy of the anomalies.
+    ASSERT_EQ(std::filesystem::file_size(database), static_cast<std::uintmax_t>(capBytes));
+    ASSERT_EQ(countRows(database, "pragma_freelist_count WHERE freelist_count>0"), 0);
+    const nlohmann::json anomalies = allAnomalies(database);
+    const std::int64_t ticks = countRows(database, "ticks");
+    ASSERT_GT(anomalies.size(), 100u);
+
+    { sentinel::storage::SQLiteStore converted(database, capBytes); }
+    EXPECT_EQ(allAnomalies(database), anomalies);
+    EXPECT_EQ(countRows(database, "ticks"), ticks);
+    EXPECT_EQ(countRows(database, "pragma_foreign_key_list('anomalies')"), 0);
+    EXPECT_LE(std::filesystem::file_size(database), static_cast<std::uintmax_t>(capBytes));
+
+    {
+        sentinel::storage::SQLiteStore store(database, capBytes);
+        for (int second = 1001; second <= 1400; ++second) {
+            store.writeTick(at(second), system(second), selectedProcessGroups(second), {attributedEvent(second, second)});
+        }
+        EXPECT_EQ(store.readTicks(at(1400), at(1401)).size(), 1u);
+    }
+    EXPECT_LE(std::filesystem::file_size(database), static_cast<std::uintmax_t>(capBytes));
+    expectNoOrphans(database);
+}
+
 TEST(SQLiteStore, ConversionInterruptedAtAnyPointIsFinishedByTheNextStart) {
     TemporaryDirectory directory;
     const auto database = directory.path / "sentinel.db";
