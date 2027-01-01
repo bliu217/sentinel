@@ -548,6 +548,8 @@ WriteResult SQLiteStore::saveTick(const std::string& identity, Clock::time_point
                 }
             }
             result.outcome = CommitOutcome::Committed;
+            // After the clock moved backwards, a new tick can precede those that packing has dealt with.
+            packFrom_ = std::min(packFrom_, std::pair{millis(tickUtc), INT64_MIN});
             if (writeCheckpoint_) writeCheckpoint_(WriteStage::AfterCommit);
         }
     } catch (const std::exception& error) {
@@ -1602,44 +1604,185 @@ int retryUnlessStopped(void* shouldStop, int) {
     return 1;
 }
 
+/** While it exists, a connection does not wait for another one's lock. */
+class NoLockWait {
+public:
+    explicit NoLockWait(sqlite3* db) : db_(db) { sqlite3_busy_timeout(db_, 0); }
+    ~NoLockWait() { sqlite3_busy_timeout(db_, BUSY_TIMEOUT_MILLISECONDS); }
+    NoLockWait(const NoLockWait&) = delete;
+    NoLockWait& operator=(const NoLockWait&) = delete;
+
+private:
+    sqlite3* db_;
+};
+
+/** While it exists, SQLite gives up work on a connection with `SQLITE_INTERRUPT` once `shouldStop` returns true. */
+class StopCondition {
+public:
+    StopCondition(sqlite3* db, const std::function<bool()>& shouldStop) : db_(db), shouldStop_(shouldStop) {
+        if (shouldStop_) sqlite3_progress_handler(db_, STOP_CHECK_INSTRUCTIONS, checkStop, &shouldStop_);
+    }
+    ~StopCondition() { sqlite3_progress_handler(db_, 0, nullptr, nullptr); }
+    StopCondition(const StopCondition&) = delete;
+    StopCondition& operator=(const StopCondition&) = delete;
+
+    /** Give up here as SQLite does as it works. */
+    void check() const {
+        if (shouldStop_ && shouldStop_()) throw SQLiteError(SQLITE_INTERRUPT, "Packing history was stopped");
+    }
+
+private:
+    sqlite3* db_;
+    std::function<bool()> shouldStop_;
+};
+
+/** Swap the packable ticks saved in `[first, end)` for one block, and return how many they are. */
+[[nodiscard]] std::int64_t packRun(sqlite3* db, std::int64_t first, std::int64_t end, const StopCondition& stop) {
+    const TickBlock block = gatherTicks(db, first, end);
+    stop.check();
+    const EncodedTickBlock encoded = encodeTickBlock(block);
+    // The rows go first, so a database at its size cap has room for the block. Only the rows:
+    // the ticks' anomalies stay, and no foreign key takes them along.
+    Statement remove(db, "DELETE FROM ticks WHERE id=?1");
+    for (const PackedTick& tick : block.ticks) {
+        remove.bind(1, tick.id);
+        remove.stepDone();
+        remove.reset();
+    }
+    // Created when first needed: a database without blocks gains no pages it may have no room for.
+    createTickBlockTables(db);
+    const std::int64_t blockId = insertTickBlock(db, encoded);
+    Statement note(db, "INSERT INTO packed_anomaly_ticks(tick_id,block_id) "
+        "SELECT DISTINCT tick_id,?2 FROM anomalies WHERE tick_id=?1");
+    for (const PackedTick& tick : block.ticks) {
+        note.bind(1, tick.id);
+        note.bind(2, blockId);
+        note.stepDone();
+        note.reset();
+    }
+    stop.check();
+    return encoded.header.tickCount;
+}
+
+/** How many pages to give back to the file between two stop checks: few, as a slow disk takes long to move them. */
+constexpr int PAGES_RETURNED_AT_ONCE = 32;
+/** More pages than packing a run of a few ticks, which frees hardly any, can add. */
+constexpr std::int64_t PAGES_NEAR_SIZE_CAP = 32;
+/** `PRAGMA auto_vacuum` of a database that gives pages back when asked. One from an old version may not. */
+constexpr std::int64_t INCREMENTAL_AUTO_VACUUM = 2;
+
+/** Ticks newer than this stay as they are. */
+constexpr std::chrono::hours RECENT_HISTORY{1};
+/** How long ticks that could not be packed are left before they are tried again. */
+constexpr std::chrono::hours PASSED_OVER_INTERVAL{1};
+/** Packing that is cut short this many times in a row has failed. */
+constexpr int CUT_SHORT_LIMIT = 10;
+
 }  // namespace
 
-std::int64_t SQLiteStore::packOldestTicks(Clock::time_point before) {
+std::int64_t SQLiteStore::packOldestTicks(Clock::time_point before, const std::function<bool()>& shouldStop) {
+    const NoLockWait noLockWait(db_);
+    failedRunEnd_.reset();
+    std::int64_t end{};
+    {
+        const StopCondition stop(db_, shouldStop);
+        Statement ticks(db_, ("SELECT utc_ms,id,1" + packableCondition(db_) + " FROM ticks WHERE (utc_ms,id)>=(?1,?2) "
+            "ORDER BY utc_ms,id").c_str());
+        ticks.bind(1, packFrom_.first);
+        ticks.bind(2, packFrom_.second);
+        do {
+            if (!ticks.stepRow()) return 0;
+            // Moved on at every row, so a long past of per-process rows is looked through only once, also
+            // when that is cut short.
+            packFrom_ = {sqlite3_column_int64(ticks.get(), 0), sqlite3_column_int64(ticks.get(), 1)};
+            end = packFrom_.first + TICK_BLOCK_LENGTH.count();
+            if (end > millis(before)) return 0;
+        } while (sqlite3_column_int(ticks.get(), 2) == 0);
+    }
     std::int64_t packed = 0;
+    failedRunEnd_ = end;
     inTransaction(db_, [&] {
-        std::int64_t first{};
-        {
-            Statement oldest(db_, ("SELECT utc_ms FROM ticks WHERE 1" + packableCondition(db_) +
-                " ORDER BY utc_ms,id LIMIT 1").c_str());
-            if (!oldest.stepRow()) return;
-            first = sqlite3_column_int64(oldest.get(), 0);
-        }
-        const std::int64_t end = first + TICK_BLOCK_LENGTH.count();
-        if (end > millis(before)) return;
-        const TickBlock block = gatherTicks(db_, first, end);
-        const EncodedTickBlock encoded = encodeTickBlock(block);
-        // The rows go first, so a database at its size cap has room for the block. Only the rows:
-        // the ticks' anomalies stay, and no foreign key takes them along.
-        Statement remove(db_, "DELETE FROM ticks WHERE id=?1");
-        for (const PackedTick& tick : block.ticks) {
-            remove.bind(1, tick.id);
-            remove.stepDone();
-            remove.reset();
-        }
-        // Created when first needed: a database without blocks gains no pages it may have no room for.
-        createTickBlockTables(db_);
-        const std::int64_t blockId = insertTickBlock(db_, encoded);
-        Statement note(db_, "INSERT INTO packed_anomaly_ticks(tick_id,block_id) "
-            "SELECT DISTINCT tick_id,?2 FROM anomalies WHERE tick_id=?1");
-        for (const PackedTick& tick : block.ticks) {
-            note.bind(1, tick.id);
-            note.bind(2, blockId);
-            note.stepDone();
-            note.reset();
-        }
-        packed = encoded.header.tickCount;
+        // Gone before the transaction ends, which must not be cut short.
+        const StopCondition stop(db_, shouldStop);
+        packed = packRun(db_, packFrom_.first, end, stop);
     });
+    failedRunEnd_.reset();
     return packed;
+}
+
+void SQLiteStore::passOverFailedTicks() {
+    if (failedRunEnd_) packFrom_ = {*std::exchange(failedRunEnd_, std::nullopt), INT64_MIN};
+}
+
+void SQLiteStore::retryPassedOverTicks() { packFrom_ = {INT64_MIN, INT64_MIN}; }
+
+bool SQLiteStore::returnFreedSpace(const std::function<bool()>& shouldStop) {
+    const NoLockWait noLockWait(db_);
+    if (scalar(db_, "PRAGMA auto_vacuum") != INCREMENTAL_AUTO_VACUUM) return true;
+    const std::string shrink = "PRAGMA incremental_vacuum(" + std::to_string(PAGES_RETURNED_AT_ONCE) + ")";
+    while (scalar(db_, "PRAGMA freelist_count") != 0) {
+        if (shouldStop && shouldStop()) return false;
+        execute(db_, shrink.c_str());
+    }
+    return true;
+}
+
+void SQLiteStore::emptyLog() { execute(db_, "PRAGMA wal_checkpoint(PASSIVE)"); }
+
+bool SQLiteStore::isNearSizeCap() const {
+    return maxBytes_ != 0 && scalar(db_, "PRAGMA page_count") + PAGES_NEAR_SIZE_CAP >= scalar(db_, "PRAGMA max_page_count");
+}
+
+bool HistoryPacker::step(Clock::time_point now, const std::function<bool()>& shouldStop) {
+    // A clock that moved backwards says nothing about how long ago it was.
+    if (passedOverAt_ && (now < *passedOverAt_ || now - *passedOverAt_ >= PASSED_OVER_INTERVAL)) {
+        passedOverAt_.reset();
+        store_.retryPassedOverTicks();
+    }
+    try {
+        // What an earlier call left goes first. Little may pile up: retention returns all free space at once,
+        // and a save that finds the log long empties it.
+        if (!finishStep(shouldStop)) return true;
+        const bool hasPacked = store_.packOldestTicks(now - RECENT_HISTORY, shouldStop) != 0;
+        cutShortCount_ = 0;
+        if (hasPacked) {
+            isStepUnfinished_ = true;
+            static_cast<void>(finishStep(shouldStop));
+        }
+        return hasPacked;
+    } catch (const SQLiteError& error) {
+        // Another connection's lock says nothing about these ticks.
+        if (error.code() == SQLITE_BUSY) throw;
+        if (error.code() == SQLITE_INTERRUPT) {
+            // Cut short before it found ticks to pack, it goes on from there. After that it starts over, but
+            // what it read is then in memory, so it has less to do.
+            if (!store_.hasFailedTicks() || ++cutShortCount_ < CUT_SHORT_LIMIT) return true;
+            cutShortCount_ = 0;
+            passOverFailedTicks(now);
+            throw SQLiteError(SQLITE_INTERRUPT, "Packing older history does not finish in the time between sampling passes");
+        }
+        passOverFailedTicks(now);
+        // A few ticks on their own can take more space packed, which a full database may not have. Newer
+        // ticks make that space when they are packed, so this is no failure.
+        if (error.code() == SQLITE_FULL && store_.isNearSizeCap()) return true;
+        throw;
+    } catch (...) {
+        passOverFailedTicks(now);
+        throw;
+    }
+}
+
+bool HistoryPacker::finishStep(const std::function<bool()>& shouldStop) {
+    if (!isStepUnfinished_) return true;
+    if (!store_.returnFreedSpace(shouldStop) || (shouldStop && shouldStop())) return false;
+    store_.emptyLog();
+    isStepUnfinished_ = false;
+    return true;
+}
+
+void HistoryPacker::passOverFailedTicks(Clock::time_point now) {
+    store_.passOverFailedTicks();
+    if (!passedOverAt_) passedOverAt_ = now;
 }
 
 std::vector<StoredTick> SQLiteStore::readTicks(

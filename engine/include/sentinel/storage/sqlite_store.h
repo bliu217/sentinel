@@ -12,6 +12,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct sqlite3;
@@ -306,8 +307,32 @@ public:
      * 0 means no such run is left. Packed ticks keep their ids and anomalies and read back unchanged.
      * A failure throws and leaves every tick as it was. Ticks with per-process rows from old versions
      * are never packed.
+     *
+     * Packing gives way: it throws `SQLITE_INTERRUPT` soon after `shouldStop` returns true, and
+     * `SQLITE_BUSY` at once when another connection is writing. Only the commit that ends it is not cut short.
      */
-    [[nodiscard]] std::int64_t packOldestTicks(std::chrono::system_clock::time_point before);
+    [[nodiscard]] std::int64_t packOldestTicks(std::chrono::system_clock::time_point before,
+        const std::function<bool()>& shouldStop = {});
+    /**
+     * After `packOldestTicks` threw, leave the run it failed on unpacked until `retryPassedOverTicks`, so
+     * that it does not keep newer ones from being packed.
+     */
+    void passOverFailedTicks();
+    /** Whether `packOldestTicks`, when it last threw, had found a run to pack. */
+    [[nodiscard]] bool hasFailedTicks() const noexcept { return failedRunEnd_.has_value(); }
+    void retryPassedOverTicks();
+    /**
+     * Shrink the database file by the space that deleting and packing freed, a few pages at a time until
+     * `shouldStop` returns true. Returns whether none is left that can be returned. Saving reuses what is.
+     */
+    [[nodiscard]] bool returnFreedSpace(const std::function<bool()>& shouldStop = {});
+    /**
+     * Move what the write-ahead log holds into the database file, as far as readers allow, without waiting for
+     * them. SQLite otherwise does so during the save that makes the log about 4 MiB long.
+     */
+    void emptyLog();
+    /** Whether the database has grown to its size cap, or so near that packing could find no room. */
+    [[nodiscard]] bool isNearSizeCap() const;
     [[nodiscard]] std::vector<StoredTick> readTicks(
         std::chrono::system_clock::time_point from,
         std::chrono::system_clock::time_point to,
@@ -335,6 +360,10 @@ private:
     std::uint64_t maxBytes_{};
     std::string storeId_;
     std::function<void(WriteStage)> writeCheckpoint_;
+    /** The time and id of the first tick that packing has not ruled out: every earlier one is packed or not to be. */
+    std::pair<std::int64_t, std::int64_t> packFrom_{INT64_MIN, INT64_MIN};
+    /** The time after the run that `packOldestTicks` last failed on, if it got as far as finding one. */
+    std::optional<std::int64_t> failedRunEnd_;
 };
 
 /**
@@ -417,6 +446,34 @@ public:
 private:
     SQLiteStore& store_;
     std::chrono::days retentionPeriod_;
+};
+
+/** Packs the ticks older than an hour, a little at a time, for the owner to call between sampling passes. */
+class HistoryPacker {
+public:
+    explicit HistoryPacker(SQLiteStore& store) : store_(store) {}
+    /**
+     * Pack at most one block of the ticks older than an hour at `now`, and give the space it freed back to
+     * the file. Soon after `shouldStop` returns true it gives up, to go on at the next call. Returns whether
+     * there may be more to do; otherwise a call is worth it once more ticks have aged.
+     *
+     * Throws when packing fails or never gets done in the time given. Every tick is then still saved as it
+     * was. The next calls go on with newer ticks, and come back to those that failed after an hour.
+     */
+    [[nodiscard]] bool step(std::chrono::system_clock::time_point now, const std::function<bool()>& shouldStop = {});
+
+private:
+    /** Return the space that packing freed and empty the log. Returns whether `shouldStop` left time to. */
+    [[nodiscard]] bool finishStep(const std::function<bool()>& shouldStop);
+    void passOverFailedTicks(std::chrono::system_clock::time_point now);
+
+    SQLiteStore& store_;
+    /** When ticks that could not be packed were first passed over, until they are tried again. */
+    std::optional<std::chrono::system_clock::time_point> passedOverAt_;
+    /** The last block packed still needs `finishStep`. */
+    bool isStepUnfinished_{};
+    /** How many times in a row packing ran out of time. */
+    int cutShortCount_{};
 };
 
 }  // namespace sentinel::storage
