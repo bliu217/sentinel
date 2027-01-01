@@ -16,14 +16,17 @@
   --popover-foreground: var(--foreground);
   --primary: light-dark(#111111, #f5f5f4);
   --primary-foreground: light-dark(#ffffff, #111111);
-  --secondary: light-dark(#eeeeec, #232325);
+  /* See-through, so that controls and hover show on every card. */
+  --secondary: light-dark(#11111112, #f5f5f417);
   --secondary-foreground: var(--foreground);
-  --muted: light-dark(#eeeeec, #232325);
+  --muted: light-dark(#11111112, #f5f5f417);
   --muted-foreground: light-dark(#5f5f5c, #a3a39f);
-  --accent: light-dark(#eeeeec, #232325);
+  --accent: light-dark(#11111112, #f5f5f417);
   --accent-foreground: var(--foreground);
   --code: light-dark(#1111111a, #f5f5f424); /* behind commands; see-through, so it shows on every card */
   --destructive: light-dark(#c42b2b, #ee5b5b);
+  --destructive-foreground: light-dark(#ffffff, #111111);
+  --overlay: #00000077;
   --border: light-dark(#e2e2df, #2c2c2f);
   --input: light-dark(#8a8a86, #6c6c70);
   --ring: var(--foreground);
@@ -78,10 +81,15 @@
   --gap: 12px;
   --card-padding: 18px 20px;
   --row-height: 36px;
+  --sidebar: 212px;
+  --sidebar-collapsed: 56px;
+  --panel: 300px;
+  --panel-collapsed: 44px;
+  --pattern-size: 6px; /* spacing of the dots and stripes that mark recording states */
 }
 
-/* Makes the colours above available as Tailwind classes, such as bg-card-main and text-muted-foreground.
-   Browsers ignore this block; Tailwind reads it. */
+/* Makes the values above available as Tailwind classes, such as bg-card-main, rounded-card and text-title.
+   Browsers ignore this block; Tailwind reads it. Import this file after Tailwind and outside any CSS layer. */
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
@@ -100,12 +108,47 @@
   --color-accent-foreground: var(--accent-foreground);
   --color-code: var(--code);
   --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-overlay: var(--overlay);
+  --color-border-main: var(--border-main);
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
   --color-cpu: var(--cpu);
   --color-memory: var(--memory);
   --color-gpu: var(--gpu);
+  --color-state-recording: var(--state-recording);
+  --color-state-stopped: var(--state-stopped);
+  --color-state-stopped-fill: var(--state-stopped-fill);
+  --color-state-asleep: var(--state-asleep);
+  --color-state-unexpected: var(--state-unexpected);
+  --color-cpu-low: var(--cpu-low);
+  --color-cpu-high: var(--cpu-high);
+  --color-cpu-1: var(--cpu-1);
+  --color-cpu-2: var(--cpu-2);
+  --color-cpu-3: var(--cpu-3);
+  --color-cpu-4: var(--cpu-4);
+  --color-cpu-anomaly: var(--cpu-anomaly);
+  --color-cpu-anomaly-open: var(--cpu-anomaly-open);
+  --color-memory-low: var(--memory-low);
+  --color-memory-high: var(--memory-high);
+  --color-memory-1: var(--memory-1);
+  --color-memory-2: var(--memory-2);
+  --color-memory-3: var(--memory-3);
+  --color-memory-4: var(--memory-4);
+  --color-memory-anomaly: var(--memory-anomaly);
+  --color-memory-anomaly-open: var(--memory-anomaly-open);
+  --color-sampling-delay: var(--sampling-delay);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --radius-card: var(--radius-card);
+  --text-small: var(--text-small);
+  --text-body: var(--text-body);
+  --text-section: var(--text-section);
+  --text-title: var(--text-title);
+  --text-number: var(--text-number);
   --font-sans: var(--font-sans);
   --font-mono: var(--font-mono);
 }

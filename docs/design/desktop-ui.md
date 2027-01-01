@@ -3,7 +3,7 @@
 How the desktop UI looks. What each page contains and does is settled in
 [#70](https://github.com/bliu217/sentinel/issues/70); this document does not change that.
 
-- [`theme.css`](theme.css) holds every colour, size and font for both themes. Import it into the app. Do not copy
+- [`theme.css`](theme.css) holds the colours, type and shared sizes for both themes. Import it into the app. Do not copy
   values out of it or add colours beside it.
 - [`mockups/index.html`](mockups/index.html) shows every page and state. Open it in a browser and choose a page and
   state in the bottom bar, or use the address, such as `#history/deleted`. Its data is invented and its code is not
@@ -14,7 +14,8 @@ Where this document and a mockup disagree, this document is right.
 ## Direction
 
 A minimal dashboard with enough information at a glance. The base is shades of black and white. Vivid colour appears
-only where it carries meaning: metrics, recording states and anomalies. Buttons and selection are black or white.
+only where it carries meaning: metrics, recording states and anomalies. Buttons and selection are black or white, except
+that the button confirming a deletion is red.
 
 - **Themes.** Light and dark, following the Windows setting. There is no switch in the app.
 - **Cards.** Rounded cards on a plain background, without shadows. One **main card** per page has a slightly
@@ -60,8 +61,13 @@ The same colour and pattern everywhere: uptime bar, charts, lists and legends.
 | Recording | Green | Solid |
 | Stopped normally (`OwnerStopped`) | Blue | Light fill with a strong line on top |
 | PC asleep (`Suspension`) | Grey | Dots |
-| Ended unexpectedly (`OwnerInterrupted`), or failed to save (`Recovery`) | Red | Diagonal stripes |
+| Ended unexpectedly (`OwnerInterrupted`), failed to save (`Recovery`), or `Recovering` or `Failed` now | Red | Diagonal stripes |
 | No records | None | Empty outline |
+
+While monitoring is `Recovering` or `Failed`, charts and the uptime bar are red from the last saved tick until now, and the
+list has a row that says "Still not recording". Nothing has saved that gap yet, so the page works it out from the status.
+
+Dots and stripes repeat every 6px (`--pattern-size`), and stripes run at 45 degrees.
 
 The patterns are required. To someone with red-green colour blindness, this green and red look almost the same.
 On the uptime bar, a red part is drawn at least 5px tall and the day gets a red triangle under it, so that a short
@@ -75,11 +81,13 @@ Shade shows usage, on the same fixed 0 to 100% scale everywhere. Higher is darke
 the dark theme. Lines change smoothly from `--cpu-low` to `--cpu-high`. Bars use four steps, `--cpu-1` to `--cpu-4`,
 changing at 10%, 25% and 50%. Memory has the same set. A number or a bar length always accompanies the shade.
 
+On a chart, each line is also named at its right end, so that colour is not the only difference between CPU and memory.
+
 Text is never orange or any other metric colour. A coloured mark beside the text carries the meaning.
 
 ### Anomalies
 
-Anomalies are shaded areas behind the lines, explained by a legend. Nothing is written on the chart.
+Anomalies are shaded areas behind the lines, explained by a legend. Their names are not written on the chart.
 
 | Anomaly | Mark |
 | --- | --- |
@@ -98,6 +106,11 @@ Anomalies are shaded areas behind the lines, explained by a legend. Nothing is w
   words: "High CPU right now. CPU has been at 90% or more for 4 minutes. The busiest process group is cl.exe, at 71%."
   It states what was measured and never a cause. The Anomaly page has a shorter one.
 
+## Save to investigation
+
+The button on History and Anomaly opens a dialog with the page's time range and a choice: a new investigation or an existing
+one. Choosing a new one continues to the New investigation dialog with the range filled in.
+
 ## Charts
 
 - CPU and memory share one 0 to 100% axis, labelled at 0, 50 and 100%.
@@ -105,6 +118,12 @@ Anomalies are shaded areas behind the lines, explained by a legend. Nothing is w
 - Hovering shows a line, the time and the values. Dragging zooms in, and double-clicking goes back.
 - Stretches with only summaries are drawn in 5-minute steps, with "Detail deleted to save space" over them and a line
   where the detail begins. Stretches still being summarized say "Older history is being prepared".
+
+### Top process groups
+
+Over a period, groups are ranked by CPU time (`CpuTime`) or memory. The CPU figure is the group's share of all CPU time in
+the period (`cpuPercentOfRange`), so a group that was busy for a short time does not lead. In a replay, which shows one
+moment, the figure is the group's CPU at that moment. On History, each group says "Always tracked" or offers to be.
 
 ### Comparing process groups
 
@@ -136,7 +155,12 @@ Nothing is left blank, and nothing missing is drawn as zero.
 | Card at the top | `Failed` | A red-outlined card with the reason and what to do. History that can still be read stays below it. |
 | Inside the status card | Recovering | "Recovering", with the attempt number. Values are labelled with their time instead of "now". |
 | Inside a card | No records, process data missing, a query that timed out, "Not saved in this investigation" | A short sentence where the content would be, with an action if there is one. |
+| Beside the control that failed | A failed start, save, copy or rename; an invalid value; an investigation in use | See below. |
 | On the chart | Detail deleted, summaries being prepared | A label over that stretch. |
+
+**When an action fails**, a red mark and one or two sentences appear under the control or card it came from: what failed, why,
+and what is still true, such as "The limit is still 2,048 MiB". What the user typed stays. Where trying again can help, the
+button says "Try again". There are no error pop-ups that disappear by themselves.
 
 `Failed` needs a restart, and the UI cannot stop Sentinel. The card therefore tells the user to run `sentinel stop`,
 and its Start button works once Sentinel has stopped.
