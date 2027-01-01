@@ -117,6 +117,22 @@ constexpr int BUSY_TIMEOUT_MILLISECONDS = 5000;
     return reinterpret_cast<const char*>(sqlite3_column_text(query.get(), 0));
 }
 
+/**
+ * The layout of the whole database, kept as its `user_version`. 0 is every database from before it was
+ * recorded; 1 is the first recorded. Raise it for a change that older versions would misread.
+ */
+constexpr std::int64_t DATABASE_FORMAT_VERSION = 1;
+
+/** Read the database's format version, or throw when it is newer than this version understands. Never writes. */
+[[nodiscard]] std::int64_t readFormatVersion(sqlite3* db) {
+    const std::int64_t version = scalar(db, "PRAGMA user_version");
+    if (version > DATABASE_FORMAT_VERSION) {
+        throw SQLiteError(SQLITE_ERROR, "The Sentinel database was written by a newer version of Sentinel (format " +
+            std::to_string(version) + "; this version reads up to " + std::to_string(DATABASE_FORMAT_VERSION) + ")");
+    }
+    return version;
+}
+
 /** Read the store id, or nothing when this database has none yet. Never writes. */
 [[nodiscard]] std::optional<std::string> readStoreId(sqlite3* db) {
     if (scalar(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='metadata'") == 0) {
@@ -327,6 +343,8 @@ SQLiteStore::SQLiteStore(const std::filesystem::path& path, std::uint64_t maxByt
     }
     try {
         execute(db_, ("PRAGMA busy_timeout=" + std::to_string(BUSY_TIMEOUT_MILLISECONDS) + ";").c_str());
+        // Checked before anything is changed.
+        const std::int64_t formatVersion = readFormatVersion(db_);
         // Foreign keys are enforced once the schema is current: SQLite ignores the setting inside a
         // transaction, and replacing a table while they are enforced deletes what refers to it.
         execute(db_, "PRAGMA foreign_keys=OFF; PRAGMA auto_vacuum=INCREMENTAL;");
@@ -390,6 +408,9 @@ SQLiteStore::SQLiteStore(const std::filesystem::path& path, std::uint64_t maxByt
             Statement insertId(db_, "INSERT INTO metadata(key,value) VALUES('store_id',?1)");
             insertId.bind(1, storeId_);
             insertId.stepDone();
+        }
+        if (formatVersion != DATABASE_FORMAT_VERSION) {
+            execute(db_, ("PRAGMA user_version=" + std::to_string(DATABASE_FORMAT_VERSION)).c_str());
         }
         execute(db_, "COMMIT");
         execute(db_, "PRAGMA foreign_keys=ON");
@@ -899,6 +920,7 @@ SQLiteReader::SQLiteReader(const std::filesystem::path& path, std::function<bool
             execute(db_, ("PRAGMA busy_timeout=" + std::to_string(BUSY_TIMEOUT_MILLISECONDS) + ";").c_str());
         }
         try {
+            static_cast<void>(readFormatVersion(db_));
             storeId_ = readStoreId(db_).value_or("");
         } catch (const SQLiteError& error) {
             // An interrupted rollback-journal save must be rolled back, which only a writer can do.

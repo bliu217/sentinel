@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <string>
 
 using namespace std::chrono_literals;
 
@@ -135,6 +136,17 @@ void executeSql(const std::filesystem::path& database, const char* sql) {
     const PreparedStatement query(prepared);
     if (result != SQLITE_OK || sqlite3_step(query.get()) != SQLITE_ROW) return -1;
     return sqlite3_column_int64(query.get(), 0);
+}
+
+/** That `open` refuses what it finds as written by a newer Sentinel. */
+template<class Open>
+void expectRefusedAsNewer(Open open) {
+    try {
+        open();
+        ADD_FAILURE() << "Not refused";
+    } catch (const sentinel::storage::SQLiteError& error) {
+        EXPECT_NE(std::string(error.what()).find("newer version of Sentinel"), std::string::npos) << error.what();
+    }
 }
 
 /** No query reaches a row whose owner is gone, so orphans are looked for in the tables themselves. */
@@ -1192,6 +1204,18 @@ TEST(SQLiteStore, SizeCapKeepsNewestAndRejectsOversizedTick) {
     huge.groups[0].name = std::wstring(100000, L'x');
     EXPECT_THROW(store.writeTick(at(401), system(401), huge, {}), std::exception);
     EXPECT_TRUE(store.readTicks(at(400), at(401)).size() == 1u);
+}
+
+TEST(SQLiteStore, RefusesADatabaseInANewerFormatWithoutChangingIt) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    { sentinel::storage::SQLiteStore store(database); }
+    EXPECT_EQ(countRows(database, "pragma_user_version WHERE user_version=1"), 1);
+    executeSql(database, "PRAGMA journal_mode=DELETE; PRAGMA user_version=2");
+    const std::string before = contents(database);
+    expectRefusedAsNewer([&] { sentinel::storage::SQLiteStore store(database); });
+    expectRefusedAsNewer([&] { sentinel::storage::SQLiteReader reader(database); });
+    EXPECT_EQ(contents(database), before);
 }
 
 TEST(ArchiveManager, WritesFilteredJsonlAndDeduplicatesRepeatedAdds) {
