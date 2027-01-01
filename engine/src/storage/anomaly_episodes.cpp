@@ -100,7 +100,8 @@ void EpisodeFinder::keepUnstarted(const LiveEpisode& live) {
 
 void EpisodeFinder::keepUnended(const EpisodeEvent& started, std::int64_t nextUtcMilliseconds) {
     const std::int64_t start = started.occurredUtcMilliseconds;
-    std::int64_t end = nextUtcMilliseconds;
+    // After the clock went back, a later event says nothing about when this one's generation ended.
+    std::int64_t end = nextUtcMilliseconds > start ? nextUtcMilliseconds : INT64_MAX;
     std::optional<std::int64_t> generationEnd;
     if (const TimeSpan* gap = findGenerationGap(start, end)) {
         // A gap starts at the last tick before it.

@@ -470,4 +470,158 @@ TEST_F(AnomalyEpisodesTest, ThePeakIsAbsentNotZeroOnceTheTicksAreGone) {
     EXPECT_EQ(episodesIn(119, 130).size(), 1u);
 }
 
+/** Pack every whole 5 minutes of ticks that ended by `before`. */
+void packBefore(SQLiteStore& store, seconds before) {
+    while (const auto run = store.findPackableTicks(std::chrono::system_clock::time_point{before}, 5min)) {
+        ASSERT_TRUE(store.packTicks(*run).value_or(0) > 0);
+    }
+}
+
+/** Ask for episodes of a database without an owner of its own; an error answers only its kind and reason. */
+[[nodiscard]] json askDirectly(const std::filesystem::path& database, const json& params,
+    detail::HistoryInputs inputs = {.timeLimit = 1min}, std::function<LiveEpisodes()> readLive = {}) {
+    const HistoryQueries history(database, [] { return MonitoringState::Operating; }, 1s, std::move(inputs), std::move(readLive));
+    const auto answer = history.answer("episodes", params).value();
+    if (const auto* error = std::get_if<ProtocolError>(&answer)) return {{"kind", error->kind == ErrorKind::Unavailable},
+        {"timeout", error->reason == ErrorReason::Timeout}, {"unreadable", error->reason == ErrorReason::Unreadable}};
+    return std::get<json>(answer);
+}
+
+TEST_F(AnomalyEpisodesTest, TheSameHistoryAnswersTheSameHoweverMuchIsPacked) {
+    passesAt(0, 30, 95); // Cut by retention below.
+    passesAt(30, 40, 20);
+    // Across blocks, its peak deep inside, beside short ones of the other type, two of them in one block.
+    passesAt(40, 500, 91, 50);
+    passAt(500, 99.25, 95);
+    passesAt(501, 505, 91, 95);
+    passesAt(505, 520, 91, 50);
+    passesAt(520, 530, 92, 97);
+    passesAt(530, 900, 92, 50);
+    passesAt(900, 910, 20, 50);
+    passesAt(910, 930, 94, 50);
+    startOwner();
+    passesAt(1000, 1010, 20, 50);
+    passesAt(1010, 1100, 20, 92);
+    clockOffset = -500s; // The clock goes back, so blocks overlap.
+    passesAt(1100, 1110, 98, 50);
+    passesAt(1110, 1500, 20, 50);
+    passesAt(1500, 1600, 93, 50);
+    const LiveEpisodes live = owner->monitor.liveEpisodes();
+    ASSERT_EQ(live.saved.size(), 1u);
+    SQLiteStore(database).pruneBefore(std::chrono::system_clock::time_point{10s});
+    owner.reset();
+
+    std::vector<std::filesystem::path> databases;
+    for (const int packedUntil : {0, 620, 10'000}) {
+        databases.push_back(directory / (std::to_string(packedUntil) + ".db"));
+        std::filesystem::copy_file(database, databases.back());
+        SQLiteStore store(databases.back());
+        packBefore(store, seconds(packedUntil));
+        EXPECT_EQ(readInteger(databases.back(), "SELECT count(*) FROM ticks") == 0, packedUntil == 10'000);
+    }
+    EXPECT_GT(readInteger(databases[1], "SELECT count(*) FROM ticks"), 0);
+    EXPECT_GT(readInteger(databases[1], "SELECT count(*) FROM tick_blocks"), 0);
+
+    std::vector<json> questions;
+    for (const auto& [from, to] : std::vector<std::pair<int, int>>{{0, 10'000}, {0, 5}, {20, 25}, {450, 460}, {503, 525}, {925, 950}, {930, 990}, {1'050, 2'000}}) {
+        for (const json& types : {json::array(), json{"HighCpu"}, json{"HighMemory", "SamplingDelay"}}) {
+            for (const int limit : {2, 200}) {
+                questions.push_back({{"from", from * 1'000}, {"to", to * 1'000}, {"types", types}, {"limit", limit}});
+            }
+        }
+    }
+    const auto readLive = [&live] { return live; };
+    for (const json& question : questions) {
+        const json expected = askDirectly(databases[0], question, {.timeLimit = 1min}, readLive);
+        ASSERT_TRUE(expected.contains("episodes")) << question << expected;
+        for (const auto& other : databases) EXPECT_EQ(askDirectly(other, question, {.timeLimit = 1min}, readLive), expected) << other << question;
+    }
+    const json packed = askDirectly(databases[2], questions[1], {.timeLimit = 1min}, readLive).at("episodes");
+    json outlined = json::array();
+    for (const json& episode : packed) {
+        if (episode.at("type") != "SamplingDelay") outlined.push_back(outline(json::array({episode}))[0]);
+    }
+    EXPECT_EQ(outlined, json::parse(R"([[null, 30000, "Observed", null, 95.0], [40000, 900000, "Observed", null, 99.25],
+        [500000, 505000, "Observed", null, 95.0], [520000, 530000, "Observed", null, 97.0],
+        [600000, 610000, "Observed", null, 98.0], [910000, null, "NotObserved", 929000, 94.0],
+        [1000000, null, "InProgress", 1099000, 93.0], [1010000, 600000, "Observed", null, null]])"));
+}
+
+/** An episode from second 0 on, with 3 ticks in every 5 minutes, all packed. */
+void savePackedEpisode(SQLiteStore& store, int blocks) {
+    for (int tick = 0; tick < 3 * blocks; ++tick) {
+        const std::chrono::system_clock::time_point utc{seconds(tick / 3 * 300 + tick % 3)};
+        std::vector<sentinel::attribution::AnomalyEvent> events;
+        if (tick == 0) events.push_back({.detection = {.type = sentinel::detection::EventType::HighCpu,
+            .state = sentinel::detection::EventState::Started, .value = 95, .occurredAtUtc = utc}, .observedAt = {.utc = utc}});
+        store.writeTick(utc, sentinel::telemetry::SystemSample{.cpuUsagePercent = tick + 1 == 3 * blocks ? 99.0 : 95.0,
+            .memoryUsedBytes = 50, .memoryAvailableBytes = 50, .utcTimestamp = utc}, std::nullopt, events);
+    }
+    packBefore(store, seconds(blocks * 300));
+}
+
+TEST(AnomalyEpisodesQuery, GivesUpAtItsTimeLimitWhileUnpacking) {
+    const auto path = std::filesystem::temp_directory_path() / ("sentinel-episodes-" + std::to_string(GetCurrentProcessId()));
+    std::filesystem::create_directories(path);
+    {
+        SQLiteStore store(path / "sentinel.db");
+        savePackedEpisode(store, 200);
+        // The query's clock advances by 25 ms each time the query looks at it, so 80 looks reach the limit.
+        std::int64_t readings = 0;
+        const json answer = askDirectly(path / "sentinel.db", {{"from", 0}, {"to", 1'000}}, {.steadyNow = [&] {
+            return std::chrono::steady_clock::time_point{25ms * readings++};
+        }});
+        EXPECT_EQ(answer, json({{"kind", true}, {"timeout", true}, {"unreadable", false}}));
+        EXPECT_LT(readings * 25ms, 2'200ms);
+    }
+    std::filesystem::remove_all(path);
+}
+
+TEST(AnomalyEpisodesQuery, ReadsEachTickWhileTicksArePackedAndRefusesDamagedOnesItNeeds) {
+    const auto path = std::filesystem::temp_directory_path() / ("sentinel-episodes-" + std::to_string(GetCurrentProcessId()));
+    std::filesystem::create_directories(path);
+    const auto database = path / "sentinel.db";
+    {
+        SQLiteStore store(database);
+        for (int second = 0; second < 3'000; ++second) {
+            const std::chrono::system_clock::time_point utc{seconds(second)};
+            std::vector<sentinel::attribution::AnomalyEvent> events;
+            if (second == 0) events.push_back({.detection = {.type = sentinel::detection::EventType::HighCpu,
+                .state = sentinel::detection::EventState::Started, .value = 95, .occurredAtUtc = utc}, .observedAt = {.utc = utc}});
+            store.writeTick(utc, sentinel::telemetry::SystemSample{.cpuUsagePercent = second == 1'000 ? 99.0 : 95.0,
+                .memoryUsedBytes = 50, .memoryAvailableBytes = 50, .utcTimestamp = utc}, std::nullopt, events);
+        }
+        int packedMeanwhile = 0;
+        const json everything{{"from", 0}, {"to", 1'000}};
+        const json answer = askDirectly(database, everything, {.steadyNow = [&] {
+            const auto run = store.findPackableTicks(std::chrono::system_clock::time_point{3'000s}, 5min);
+            if (run && store.packTicks(*run)) ++packedMeanwhile;
+            return std::chrono::steady_clock::time_point{};
+        }});
+        const json expected = json::parse(R"([[0, null, "NotObserved", 2999000, 99.0]])");
+        EXPECT_EQ(outline(answer.at("episodes")), expected);
+        EXPECT_GT(packedMeanwhile, 2);
+        EXPECT_EQ(outline(askDirectly(database, everything).at("episodes")), expected);
+
+        sqlite3* opened = nullptr;
+        ASSERT_EQ(sqlite3_open16(database.c_str(), &opened), SQLITE_OK);
+        EXPECT_EQ(sqlite3_exec(opened, "UPDATE tick_blocks SET data=zeroblob(length(data)) WHERE first_utc_ms=600000",
+            nullptr, nullptr, nullptr), SQLITE_OK);
+        sqlite3_close(opened);
+        EXPECT_EQ(askDirectly(database, everything), json({{"kind", true}, {"timeout", false}, {"unreadable", true}}));
+        EXPECT_EQ(askDirectly(database, {{"from", 0}, {"to", 1'000}, {"types", {"HighMemory"}}}).at("episodes"), json::array());
+    }
+    std::filesystem::remove_all(path);
+}
+
+TEST_F(AnomalyEpisodesTest, ADatabaseOfAnOlderVersionIsAnsweredUnchanged) {
+    passesAt(100, 110, 95);
+    passesAt(110, 120, 20);
+    passesAt(120, 130, 97);
+    owner.reset();
+    executeSql("DROP TABLE monitoring_gaps; DROP TABLE anomaly_process_groups; DROP TABLE anomaly_process_context");
+    EXPECT_EQ(outline(askDirectly(database, {{"from", 0}, {"to", 1'000'000}}).at("episodes")), json::parse(
+        R"([[100000, 110000, "Observed", null, 95.0], [120000, null, "NotObserved", 129000, 97.0]])"));
+}
+
 }  // namespace
