@@ -1,3 +1,5 @@
+#include "monitoring/runtime_inputs.h"
+#include "monitoring/wire_values.h"
 #include "sentinel/monitoring/history.h"
 #include "sentinel/storage/archive_manager.h"
 #include "sentinel/storage/sqlite_store.h"
@@ -15,8 +17,10 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -1868,6 +1872,111 @@ TEST(ArchiveManager, AddsTheSameRecordsFromUnpackedHalfPackedAndPackedHistory) {
     EXPECT_TRUE(contents(directory.path / "archive" / "unpacked-0" / "samples.jsonl") == added);
     expectSameAsUnpacked("half-packed");
     expectSameAsUnpacked("packed");
+}
+
+/** What `database` answers a history query; an error answers only its kind and reason. */
+[[nodiscard]] nlohmann::json askHistory(const std::filesystem::path& database, const std::string& method,
+    const nlohmann::json& params, sentinel::monitoring::detail::HistoryInputs inputs = {.timeLimit = 1min}) {
+    const sentinel::monitoring::HistoryQueries history(database,
+        [] { return sentinel::monitoring::MonitoringState::Operating; }, 1s, std::move(inputs));
+    const auto answer = history.answer(method, params);
+    if (!answer) return nullptr;
+    if (const auto* error = std::get_if<sentinel::monitoring::ProtocolError>(&*answer)) {
+        return {{"error", error->kind}, {"reason", error->reason ? nlohmann::json(*error->reason) : nlohmann::json()}};
+    }
+    return std::get<nlohmann::json>(*answer);
+}
+
+/** Averages may differ by rounding alone: ticks are added up in another grouping. Everything else is equal. */
+void expectSameAnswer(const nlohmann::json& actual, const nlohmann::json& expected) {
+    const nlohmann::json values = actual.flatten();
+    const nlohmann::json expectedValues = expected.flatten();
+    ASSERT_EQ(values.size(), expectedValues.size());
+    for (const auto& [path, value] : expectedValues.items()) {
+        ASSERT_TRUE(values.contains(path)) << path;
+        if (value.is_number() && (path.ends_with("/avg") || path.ends_with("/cpuPercentOfRange"))) {
+            const double average = value.get<double>();
+            EXPECT_NEAR(values.at(path).get<double>(), average, std::abs(average) * 1e-13) << path;
+        } else {
+            EXPECT_EQ(values.at(path), value) << path;
+        }
+    }
+}
+
+/** Save ticks for history queries, one per second in `[first, last)` except for a minute without any. */
+void saveQueriedTicks(sentinel::storage::SQLiteStore& store, int first, int last, std::chrono::milliseconds offset) {
+    for (int second = first; second < last; ++second) {
+        if (second >= 1430 && second < 1490) continue;
+        const auto number = static_cast<std::uint64_t>(second);
+        const auto utc = at(second) + offset;
+        std::optional<sentinel::telemetry::SystemSample> sample;
+        if (second % 7 != 0) {
+            sample = {.cpuUsagePercent = 100.0 / (second % 11 + 3), .memoryUsedBytes = 9'000'000'000 + number * 7'919 % 4'096,
+                .memoryAvailableBytes = 8'000'000'000, .utcTimestamp = utc};
+        }
+        store.writeTick(utc, sample, std::nullopt, {});
+    }
+}
+
+/**
+ * Databases in `directory` that hold the same history, by how much of it is packed. The clock went back
+ * once, so "interleaved" has ticks that are not packed between packed ones, and "packed" has blocks that overlap.
+ */
+[[nodiscard]] std::map<std::string, std::filesystem::path> saveHistoryInEveryForm(const std::filesystem::path& directory) {
+    std::map<std::string, std::filesystem::path> databases;
+    for (const std::string state : {"unpacked", "half-packed", "interleaved", "packed"}) {
+        const auto database = databases[state] = directory / (state + ".db");
+        sentinel::storage::SQLiteStore store(database);
+        const auto packAll = [&store] { while (store.packOldestTicks(at(10'000)) != 0) {} };
+        saveQueriedTicks(store, 1000, 1900, 0ms);
+        if (state == "interleaved" || state == "packed") packAll();
+        saveQueriedTicks(store, 1150, 1400, 500ms);
+        if (state == "packed") packAll();
+        if (state == "half-packed") EXPECT_GT(store.packOldestTicks(at(1301)), 300);
+        EXPECT_EQ(countRows(database, "ticks") == 0, state == "packed");
+    }
+    EXPECT_GT(countRows(databases["packed"], "tick_blocks a JOIN tick_blocks b ON a.id<b.id "
+        "AND abs(a.first_utc_ms-b.first_utc_ms)<300000"), 0);
+    return databases;
+}
+
+/** Ask every form of one history `questions`, a method with its parameters each, and expect equal answers. */
+void expectSameAnswersInEveryForm(const std::map<std::string, std::filesystem::path>& databases,
+    const std::vector<std::pair<std::string, nlohmann::json>>& questions) {
+    for (const auto& [method, params] : questions) {
+        const nlohmann::json expected = askHistory(databases.at("unpacked"), method, params);
+        ASSERT_FALSE(expected.contains("error")) << method << params;
+        for (const auto& [state, database] : databases) {
+            SCOPED_TRACE(state + " " + method + " " + params.dump());
+            expectSameAnswer(askHistory(database, method, params), expected);
+        }
+    }
+}
+
+/** Everything; both ends and some buckets cutting through blocks; inside one block; no ticks; an empty range. */
+const std::vector<nlohmann::json> QUERIED_RANGES = {{{"from", 0}, {"to", 2'000'000}},
+    {{"from", 1'123'450}, {"to", 1'777'001}}, {{"from", 1'200'000}, {"to", 1'201'000}},
+    {{"from", 1'435'000}, {"to", 1'480'000}}, {{"from", 1'200'000}, {"to", 1'200'000}}};
+
+TEST(PackedHistory, SystemSeriesAnswersTheSameHoweverMuchIsPacked) {
+    TemporaryDirectory directory;
+    const auto databases = saveHistoryInEveryForm(directory.path);
+    std::vector<std::pair<std::string, nlohmann::json>> questions;
+    for (nlohmann::json params : QUERIED_RANGES) {
+        for (const int bucket : {7'000, 170'000, 5'000'000}) {
+            params["bucket"] = bucket;
+            questions.emplace_back("systemSeries", params);
+        }
+    }
+    expectSameAnswersInEveryForm(databases, questions);
+
+    const nlohmann::json everything = askHistory(databases.at("packed"), "systemSeries",
+        {{"from", 1'000'000}, {"to", 1'900'000}, {"bucket", 30'000}}).at("buckets");
+    // 30 seconds with a tick every half second, then 30 seconds of the minute without ticks.
+    EXPECT_EQ(everything.at(6).at("tickCount"), 60);
+    EXPECT_EQ(everything.at(6).at("cpuUsagePercent").at("max"), 100.0 / 3);
+    EXPECT_EQ(everything.at(15).at("tickCount"), 0);
+    EXPECT_TRUE(everything.at(15).at("cpuUsagePercent").is_null());
 }
 
 TEST(ArchiveManager, WritesFilteredJsonlAndDeduplicatesRepeatedAdds) {
