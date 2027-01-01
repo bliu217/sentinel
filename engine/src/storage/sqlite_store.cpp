@@ -2,6 +2,7 @@
 
 #include "storage/format_version.h"
 #include "storage/tick_block.h"
+#include "storage/tick_block_unpacker.h"
 #include "sentinel/telemetry/process_aggregator.h"
 #include "sentinel/text_encoding.h"
 
@@ -10,9 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <deque>
 #include <functional>
-#include <future>
 #include <map>
 #include <memory>
 #include <optional>
@@ -128,6 +127,27 @@ void execute(sqlite3* db, const char* sql) {
     Statement query(db, sql);
     if (!query.stepRow()) throw std::runtime_error("Missing SQLite scalar result");
     return sqlite3_column_int64(query.get(), 0);
+}
+
+#define TICK_BLOCK_HEADER_COLUMNS "first_utc_ms,tick_count,format_version,data_checksum,header_checksum"
+
+/** The SQL function that says whether TICK_BLOCK_HEADER_COLUMNS, its arguments, are as they were saved. */
+#define INTACT_HEADER_FUNCTION "is_intact_tick_block_header"
+
+/** `isIntact` as an SQLite function. */
+void answerIntactHeader(sqlite3_context* context, int, sqlite3_value** values) {
+    const TickBlockHeader header{.firstUtcMilliseconds = sqlite3_value_int64(values[0]), .tickCount = sqlite3_value_int64(values[1]),
+        .formatVersion = sqlite3_value_int64(values[2]), .dataChecksum = sqlite3_value_int64(values[3]),
+        .headerChecksum = sqlite3_value_int64(values[4])};
+    sqlite3_result_int(context, isIntact(header) ? 1 : 0);
+}
+
+/** Give a connection INTACT_HEADER_FUNCTION, which reading packed ticks takes. */
+void addIntactHeaderFunction(sqlite3* db) {
+    if (sqlite3_create_function_v2(db, INTACT_HEADER_FUNCTION, 5, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nullptr,
+            answerIntactHeader, nullptr, nullptr, nullptr) != SQLITE_OK) {
+        throw SqliteError(db, "Register block header check");
+    }
 }
 
 /** After a checkpoint, a write-ahead log that grew past this is truncated back to it. */
@@ -379,6 +399,7 @@ SQLiteStore::SQLiteStore(const std::filesystem::path& path, std::uint64_t maxByt
     }
     try {
         execute(db_, ("PRAGMA busy_timeout=" + std::to_string(BUSY_TIMEOUT_MILLISECONDS) + ";").c_str());
+        addIntactHeaderFunction(db_);
         // Checked before anything is changed.
         const std::int64_t formatVersion = readFormatVersion(db_);
         // Foreign keys are enforced once the schema is current: SQLite ignores the setting inside a
@@ -760,8 +781,6 @@ private:
         .observedUtcMilliseconds = sqlite3_column_int64(row, 5)};
 }
 
-#define TICK_BLOCK_HEADER_COLUMNS "first_utc_ms,tick_count,format_version,data_checksum,header_checksum"
-
 /** Read a block's header from a row that has TICK_BLOCK_HEADER_COLUMNS in order from `column` on. */
 [[nodiscard]] TickBlockHeader readTickBlockHeader(const Statement& statement, int column) {
     sqlite3_stmt* const row = statement.get();
@@ -782,32 +801,47 @@ public:
     /** With `shouldStop`, which must outlive the reader, unpacking gives up once it returns true. */
     explicit TickBlockReader(sqlite3* db, const std::function<bool()>* shouldStop = nullptr)
         : db_(db), shouldStop_(shouldStop),
-        data_(prepareIfTableExists(db, "tick_blocks",
-            "SELECT " TICK_BLOCK_HEADER_COLUMNS ",data FROM tick_blocks WHERE id=?1")) {}
+        header_(prepareIfTableExists(db, "tick_blocks",
+            "SELECT " TICK_BLOCK_HEADER_COLUMNS " FROM tick_blocks WHERE id=?1")) {}
 
     /**
      * The blocks that may hold ticks at or after `fromUtcMilliseconds` and before `toUtcMilliseconds`,
-     * in order of their first tick. Throws TickBlockError when any block's header is damaged, whatever
-     * the range: its ticks could belong anywhere. So this reads every header, from the index alone.
+     * in order of their first tick. Only as true as the headers: what is read from these blocks counts
+     * for nothing until `checkHeaders` has returned for the same range.
      */
     [[nodiscard]] std::vector<TickBlockEntry> find(std::int64_t fromUtcMilliseconds, std::int64_t toUtcMilliseconds) const {
         std::vector<TickBlockEntry> found;
-        if (!data_) return found;
+        if (!header_) return found;
         Statement entries(db_, "SELECT id," TICK_BLOCK_HEADER_COLUMNS " FROM tick_blocks "
-            "INDEXED BY tick_blocks_header ORDER BY first_utc_ms");
+            "INDEXED BY tick_blocks_header WHERE first_utc_ms>?1 AND first_utc_ms<?2 ORDER BY first_utc_ms");
+        entries.bind(1, fromUtcMilliseconds - TICK_BLOCK_LENGTH.count());
+        entries.bind(2, toUtcMilliseconds);
         while (entries.stepRow()) {
-            const TickBlockEntry entry = readEntry(entries);
-            if (!isIntact(entry.header)) throwDamaged();
-            const std::int64_t first = entry.header.firstUtcMilliseconds;
-            if (first > fromUtcMilliseconds - TICK_BLOCK_LENGTH.count() && first < toUtcMilliseconds) found.push_back(entry);
+            found.push_back(readEntry(entries));
+            if (!isIntact(found.back().header)) throwDamaged();
         }
         return found;
+    }
+
+    /**
+     * Throws TickBlockError when any block's header is damaged, whatever the range: its ticks could belong
+     * anywhere. So this reads every header, from the index alone. It throws too when other blocks than the
+     * `foundCount` that `find` gave say they belong to the range.
+     */
+    void checkHeaders(std::int64_t fromUtcMilliseconds, std::int64_t toUtcMilliseconds, std::size_t foundCount) const {
+        if (!header_) return;
+        // Checked inside SQLite: handing thousands of headers over one by one takes twice as long.
+        Statement count(db_, "SELECT count(*) FROM tick_blocks INDEXED BY tick_blocks_header "
+            "WHERE (first_utc_ms>?1 AND first_utc_ms<?2) OR NOT " INTACT_HEADER_FUNCTION "(" TICK_BLOCK_HEADER_COLUMNS ")");
+        count.bind(1, fromUtcMilliseconds - TICK_BLOCK_LENGTH.count());
+        count.bind(2, toUtcMilliseconds);
+        if (!count.stepRow() || std::cmp_not_equal(sqlite3_column_int64(count.get(), 0), foundCount)) throwDamaged();
     }
 
     /** The blocks whose index entries say they may hold a tick saved at `utcMilliseconds`, right or wrong. */
     [[nodiscard]] std::vector<TickBlockEntry> findUnverified(std::int64_t utcMilliseconds) const {
         std::vector<TickBlockEntry> found;
-        if (!data_) return found;
+        if (!header_) return found;
         Statement entries(db_, "SELECT id," TICK_BLOCK_HEADER_COLUMNS " FROM tick_blocks "
             "INDEXED BY tick_blocks_header WHERE first_utc_ms>?1 AND first_utc_ms<=?2");
         entries.bind(1, utcMilliseconds - TICK_BLOCK_LENGTH.count());
@@ -823,15 +857,23 @@ public:
     [[nodiscard]] EncodedTickBlock load(const TickBlockEntry& entry) {
         // SQLite asks only as it works itself, and next to unpacking a block, loading one is hardly any work.
         if (shouldStop_ != nullptr && (*shouldStop_)()) throw SQLiteError(SQLITE_INTERRUPT, "Unpacking history was stopped");
-        data_->reset();
-        data_->bind(1, entry.id);
-        if (!data_->stepRow()) throwDamaged();
-        EncodedTickBlock encoded{.header = readTickBlockHeader(*data_, 0)};
+        header_->reset();
+        header_->bind(1, entry.id);
+        if (!header_->stepRow()) throwDamaged();
+        EncodedTickBlock encoded{.header = readTickBlockHeader(*header_, 0)};
         // The index keeps its own copy, by which the block was found.
         if (encoded.header != entry.header) throwDamaged();
-        constexpr int DATA = 5;
-        const auto* data = static_cast<const std::byte*>(sqlite3_column_blob(data_->get(), DATA));
-        encoded.data.assign(data, data + sqlite3_column_bytes(data_->get(), DATA));
+        // Straight into place: as a column of the query above, the data would be read and then copied.
+        sqlite3_blob* opened = nullptr;
+        const int result = sqlite3_blob_open(db_, "main", "tick_blocks", "data", entry.id, 0, &opened);
+        const std::unique_ptr<sqlite3_blob, decltype(&sqlite3_blob_close)> data(opened, &sqlite3_blob_close);
+        // What is there is not data at all.
+        if (result == SQLITE_ERROR) throwDamaged();
+        if (result != SQLITE_OK) throw SqliteError(db_, "open data");
+        encoded.data.resize(static_cast<std::size_t>(sqlite3_blob_bytes(data.get())));
+        if (sqlite3_blob_read(data.get(), encoded.data.data(), static_cast<int>(encoded.data.size()), 0) != SQLITE_OK) {
+            throw SqliteError(db_, "read data");
+        }
         return encoded;
     }
 
@@ -845,7 +887,7 @@ private:
 
     sqlite3* db_;
     const std::function<bool()>* shouldStop_;
-    std::unique_ptr<Statement> data_;
+    std::unique_ptr<Statement> header_;
 };
 
 bool isTickSaved(sqlite3* db, const std::string& identity, Clock::time_point tickUtc) {
@@ -905,24 +947,30 @@ struct TakenTick {
     std::size_t block{};
 };
 
-/**
- * How many blocks a query over a whole range unpacks at once. Unpacking takes most of its time: one
- * block after another, a day of system data would take longer than it does from rows.
- */
-constexpr std::size_t BLOCKS_AT_ONCE = 4;
+/** How many blocks a query of a whole range loads before it needs them, so that helpers have some to unpack. */
+constexpr std::size_t BLOCKS_LOADED_AHEAD = 16;
 
-/**
- * The packed ticks saved in `[from, to)` after one position, in order, unpacking blocks as far as
- * `extent`: each when its time comes, and with it those that follow, up to `blocksAtOnce` in all.
- */
+/** Which packed ticks a PackedTickReader reads: those saved in `[from, to)` after the position `after`. */
+struct PackedTickRange {
+    std::int64_t fromUtcMilliseconds{};
+    std::int64_t toUtcMilliseconds{};
+    TickPosition after{INT64_MIN, 0};
+    TickBlockExtent extent{};
+    /** Whether all of them will be read, rather than some first ones: then blocks are unpacked ahead. */
+    bool isReadToEnd{};
+};
+
+/** Reads packed ticks in order, unpacking each block when its time comes or, to read all, a little before. */
 class PackedTickReader {
 public:
-    PackedTickReader(sqlite3* db, std::int64_t fromUtcMilliseconds, std::int64_t toUtcMilliseconds,
-        TickBlockExtent extent, const std::function<bool()>* shouldStop, std::size_t blocksAtOnce = BLOCKS_AT_ONCE,
-        TickPosition after = {INT64_MIN, 0})
-        : blocks_(db, shouldStop), found_(blocks_.find(std::max(fromUtcMilliseconds, after.first), toUtcMilliseconds)),
-          blocksAtOnce_(std::min(blocksAtOnce, found_.size())), extent_(extent),
-          from_(fromUtcMilliseconds), to_(toUtcMilliseconds), after_(after) {}
+    PackedTickReader(sqlite3* db, const PackedTickRange& range, const std::function<bool()>* shouldStop)
+        : range_(range), blocks_(db, shouldStop),
+          found_(blocks_.find(firstWanted(range), range.toUtcMilliseconds)),
+          unpacker_(range.extent, range.isReadToEnd) {
+        // First, so that helpers unpack these while this thread checks every header, which takes a while.
+        if (range.isReadToEnd) loadAhead(BLOCKS_LOADED_AHEAD);
+        blocks_.checkHeaders(firstWanted(range), range.toUtcMilliseconds, found_.size());
+    }
 
     /**
      * Take the next tick if it comes before `position`. Unpacks every block that could hold one that
@@ -959,6 +1007,15 @@ private:
         [[nodiscard]] TickPosition position() const { return {contents.ticks[next].utcMilliseconds, contents.ticks[next].id}; }
     };
 
+    [[nodiscard]] static std::int64_t firstWanted(const PackedTickRange& range) {
+        return std::max(range.fromUtcMilliseconds, range.after.first);
+    }
+    /** Have `count` blocks loaded, or those that are left. SQLite stays on this thread; only unpacking goes to others. */
+    void loadAhead(std::size_t count) {
+        while (unpacker_.size() < count && next_ + unpacker_.size() < found_.size()) {
+            unpacker_.add(blocks_.load(found_[next_ + unpacker_.size()]));
+        }
+    }
     void leaveTakenTick() {
         if (!taken_) return;
         const auto block = unpacked_.begin() + static_cast<std::ptrdiff_t>(*taken_);
@@ -966,40 +1023,30 @@ private:
         taken_.reset();
     }
     void unpackNextBlock() {
-        while (unpacking_.size() < blocksAtOnce_ && next_ + unpacking_.size() < found_.size()) {
-            // SQLite stays on this thread; only unpacking goes to others. A lone block is unpacked here, when asked for.
-            unpacking_.push_back(std::async(blocksAtOnce_ > 1 ? std::launch::async : std::launch::deferred,
-                [encoded = blocks_.load(found_[next_ + unpacking_.size()]), extent = extent_] {
-                    return decodeTickBlock(encoded, extent);
-                }));
-        }
-        UnpackedBlock unpacked{.contents = unpacking_.front().get(), .block = next_};
-        unpacking_.pop_front();
+        loadAhead(range_.isReadToEnd ? BLOCKS_LOADED_AHEAD : 1);
+        UnpackedBlock unpacked{.contents = unpacker_.take(), .block = next_};
         ++next_;
         // Ticks are in order in their block, so those wanted are together.
         const std::vector<PackedTick>& ticks = unpacked.contents.ticks;
         const auto first = std::ranges::partition_point(ticks, [this](const PackedTick& tick) {
-            return tick.utcMilliseconds < from_ || TickPosition{tick.utcMilliseconds, tick.id} <= after_;
+            return tick.utcMilliseconds < range_.fromUtcMilliseconds
+                || TickPosition{tick.utcMilliseconds, tick.id} <= range_.after;
         });
         const auto last = std::partition_point(first, ticks.end(),
-            [this](const PackedTick& tick) { return tick.utcMilliseconds < to_; });
+            [this](const PackedTick& tick) { return tick.utcMilliseconds < range_.toUtcMilliseconds; });
         unpacked.next = static_cast<std::size_t>(first - ticks.begin());
         unpacked.end = static_cast<std::size_t>(last - ticks.begin());
         if (first != last) unpacked_.push_back(std::move(unpacked));
     }
 
+    PackedTickRange range_;
     TickBlockReader blocks_;
     /** In order of their first tick. They can overlap, because the clock can move backwards. */
     std::vector<TickBlockEntry> found_;
     /** Index into `found_` of the first block not unpacked yet. */
     std::size_t next_{};
-    std::size_t blocksAtOnce_;
-    /** The blocks from `next_` on that are being unpacked. */
-    std::deque<std::future<TickBlock>> unpacking_;
-    TickBlockExtent extent_;
-    std::int64_t from_;
-    std::int64_t to_;
-    TickPosition after_;
+    /** Has the blocks loaded so far from `next_` on. */
+    TickBlockUnpacker unpacker_;
     /** More than one only where blocks overlap. */
     std::vector<UnpackedBlock> unpacked_;
     /** Index into `unpacked_` of the block whose next tick was taken, which is left only when another is asked for. */
@@ -1106,7 +1153,8 @@ private:
     ticks.bind(4, after.second);
     ticks.bind(5, limit);
     TickRowReader rows(db);
-    PackedTickReader packedTicks(db, millis(from), millis(to), TickBlockExtent::ProcessGroups, shouldStop, 1, after);
+    PackedTickReader packedTicks(db, {.fromUtcMilliseconds = millis(from), .toUtcMilliseconds = millis(to),
+        .after = after, .extent = TickBlockExtent::ProcessGroups}, shouldStop);
     Statement anomalies(db, "SELECT id,event_type,state,value,occurred_utc_ms,observed_utc_ms "
         "FROM anomalies WHERE tick_id=?1 ORDER BY id");
     AnomalyContextReader context(db);
@@ -1320,8 +1368,9 @@ std::vector<StoredTick> SQLiteStore::readTicks(
 }
 
 SQLiteReader::SQLiteReader(const std::filesystem::path& path, std::function<bool()> shouldStop) {
-    // Read-only: no file creation, schema migration, vacuum, or write of any kind.
-    if (sqlite3_open_v2(text::toUtf8(path.wstring()).c_str(), &db_, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+    // Read-only: no file creation, schema migration, vacuum, or write of any kind. One thread at a time uses
+    // a reader, so SQLite need not lock its connection for each column read, which adds up over a long read.
+    if (sqlite3_open_v2(text::toUtf8(path.wstring()).c_str(), &db_, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nullptr) != SQLITE_OK) {
         const int code = db_ != nullptr ? sqlite3_errcode(db_) : SQLITE_NOMEM;
         const std::string detail = db_ != nullptr ? sqlite3_errmsg(db_) : "open failed";
         sqlite3_close(db_);
@@ -1334,6 +1383,7 @@ SQLiteReader::SQLiteReader(const std::filesystem::path& path, std::function<bool
                 nullptr) != SQLITE_OK) {
             throw SqliteError(db_, "Register ordinal case-insensitive collation");
         }
+        addIntactHeaderFunction(db_);
         if (shouldStop) {
             // Installed before the first read, so opening and every lock wait are held to the stop condition.
             shouldStop_ = std::make_unique<std::function<bool()>>(std::move(shouldStop));
@@ -1439,16 +1489,15 @@ struct GroupRowColumn {
 template<class T>
 class MeasurementTotal {
 public:
-    void add(T value) { add(1, value, static_cast<double>(value), value); }
-    /** Add `count` values, at least one, already summarised. */
-    void add(std::int64_t count, T minimum, double total, T maximum) {
-        minimum_ = count_ == 0 ? minimum : std::min(minimum_, minimum);
-        maximum_ = count_ == 0 ? maximum : std::max(maximum_, maximum);
-        count_ += count;
+    void add(T value) {
+        minimum_ = count_ == 0 ? value : std::min(minimum_, value);
+        maximum_ = count_ == 0 ? value : std::max(maximum_, value);
+        ++count_;
         // Neumaier's compensated sum, as SQLite's TOTAL uses, so a long run of ticks does not build up
         // a plain sum's rounding. The average itself is still rounded.
-        const double sum = sum_ + total;
-        lost_ += std::abs(sum_) >= std::abs(total) ? (sum_ - sum) + total : (total - sum) + sum_;
+        const auto added = static_cast<double>(value);
+        const double sum = sum_ + added;
+        lost_ += std::abs(sum_) >= std::abs(added) ? (sum_ - sum) + added : (added - sum) + sum_;
         sum_ = sum;
     }
     /** Absent when nothing was added. */
@@ -1478,11 +1527,20 @@ struct SystemTotal {
     MeasurementTotal<std::int64_t> memoryUsedBytes;
 };
 
+/** What one tick saved of a process group, without the group's name. */
+struct SavedGroupValues {
+    std::optional<double> cpuPercent;
+    std::int64_t workingSetBytes{};
+    std::int64_t privateBytes{};
+    std::int64_t processCount{};
+    std::optional<std::int64_t> measuredProcessCount;
+};
+
 /** Summarises a process group over the ticks that saved it, as they are read. */
 class ProcessGroupTotal {
 public:
-    /** Add what one tick saved of the group; its name index is not used. */
-    void add(const PackedProcessGroup& saved) {
+    /** Add what one tick saved of the group. */
+    void add(const SavedGroupValues& saved) {
         ++tickCount_;
         // A pass on which no member was measured counts toward memory but not CPU.
         if (saved.cpuPercent) cpuUsagePercent_.add(*saved.cpuPercent);
@@ -1556,9 +1614,9 @@ private:
 };
 
 /** One process group saved on a tick that is not packed: the current row of a `groupRowsSql` statement. */
-class UnpackedGroup {
+class GroupRow {
 public:
-    explicit UnpackedGroup(const Statement& rows) : row_(rows.get()) {}
+    explicit GroupRow(const Statement& rows) : row_(rows.get()) {}
     [[nodiscard]] TickPosition tick() const { return {utcMilliseconds(), tickId()}; }
     [[nodiscard]] std::int64_t tickId() const { return sqlite3_column_int64(row_, GroupRowColumn::TICK); }
     [[nodiscard]] std::int64_t utcMilliseconds() const { return sqlite3_column_int64(row_, GroupRowColumn::UTC); }
@@ -1567,10 +1625,10 @@ public:
         const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(row_, GroupRowColumn::NAME));
         return {text != nullptr ? text : "", static_cast<std::size_t>(sqlite3_column_bytes(row_, GroupRowColumn::NAME))};
     }
-    /** What was saved of it, without a name index. Each column takes time to read, so only ask for it when needed. */
-    [[nodiscard]] PackedProcessGroup saved() const {
+    /** Each column takes time to read, so only ask for it when needed. */
+    [[nodiscard]] SavedGroupValues saved() const {
         using Column = GroupRowColumn;
-        PackedProcessGroup group{.workingSetBytes = sqlite3_column_int64(row_, Column::WORKING_SET),
+        SavedGroupValues group{.workingSetBytes = sqlite3_column_int64(row_, Column::WORKING_SET),
             .privateBytes = sqlite3_column_int64(row_, Column::PRIVATE),
             .processCount = sqlite3_column_int64(row_, Column::MEMBERS)};
         if (sqlite3_column_type(row_, Column::CPU) != SQLITE_NULL) group.cpuPercent = sqlite3_column_double(row_, Column::CPU);
@@ -1584,13 +1642,16 @@ private:
     sqlite3_stmt* row_;
 };
 
-/** One process group saved on a packed tick, with what `readSavedGroups` gives of an UnpackedGroup. */
+/** One process group saved on a packed tick, with what `readSavedGroups` gives of a GroupRow. */
 class PackedGroup {
 public:
     PackedGroup(const PackedTick& tick, const PackedProcessGroup& saved) : tick_(tick), saved_(saved) {}
     [[nodiscard]] std::int64_t tickId() const { return tick_.id; }
     [[nodiscard]] std::int64_t utcMilliseconds() const { return tick_.utcMilliseconds; }
-    [[nodiscard]] const PackedProcessGroup& saved() const { return saved_; }
+    [[nodiscard]] SavedGroupValues saved() const {
+        return {saved_.cpuPercent, saved_.workingSetBytes, saved_.privateBytes, saved_.processCount,
+            saved_.measuredProcessCount};
+    }
 
 private:
     const PackedTick& tick_;
@@ -1600,7 +1661,7 @@ private:
 /**
  * Read every process group saved on the ticks in `[from, to)`, packed or not, tick by tick in order of
  * time, then id. Calls `find(canonicalName)` once per saved name for its group's `Value`, then
- * `add(value, group)` with an UnpackedGroup or a PackedGroup. Every value lasts until the read ends.
+ * `add(value, group)` with a GroupRow or a PackedGroup. Every value lasts until the read ends.
  * A database older than saved process groups never saved any.
  */
 template<class Value, class Find, class Add>
@@ -1611,7 +1672,8 @@ void readSavedGroups(sqlite3* db, std::int64_t fromUtcMilliseconds, std::int64_t
     Statement rows(db, groupRowsSql(db).c_str());
     rows.bind(":from", fromUtcMilliseconds);
     rows.bind(":to", toUtcMilliseconds);
-    PackedTickReader packedTicks(db, fromUtcMilliseconds, toUtcMilliseconds, TickBlockExtent::ProcessGroups, shouldStop);
+    PackedTickReader packedTicks(db, {.fromUtcMilliseconds = fromUtcMilliseconds, .toUtcMilliseconds = toUtcMilliseconds,
+        .extent = TickBlockExtent::ProcessGroups, .isReadToEnd = true}, shouldStop);
     GroupValueBySavedName<Value> values;
     // Per block, then per name of the block. Null until a tick in the range has the name: others may not.
     std::vector<std::vector<const Value*>> packedValues;
@@ -1628,7 +1690,7 @@ void readSavedGroups(sqlite3* db, std::int64_t fromUtcMilliseconds, std::int64_t
         }
     };
     while (rows.stepRow()) {
-        const UnpackedGroup group(rows);
+        const GroupRow group(rows);
         // Nearly always true from the first row on, as the packed ticks are older.
         if (!packedTicks.isAtEnd()) addPackedBefore(group.tick());
         add(values.findValue(group.name(), find), group);
@@ -1730,7 +1792,7 @@ std::vector<RankedProcessGroup> SQLiteReader::readTopProcessGroups(const Process
         [&totals](const std::wstring& name) { return RankedSpelling{name, &totals[name]}; },
         [](const RankedSpelling& spelling, const auto& group) {
             RankingTotal& ranking = *spelling.group;
-            const PackedProcessGroup& saved = group.saved();
+            const SavedGroupValues saved = group.saved();
             ranking.total.add(saved);
             if (!ranking.name || saved.privateBytes > ranking.privateBytes) {
                 ranking.name = spelling.name;
@@ -1784,25 +1846,21 @@ std::vector<SystemBucket> SQLiteReader::readSystemSeries(const BucketedRangeQuer
     std::vector<SystemBucket> output = layOutBuckets<SystemBucket>(query);
     std::vector<SystemTotal> totals(output.size());
     const ReadSnapshot snapshot(db_);
-    // Aggregated in SQLite over the time index, so a long range never loads its rows.
-    // MIN, TOTAL, and MAX skip ticks without a system sample, whose measurements are NULL.
-    Statement rows(db_, (std::string("SELECT ") + BUCKET_OF_TICK + " AS bucket,COUNT(*),COUNT(cpu_percent),"
-        "MIN(cpu_percent),TOTAL(cpu_percent),MAX(cpu_percent),"
-        "MIN(memory_used_bytes),TOTAL(memory_used_bytes),MAX(memory_used_bytes) "
-        "FROM ticks t WHERE t.utc_ms>=:from AND t.utc_ms<:to GROUP BY bucket").c_str());
+    // Added up here: grouping the rows in SQLite takes longer than reading them.
+    Statement rows(db_, (std::string("SELECT ") + BUCKET_OF_TICK + ",cpu_percent,memory_used_bytes "
+        "FROM ticks t WHERE t.utc_ms>=:from AND t.utc_ms<:to").c_str());
     bindBuckets(rows, query);
     while (rows.stepRow()) {
         sqlite3_stmt* const row = rows.get();
         SystemTotal& total = totals.at(static_cast<std::size_t>(sqlite3_column_int64(row, 0)));
-        total.tickCount = sqlite3_column_int64(row, 1);
-        const std::int64_t sampleCount = sqlite3_column_int64(row, 2);
-        if (sampleCount == 0) continue;
-        total.cpuUsagePercent.add(sampleCount, sqlite3_column_double(row, 3), sqlite3_column_double(row, 4),
-            sqlite3_column_double(row, 5));
-        total.memoryUsedBytes.add(sampleCount, sqlite3_column_int64(row, 6), sqlite3_column_double(row, 7),
-            sqlite3_column_int64(row, 8));
+        ++total.tickCount;
+        // NULL on ticks without a system sample.
+        if (sqlite3_column_type(row, 1) == SQLITE_NULL) continue;
+        total.cpuUsagePercent.add(sqlite3_column_double(row, 1));
+        total.memoryUsedBytes.add(sqlite3_column_int64(row, 2));
     }
-    PackedTickReader packedTicks(db_, millis(query.from), millis(query.to), TickBlockExtent::SystemSamples, shouldStop_.get());
+    PackedTickReader packedTicks(db_, {.fromUtcMilliseconds = millis(query.from), .toUtcMilliseconds = millis(query.to),
+        .extent = TickBlockExtent::SystemSamples, .isReadToEnd = true}, shouldStop_.get());
     while (const auto packed = packedTicks.takeBefore(END_OF_HISTORY)) {
         SystemTotal& total = totals.at(findBucket(query, packed->tick.utcMilliseconds));
         ++total.tickCount;

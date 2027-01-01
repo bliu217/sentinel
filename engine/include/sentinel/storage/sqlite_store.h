@@ -350,6 +350,8 @@ public:
      * Whatever reads ticks reads them packed or not, each once even while ticks are being packed. It throws
      * `SQLiteError` when a block it needs is damaged or in a newer format, or when any block is damaged so
      * that the time of its ticks is unknown.
+     *
+     * Only one thread at a time may use a reader.
      */
     explicit SQLiteReader(const std::filesystem::path& path, std::function<bool()> shouldStop = {});
     ~SQLiteReader();

@@ -15,6 +15,7 @@ add_library(sentinel_engine STATIC
     src/telemetry/process_aggregator.cpp
     src/storage/sqlite_store.cpp
     src/storage/tick_block.cpp
+    src/storage/tick_block_unpacker.cpp
     src/storage/archive_manager.cpp
     src/attribution/anomaly_event.cpp
     src/detection/anomaly_detector.cpp

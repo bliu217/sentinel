@@ -2148,7 +2148,7 @@ TEST(PackedHistory, QueriesThatNeedADamagedBlockAreUnavailableAsUnreadable) {
     };
     expectFromEachQuery(0, 2'000, 12);
     for (const std::string damage : {"data=x''", "data=substr(data,1,length(data)-1)", "data=zeroblob(length(data))",
-            "data=CAST(substr(data,1,length(data)-1)||x'5A' AS BLOB)"}) {
+            "data=CAST(substr(data,1,length(data)-1)||x'5A' AS BLOB)", "data=5"}) {
         SCOPED_TRACE(damage);
         executeSql(database, ("UPDATE tick_blocks SET " + damage + " WHERE id=2").c_str());
         // Alone, between intact blocks and ticks that are not packed, and cut through.
