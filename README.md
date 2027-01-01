@@ -70,6 +70,8 @@ When the owner was also recovering when the machine slept, that one gap is `Susp
 - `engine/src/`: telemetry collectors, detection, attribution, storage, and Windows data paths.
 - `engine/tests/`: engine unit and integration tests.
 - `apps/cli/`: the `sentinel` command-line executable.
+- `apps/launch/`: the library that starts the background owner and manages autostart.
+- `apps/desktop-helper/`: `sentinel-desktop-helper`, through which the planned desktop app reaches Sentinel, and its tests.
 - `apps/background/`: `sentinel-background`, the monitoring owner without a console or a visible window.
 - `integrations/mcp/`: the `sentinel-mcp` MCP adapter (the `sentinel_mcp` server library and a thin
   `main`) and its tests.
@@ -81,8 +83,9 @@ The root CMake project coordinates the engine, the CLI, and the MCP adapter. The
 `sentinel_engine`; `sentinel_telemetry` remains a CMake alias. The shared client
 builds as `sentinel_client` without SQLite or collector dependencies. Both use
 `sentinel_text` (`sentinel/text_encoding.h`) for UTF-8/UTF-16 conversion. `sentinel_owner_host`
-(`sentinel/monitoring/owner_host.h`) runs the owner over both; the CLI and `sentinel-background` link it. The MCP adapter
-links only `sentinel_client` (ADR 0005).
+(`sentinel/monitoring/owner_host.h`) runs the owner over both; the CLI and `sentinel-background` link it. `sentinel_launch`
+(`apps/launch/`) starts `sentinel-background` and manages autostart, and links only `sentinel_client`. The MCP adapter
+links only `sentinel_client` (ADR 0005), and the desktop helper only `sentinel_client`, `sentinel_launch`, and `sentinel_production_locations` (ADR 0008).
 Executables are written to the root of the build directory. The planned desktop GUI will live
 in `apps/desktop/` when implemented.
 
@@ -97,7 +100,7 @@ cmake --preset windows-msvc-ninja-release
 cmake --build --preset windows-msvc-ninja-release
 ```
 
-Binaries: `build-release/sentinel.exe`, `build-release/sentinel-background.exe`, which must stay in the same folder as it, and the MCP adapter `build-release/sentinel-mcp.exe`.
+Binaries: `build-release/sentinel.exe`, `build-release/sentinel-background.exe`, which must stay in the same folder as it, the MCP adapter `build-release/sentinel-mcp.exe`, and the [desktop helper](#desktop-helper) `build-release/sentinel-desktop-helper.exe`, which also needs `sentinel-background.exe` beside it.
 
 For development, build Debug, which goes to `build/`:
 
@@ -119,7 +122,7 @@ affects monitoring:
 cmake --install build-release
 ```
 
-This puts `sentinel.exe`, `sentinel-background.exe`, and `sentinel-mcp.exe`, and nothing else, in
+This puts `sentinel.exe`, `sentinel-background.exe`, `sentinel-desktop-helper.exe`, and `sentinel-mcp.exe`, and nothing else, in
 `%LOCALAPPDATA%\Programs\Sentinel`, without administrator rights. For another folder, add
 `--prefix "D:\Tools\Sentinel"`, or configure with `-DCMAKE_INSTALL_PREFIX="D:/Tools/Sentinel"` to make it
 that build directory's own default.
@@ -261,7 +264,7 @@ owner and are not transmitted.
 
 The `stop` method takes no parameters and answers with an empty `result`; the owner begins to
 stop only after answering. It was added without changing the protocol number, so an older owner
-answers `UnknownMethod`. `sentinel stop` is its client. The MCP adapter offers no way to call it.
+answers `UnknownMethod`. `sentinel stop` is its client. The MCP adapter and the desktop helper offer no way to call it.
 
 **History queries.** The owner answers history queries itself; clients never open `sentinel.db` (see
 ADR 0003). Each query uses its own read-only connection, separate from collection
@@ -415,11 +418,11 @@ typed `ProtocolError`. An error kind this client predates is still typed, as
 `std::invalid_argument` without connecting when the encoded request exceeds
 64 KiB. `read()` is the typed `status` read and throws `RequestError`
 if the owner refuses it. `requestAsync()` and `readAsync()` return futures for use
-away from a UI thread. `ConnectionError` means transport failed and is never a
+away from a UI thread. `ConnectionError` means transport failed, as `NoOwnerError` when no owner is running, and is never a
 typed error; a reachable owner reports monitoring failures through
 `MonitoringStatus::health`. `stopOwner(timeout)` asks the owner to stop and waits for its
 process to exit; no other operation starts or stops it. The MCP
-adapter below is one such client; GUI integration remains future work.
+adapter and the desktop helper below are two such clients.
 
 The engine's reusable `Monitor` owns orchestration, attribution, persistence, and
 retention. Replay uses a stable identity saved transactionally with each tick;
@@ -463,6 +466,70 @@ document how it stores the switch, so `status` calls a value it does not recogni
 At sign-in an owner that cannot start shows nothing. The reason goes to `diagnostics.log`, and `status`
 prints the latest such failure until an owner has started. It cannot be recorded when the data directory
 itself is unusable. Finding an owner already running is not a failure.
+
+## Desktop helper
+
+`sentinel-desktop-helper.exe` connects the planned Electron app to Sentinel (ADR 0008). The app's main
+process starts it and exchanges JSON with it over stdin and stdout. It asks the owner for any of its
+methods, starts the owner in the background, and manages autostart. It cannot stop the owner (ADR 0006), and
+it links no engine code, so it can never open `sentinel.db`.
+
+Each request is one JSON object on one line, in UTF-8, and so is each reply:
+
+```json
+{"id": 1, "command": "query", "method": "gaps", "params": {"from": 1790000000000, "to": 1790086400000}}
+{"id": 1, "result": {"monitoringState": "Operating", "recordedSince": 1789000000000, "gaps": [], "nextCursor": null}}
+```
+
+`id` is text or a whole number, which the reply repeats. Replies come in the order they are ready, not the
+order asked, so give each request in flight an id of its own. Unknown fields of a request are ignored.
+
+| `command` | What it does | `result` |
+| --- | --- | --- |
+| `query` | Sends the owner `method` and, optionally, `params`, as `sentinel query` does. | The owner's `result`, unchanged. |
+| `start` | Starts the owner in the background, as `sentinel start --background` does, and replies once it answers. | `{mayEndWithCaller}`: `true` when Windows may end the owner along with whatever started the helper. |
+| `autostartStatus` | Reads the sign-in entry. | `{entry}`: `null` when autostart is off. |
+| `autostartEnable` | Registers the `sentinel-background.exe` beside the helper, as `sentinel autostart enable` does. It replaces an existing entry, including its size cap. | `{entry}` as it then is. |
+| `autostartDisable` | Removes the entry, if there is one. | `{entry}`, which is `null`. |
+
+An `entry` has `command`, the registered command line; `hasExecutable`, whether its executable exists; and
+`startupApps`, the switch in Task Manager's Startup apps: `On`, `Off`, or `Unknown`. Monitoring starts at
+sign-in only when `hasExecutable` is `true` and `startupApps` is not `Off`. Only the user can change that
+switch, so `autostartEnable` succeeds while it is `Off`. Autostart commands take effect one at a time in the
+order sent, so one that waits for an unresponsive network path holds up the later ones, but no other request.
+None starts or stops an owner now.
+
+A request that fails gets `error` instead of `result`, with `source`, `kind`, and a `message` in English:
+
+```json
+{"id": 2, "error": {"source": "helper", "kind": "NotRunning", "message": "No Sentinel monitoring owner is running"}}
+```
+
+With `source` `owner`, the owner refused the method, and the rest is its typed error unchanged: the kinds
+and the `reason` described above. Recovering and `Failed` monitoring are not errors: the owner answers, and its
+`status` says so. With `source` `helper`, `kind` is one of:
+
+| `kind` | Command | Meaning |
+| --- | --- | --- |
+| `NotRunning` | `query` | No owner is running. |
+| `ConnectionFailed` | `query` | An owner seems to be running, but it could not be reached or its answer could not be read. |
+| `RequestTooLarge` | `query` | The request exceeds 64 KiB, so it was not sent. |
+| `AlreadyRunning` | `start` | An owner is already running. |
+| `MissingExecutable` | `start`, `autostartEnable` | `sentinel-background.exe` is not beside the helper. |
+| `LaunchFailed` | `start` | Windows did not run `sentinel-background.exe`. |
+| `OwnerEnded` | `start` | The new owner ended before it answered; `message` is its reason. |
+| `NotAnswering` | `start` | The new owner has not answered after 10 seconds. It is left alone and may still start. |
+| `AutostartFailed` | `autostart...` | The entry could not be read or changed, for the reason in `message`. |
+| `StopNotAllowed` | any | The request asked to stop the owner. The owner was not asked. |
+| `InvalidRequest` | any | The line is not a request: not a JSON object, nested over 64 deep, or without a usable `id`, `command`, or `method`. `id` is `null` when the request has no usable one. |
+| `UnknownCommand` | any | The helper has no such `command`. |
+| `InternalError` | any | Something else went wrong in the helper. |
+
+No error ends the helper. It exits when its stdin closes, and the owner keeps running. It does not wait for
+requests in flight, so one without a reply may or may not have been carried out. It first writes the replies that
+are ready, which the app has one second to read: the helper exits with 0 when all were written in full, and with 1
+when they were not, so only then can the last line be cut short. If the helper itself crashes, it exits with
+another code and shows no dialog. It is a console program, so start it with no window (`windowsHide` in Node).
 
 ## MCP adapter
 

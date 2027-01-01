@@ -1,19 +1,17 @@
 #include "sentinel/mcp/server.h"
 #include "sentinel/monitoring/history.h"
 #include "monitoring/runtime_inputs.h"
-#include "current_user_sid.h"
+#include "test_support.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <windows.h>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <filesystem>
 #include <format>
-#include <fstream>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -118,43 +116,6 @@ private:
     std::function<void()> beforeStatus_;
     sentinel::monitoring::Monitor monitor_;
     sentinel::monitoring::MonitoringOwner owner_;
-};
-
-/** A hand-written owner endpoint on `channel` that answers one request with a fixed response. */
-class ScriptedOwner {
-public:
-    ScriptedOwner(const std::wstring& channel, std::string response)
-        : name_(L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel),
-          pipe_(CreateNamedPipeW(name_.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-              PIPE_TYPE_BYTE | PIPE_WAIT, 1, 0, 0, 0, nullptr)),
-          server_([this, response = std::move(response)] { serve(response); }) {}
-    ~ScriptedOwner() {
-        // Release a server still waiting because the client never connected.
-        const HANDLE unblock = CreateFileW(name_.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (unblock != INVALID_HANDLE_VALUE) CloseHandle(unblock);
-        server_.join();
-        CloseHandle(pipe_);
-    }
-    ScriptedOwner(const ScriptedOwner&) = delete;
-    ScriptedOwner& operator=(const ScriptedOwner&) = delete;
-private:
-    void serve(const std::string& response) {
-        if (!ConnectNamedPipe(pipe_, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) return;
-        std::uint32_t size{};
-        DWORD transferred{};
-        if (!ReadFile(pipe_, &size, sizeof(size), &transferred, nullptr)) return;
-        std::string request(size, '\0');
-        if (!ReadFile(pipe_, request.data(), size, &transferred, nullptr)) return;
-        size = static_cast<std::uint32_t>(response.size());
-        WriteFile(pipe_, &size, sizeof(size), &transferred, nullptr);
-        WriteFile(pipe_, response.data(), size, &transferred, nullptr);
-        std::byte acknowledgement{};
-        static_cast<void>(ReadFile(pipe_, &acknowledgement, 1, &transferred, nullptr));
-        DisconnectNamedPipe(pipe_);
-    }
-    std::wstring name_;
-    HANDLE pipe_;
-    std::thread server_;
 };
 
 /** Holds an owner's `status` answers until released, and reports when one is being held. */
@@ -1235,94 +1196,36 @@ TEST_F(McpServerTest, RequestReusingTheIdOfACallInFlightIsRefusedAndTheCancelOfT
     EXPECT_EQ(linesForSeven, 1);
 }
 
-/** The directory of this test binary, where the build writes every executable. */
-[[nodiscard]] std::filesystem::path executableDirectory() {
-    std::wstring path(32768, L'\0');
-    path.resize(GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size())));
-    return std::filesystem::path(path).parent_path();
-}
-
 /** `sentinel_test_mcp.exe`, the production entry point, run over real stdio pipes against `channel`. */
 class AdapterProcess {
 public:
     explicit AdapterProcess(const std::wstring& channel) {
-        SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
-        HANDLE childInput{};
-        HANDLE childOutput{};
-        if (!CreatePipe(&childInput, &input_, &inheritable, 0) || !CreatePipe(&output_, &childOutput, &inheritable, 0)) {
-            throw std::runtime_error("Cannot create adapter pipes");
-        }
-        // Only the child's ends are inherited.
-        SetHandleInformation(input_, HANDLE_FLAG_INHERIT, 0);
-        SetHandleInformation(output_, HANDLE_FLAG_INHERIT, 0);
-        const HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_WRITE, &inheritable, OPEN_EXISTING, 0, nullptr);
-        STARTUPINFOW startup{};
-        startup.cb = sizeof(startup);
-        startup.dwFlags = STARTF_USESTDHANDLES;
-        startup.hStdInput = childInput;
-        startup.hStdOutput = childOutput;
-        startup.hStdError = nul;
-        std::wstring command = L"\"" + (executableDirectory() / "sentinel_test_mcp.exe").wstring() + L"\"";
         SetEnvironmentVariableW(L"SENTINEL_TEST_CHANNEL", channel.c_str());
-        const BOOL started = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-            nullptr, nullptr, &startup, &process_);
+        process_.emplace(executableDirectory() / "sentinel_test_mcp.exe");
         SetEnvironmentVariableW(L"SENTINEL_TEST_CHANNEL", nullptr);
-        CloseHandle(childInput);
-        CloseHandle(childOutput);
-        CloseHandle(nul);
-        if (!started) throw std::runtime_error("Cannot start the adapter");
-        CloseHandle(process_.hThread);
-        reader_ = std::thread([this] { readOutput(); });
+        reader_ = std::thread([this] { process_->readLines([this](const std::string& line) { output.write(line); }); });
     }
     ~AdapterProcess() {
-        closeInput();
-        if (WaitForSingleObject(process_.hProcess, 2000) != WAIT_OBJECT_0) TerminateProcess(process_.hProcess, 99);
+        process_->end();
         reader_.join();
-        CloseHandle(output_);
-        CloseHandle(process_.hProcess);
     }
     AdapterProcess(const AdapterProcess&) = delete;
     AdapterProcess& operator=(const AdapterProcess&) = delete;
 
-    void send(const json& message) {
-        const std::string line = message.dump() + "\n";
-        DWORD transferred{};
-        ASSERT_TRUE(WriteFile(input_, line.data(), static_cast<DWORD>(line.size()), &transferred, nullptr));
-    }
+    void send(const json& message) const { process_->sendLine(message.dump()); }
     /** Close the adapter's stdin, as an MCP client does when it disconnects. */
-    void closeInput() {
-        if (input_ != nullptr) CloseHandle(std::exchange(input_, nullptr));
-    }
+    void closeInput() { process_->closeInput(); }
     /** How long the adapter takes to exit, up to `limit`; nothing if it is still running. */
     [[nodiscard]] std::optional<std::chrono::milliseconds> timeToExit(std::chrono::milliseconds limit) const {
-        const auto start = std::chrono::steady_clock::now();
-        if (WaitForSingleObject(process_.hProcess, static_cast<DWORD>(limit.count())) != WAIT_OBJECT_0) return std::nullopt;
-        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+        return process_->timeToExit(limit);
     }
-    [[nodiscard]] DWORD exitCode() const {
-        DWORD code{};
-        GetExitCodeProcess(process_.hProcess, &code);
-        return code;
-    }
+    /** The adapter's exit code, once it has exited. */
+    [[nodiscard]] std::optional<DWORD> exitCode() const { return process_->exitCode(0ms); }
     /** Everything the adapter wrote to stdout, line by line. */
     WrittenLines output;
 
 private:
-    void readOutput() {
-        std::string pending;
-        std::array<char, 4096> buffer{};
-        DWORD transferred{};
-        while (ReadFile(output_, buffer.data(), static_cast<DWORD>(buffer.size()), &transferred, nullptr) && transferred > 0) {
-            pending.append(buffer.data(), transferred);
-            for (std::size_t end; (end = pending.find('\n')) != std::string::npos; pending.erase(0, end + 1)) {
-                output.write(pending.substr(0, end));
-            }
-        }
-        if (!pending.empty()) output.write(pending);
-    }
-    HANDLE input_{};
-    HANDLE output_{};
-    PROCESS_INFORMATION process_{};
+    std::optional<StdioProcess> process_;
     std::thread reader_;
 };
 
@@ -1400,18 +1303,7 @@ TEST_F(McpExecutableTest, SpawnedAdapterExitsWithin300MillisecondsOfStdinClosing
 }
 
 TEST(McpExecutableLinkTest, AdapterExecutableLinksNoSqliteOrCollectorCode) {
-    const auto contains = [](const std::filesystem::path& path, const std::string& text) {
-        std::ifstream file(path, std::ios::binary);
-        const std::string bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
-        EXPECT_FALSE(bytes.empty()) << path;
-        return bytes.find(text) != std::string::npos;
-    };
-    // SQLite's file header and one of its error messages, and the process collector's system call:
-    // only engine code has them.
-    for (const char* marker : {"SQLite format 3", "database disk image is malformed", "NtQuerySystemInformation"}) {
-        EXPECT_TRUE(contains(executableDirectory() / "sentinel.exe", marker)) << marker << " marks engine code";
-        EXPECT_FALSE(contains(executableDirectory() / "sentinel-mcp.exe", marker)) << marker;
-    }
+    expectNoEngineCode("sentinel-mcp.exe");
 }
 
 }  // namespace

@@ -15,7 +15,7 @@
 
 #include <windows.h>
 
-namespace sentinel::cli {
+namespace sentinel::launch {
 namespace {
 
 // How long a new owner may take to answer before the command reports a failure.
@@ -102,11 +102,11 @@ public:
         if (error == ERROR_ACCESS_DENIED) {
             error = create(0);
             // It is then in the same job as this process.
-            if (isJobEndedOnClose()) lifetime_ = OwnerLifetime::MayEndWithTerminal;
+            if (isJobEndedOnClose()) lifetime_ = OwnerLifetime::MayEndWithCaller;
         }
         if (error != ERROR_SUCCESS) {
             if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
-                throw std::runtime_error(MISSING_BACKGROUND_EXECUTABLE);
+                throw MissingBackgroundExecutableError();
             }
             throw windowsError("Cannot start sentinel-background.exe", error);
         }
@@ -119,8 +119,11 @@ public:
     [[nodiscard]] bool waitForExit(DWORD milliseconds) const {
         return WaitForSingleObject(process_.get(), milliseconds) == WAIT_OBJECT_0;
     }
-    /** Why it failed, once it has exited: what it printed, or else its exit code. */
-    [[nodiscard]] std::string readFailure() const {
+    /** Throw why it failed, once it has exited: what it printed, or else its exit code. */
+    [[noreturn]] void throwFailure() const {
+        DWORD code{};
+        GetExitCodeProcess(process_.get(), &code);
+        if (code == OWNER_ALREADY_RUNNING_EXIT_CODE) throw monitoring::OwnerAlreadyRunningError();
         std::string text;
         std::array<char, 512> chunk;
         DWORD size{};
@@ -128,10 +131,8 @@ public:
             text.append(chunk.data(), size);
         }
         text.erase(text.find_last_not_of("\r\n") + 1);
-        if (!text.empty()) return text;
-        DWORD code{};
-        GetExitCodeProcess(process_.get(), &code);
-        return "The background monitoring owner ended while starting, with exit code " + std::to_string(code);
+        throw OwnerEndedError(!text.empty() ? text :
+            "The background monitoring owner ended while starting, with exit code " + std::to_string(code));
     }
 private:
     Handle failure_;
@@ -171,16 +172,16 @@ std::filesystem::path backgroundExecutable() {
 
 OwnerLifetime startBackgroundOwner(std::uint64_t maxDatabaseSizeMiB, const std::wstring& channel) {
     const monitoring::MonitoringClient client(channel);
-    const BackgroundProcess owner = launch(std::wstring(LAUNCHED_BY_CLI) + L" --max-db-size-mib " +
+    const BackgroundProcess owner = launch(std::wstring(LAUNCHED_BY_CALLER) + L" --max-db-size-mib " +
         std::to_wstring(maxDatabaseSizeMiB), client);
     const auto deadline = std::chrono::steady_clock::now() + ANSWER_WAIT;
     while (std::chrono::steady_clock::now() < deadline) {
         // Another owner may be the one answering, while the new one is about to be refused.
         if (client.isOwnerAnswering(owner.getId())) return owner.getLifetime();
-        if (owner.waitForExit(POLL_MILLISECONDS)) throw std::runtime_error(owner.readFailure());
+        if (owner.waitForExit(POLL_MILLISECONDS)) owner.throwFailure();
     }
-    throw std::runtime_error("The background monitoring owner has not answered after " +
+    throw OwnerNotAnsweringError("The background monitoring owner has not answered after " +
         std::to_string(ANSWER_WAIT.count()) + " seconds; it may still start, so check `sentinel status`");
 }
 
-}  // namespace sentinel::cli
+}  // namespace sentinel::launch

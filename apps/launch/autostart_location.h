@@ -2,7 +2,7 @@
 
 #include <string>
 
-namespace sentinel::cli {
+namespace sentinel::launch {
 
 /**
  * The key under HKEY_CURRENT_USER that holds the user's `Run` key and Startup apps switches: Windows's
@@ -10,4 +10,4 @@ namespace sentinel::cli {
  */
 [[nodiscard]] std::wstring autostartRegistryKey();
 
-}  // namespace sentinel::cli
+}  // namespace sentinel::launch

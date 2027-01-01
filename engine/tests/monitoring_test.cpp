@@ -1,7 +1,7 @@
 #include "sentinel/monitoring/client.h"
 #include "sentinel/monitoring/history.h"
 #include "monitoring/runtime_inputs.h"
-#include "current_user_sid.h"
+#include "test_support.h"
 #include "sentinel/text_encoding.h"
 
 #include <gtest/gtest.h>
@@ -76,16 +76,6 @@ private:
     PROCESS_INFORMATION process_{};
 };
 
-[[nodiscard]] std::filesystem::path executableDirectory() {
-    std::wstring path(32768, L'\0');
-    path.resize(GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size())));
-    return std::filesystem::path(path).parent_path();
-}
-
-[[nodiscard]] std::wstring quote(const std::filesystem::path& path) {
-    return L"\"" + path.wstring() + L"\"";
-}
-
 /** Point every `sentinel_test_cli` started while this lives at one shared data directory. */
 class SharedCliDataDirectory {
 public:
@@ -111,56 +101,6 @@ public:
 [[nodiscard]] DWORD runCli(const std::wstring& arguments) {
     return ChildProcess(quote(executableDirectory() / "sentinel_test_cli.exe") + L" " + arguments).wait();
 }
-
-[[nodiscard]] std::string fileContents(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-}
-
-/** The endpoint of the owner on `channel`, which these tests also reach without the shared client. */
-[[nodiscard]] std::wstring pipeName(const std::wstring& channel) {
-    return L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel;
-}
-
-/** A hand-written owner endpoint that answers one request with a fixed response. */
-class ScriptedOwner {
-public:
-    ScriptedOwner(const std::wstring& channel, std::string response)
-        : name_(pipeName(channel)),
-          pipe_(CreateNamedPipeW(name_.c_str(),
-              PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 0, 0, 0, nullptr)),
-          server_([this, response = std::move(response)] { serve(response); }) {}
-    ~ScriptedOwner() {
-        // Release a server still waiting because the client never connected.
-        const HANDLE unblock = CreateFileW(name_.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (unblock != INVALID_HANDLE_VALUE) CloseHandle(unblock);
-        server_.join();
-        CloseHandle(pipe_);
-    }
-    ScriptedOwner(const ScriptedOwner&) = delete;
-    ScriptedOwner& operator=(const ScriptedOwner&) = delete;
-    /** The request as the client sent it; valid after the client has its response. */
-    [[nodiscard]] const std::string& request() const { return request_; }
-private:
-    void serve(const std::string& response) {
-        if (!ConnectNamedPipe(pipe_, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) return;
-        std::uint32_t size{};
-        DWORD transferred{};
-        if (!ReadFile(pipe_, &size, sizeof(size), &transferred, nullptr)) return;
-        request_.resize(size);
-        if (!ReadFile(pipe_, request_.data(), size, &transferred, nullptr)) return;
-        size = static_cast<std::uint32_t>(response.size());
-        WriteFile(pipe_, &size, sizeof(size), &transferred, nullptr);
-        WriteFile(pipe_, response.data(), size, &transferred, nullptr);
-        std::byte acknowledgement{};
-        static_cast<void>(ReadFile(pipe_, &acknowledgement, 1, &transferred, nullptr));
-        DisconnectNamedPipe(pipe_);
-    }
-    std::wstring name_;
-    HANDLE pipe_;
-    std::string request_;
-    std::thread server_;
-};
 
 /** Persist through the production engine; only collection is replaced with a controlled pass. */
 struct ControlledCollection final : detail::MonitoringEngine {
@@ -1381,7 +1321,7 @@ TEST_F(MonitoringTest, ProductionCliQueryAndStatusPrintTheVersionTwoStatus) {
         ChildProcess command(L"cmd.exe /d /c \"" + quote(executableDirectory() / "sentinel_test_cli.exe") + L" " +
             arguments + L" > " + quote(output) + L"\"");
         const DWORD code = command.wait();
-        return std::pair{code, fileContents(output)};
+        return std::pair{code, readFile(output)};
     };
     const auto [unreachableCode, unreachable] = cli(L"query status", "unreachable.json");
     EXPECT_EQ(unreachableCode, 1u);
@@ -1441,7 +1381,7 @@ TEST_F(MonitoringTest, ProductionCliArchiveWorksWithNoOwnerAndLeavesTheDatabaseU
                 .memoryUsedBytes = 73, .memoryAvailableBytes = 27, .utcTimestamp = utc}, std::nullopt, {});
         }
     }
-    const std::string before = fileContents(database);
+    const std::string before = readFile(database);
     const SharedCliDataDirectory shared(directory);
 
     ASSERT_EQ(runCli(L"archive create incident --name Incident"), 0u);
@@ -1453,7 +1393,7 @@ TEST_F(MonitoringTest, ProductionCliArchiveWorksWithNoOwnerAndLeavesTheDatabaseU
     int count = 0;
     while (std::getline(samples, line)) ++count;
     EXPECT_EQ(count, 2);
-    EXPECT_EQ(fileContents(database), before);
+    EXPECT_EQ(readFile(database), before);
 }
 
 TEST_F(MonitoringTest, ProductionCliArchiveAddWhileOwnerSavesKeepsOwnerOperating) {
@@ -1876,7 +1816,7 @@ TEST_F(MonitoringTest, AnomaliesQueryOnALockedDatabaseTimesOutWithinItsLimitNotT
     if (WaitForSingleObject(process.hProcess, 20'000) == WAIT_OBJECT_0) GetExitCodeProcess(process.hProcess, &code);
     else TerminateProcess(process.hProcess, 99);
     CloseHandle(process.hProcess);
-    return {code, fileContents(output)};
+    return {code, readFile(output)};
 }
 
 /** Quote JSON as one command-line argument, as the C runtime splits it. */
@@ -4095,29 +4035,6 @@ TEST_F(CliStopTest, SeveralStopsAtOnceAllSucceedOnceTheOwnerHasExited) {
     }
 }
 
-/** Where a test can hold the owners it starts: before their endpoint exists, or once they have closed. */
-constexpr const wchar_t* START_GATE = L"SENTINEL_TEST_START_GATE";
-constexpr const wchar_t* EXIT_GATE = L"SENTINEL_TEST_EXIT_GATE";
-
-/** Owners started while this lives wait at the gate that `variable` names until it opens. */
-class Gate {
-public:
-    Gate(const wchar_t* variable, const std::wstring& channel) : variable_(variable) {
-        const std::wstring name = L"Local\\" + std::wstring(variable) + L"-" + channel;
-        event_ = CreateEventW(nullptr, TRUE, FALSE, name.c_str());
-        SetEnvironmentVariableW(variable_, name.c_str());
-    }
-    ~Gate() { open(); stopApplying(); CloseHandle(event_); }
-    Gate(const Gate&) = delete;
-    Gate& operator=(const Gate&) = delete;
-    void open() const { SetEvent(event_); }
-    /** Leave processes started from now on, such as `sentinel stop`, to run freely. */
-    void stopApplying() const { SetEnvironmentVariableW(variable_, nullptr); }
-private:
-    const wchar_t* variable_;
-    HANDLE event_{};
-};
-
 TEST_F(CliStopTest, StopWaitsForAnOwnerThatNoLongerAnswersButHasNotExited) {
     const Gate gate(EXIT_GATE, channel);
     const auto owner = startOwner();
@@ -4254,34 +4171,6 @@ private:
     HANDLE process_{};
 };
 
-/** A job such as some terminals and editors keep what they start in. */
-class Job {
-public:
-    explicit Job(DWORD limitFlags) : handle_(CreateJobObjectW(nullptr, nullptr)) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-        limits.BasicLimitInformation.LimitFlags = limitFlags;
-        if (!SetInformationJobObject(handle_, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
-            close();
-            throw std::runtime_error("Cannot create a job");
-        }
-    }
-    ~Job() { close(); }
-    Job(const Job&) = delete;
-    Job& operator=(const Job&) = delete;
-    void add(DWORD processId) const {
-        const HANDLE process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, processId);
-        const BOOL isAdded = AssignProcessToJobObject(handle_, process);
-        if (process != nullptr) CloseHandle(process);
-        if (!isAdded) throw std::runtime_error("Cannot put a process in the job");
-    }
-    /** Close its only handle, as when the terminal that holds it ends. */
-    void close() {
-        if (handle_ != nullptr) CloseHandle(std::exchange(handle_, nullptr));
-    }
-private:
-    HANDLE handle_;
-};
-
 /**
  * The production CLI and background entry points, installed side by side in a folder of this test's
  * own as `sentinel.exe` and `sentinel-background.exe`, on its own channel and data directory.
@@ -4344,7 +4233,7 @@ protected:
         const ChildProcess terminal(L"cmd.exe /d /c \"" + quote(installation / "sentinel.exe") +
             L" start --background >" + quote(output) + L" 2>&1\"", false, [&job](DWORD id) { job.add(id); });
         const DWORD code = terminal.wait();
-        return {code, fileContents(output)};
+        return {code, readFile(output)};
     }
 };
 

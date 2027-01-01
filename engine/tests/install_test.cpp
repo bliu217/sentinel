@@ -1,6 +1,6 @@
 #include "sentinel/monitoring/client.h"
 #include "sentinel/text_encoding.h"
-#include "current_user_sid.h"
+#include "test_support.h"
 
 #include <gtest/gtest.h>
 #include <windows.h>
@@ -26,12 +26,8 @@ using namespace sentinel::monitoring;
 
 namespace {
 
-constexpr std::array EXECUTABLES{L"sentinel.exe", L"sentinel-background.exe", L"sentinel-mcp.exe"};
-
-struct HandleCloser {
-    void operator()(HANDLE handle) const noexcept { CloseHandle(handle); }
-};
-using Handle = std::unique_ptr<void, HandleCloser>;
+constexpr std::array EXECUTABLES{
+    L"sentinel.exe", L"sentinel-background.exe", L"sentinel-desktop-helper.exe", L"sentinel-mcp.exe"};
 
 struct LocalFreer {
     void operator()(void* memory) const noexcept { LocalFree(memory); }
@@ -39,8 +35,6 @@ struct LocalFreer {
 
 const std::filesystem::path BUILD_DIRECTORY(SENTINEL_BUILD_DIRECTORY);
 const std::filesystem::path TEST_CLI = BUILD_DIRECTORY / "sentinel_test_cli.exe";
-
-[[nodiscard]] std::wstring quote(const std::filesystem::path& path) { return L"\"" + path.wstring() + L"\""; }
 
 /** Set an environment variable for the processes a test starts, restoring it afterwards. */
 class EnvironmentVariable {
@@ -63,12 +57,6 @@ struct Result {
     DWORD code{};
     std::string printed;
 };
-
-[[nodiscard]] std::string readFile(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) throw std::runtime_error("Cannot read " + path.string());
-    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-}
 
 void writeFile(const std::filesystem::path& path, const std::string& contents) {
     std::filesystem::create_directories(path.parent_path());
@@ -256,17 +244,17 @@ protected:
         }
         return found;
     }
-    /** Whether `target` holds the three executables of this build and nothing else. */
+    /** Whether `target` holds the executables of this build and nothing else. */
     static void expectOnlyThisBuildIn(const std::filesystem::path& target) {
-        EXPECT_EQ(listTree(target),
-            (std::vector<std::wstring>{L"sentinel-background.exe", L"sentinel-mcp.exe", L"sentinel.exe"}));
+        EXPECT_EQ(listTree(target), (std::vector<std::wstring>{L"sentinel-background.exe",
+            L"sentinel-desktop-helper.exe", L"sentinel-mcp.exe", L"sentinel.exe"}));
         for (const wchar_t* name : EXECUTABLES) {
             EXPECT_TRUE(readFile(target / name) == readFile(BUILD_DIRECTORY / name)) << std::filesystem::path(name);
         }
     }
 };
 
-TEST_F(InstallTest, InstallsTheThreeExecutablesAndNothingElseIntoTheGivenPrefix) {
+TEST_F(InstallTest, InstallsTheFourExecutablesAndNothingElseIntoTheGivenPrefix) {
     const Result result = install(prefix);
 
     ASSERT_EQ(result.code, 0u) << result.printed;
@@ -375,7 +363,7 @@ TEST_F(InstallTest, WhenItCannotTellWhetherAnOwnerIsRunningItChangesNothingAndSa
     ASSERT_TRUE(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P", SDDL_REVISION_1, &converted, nullptr));
     const std::unique_ptr<void, LocalFreer> refuseEveryone(converted);
     SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), refuseEveryone.get(), FALSE};
-    const Handle endpoint(CreateNamedPipeW((L"\\\\.\\pipe\\Sentinel-" + currentUserSid() + L"-" + channel).c_str(),
+    const Handle endpoint(CreateNamedPipeW(pipeName(channel).c_str(),
         PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 0, 0, 0, &attributes));
     ASSERT_NE(endpoint.get(), INVALID_HANDLE_VALUE);
 
