@@ -444,6 +444,20 @@ TEST_F(DesktopHelperTest, StartSaysWhenTheOwnerMayEndWithWhatStartedTheHelper) {
     EXPECT_EQ(helper->ask({{"command", "start"}}).at("result"), json({{"mayEndWithCaller", true}}));
 }
 
+TEST_F(DesktopHelperTest, OwnerLeavesAndOutlivesAJobThatEndsTheHelper) {
+    Job job(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK);
+    restartHelper(&job);
+    EXPECT_EQ(helper->ask({{"command", "start"}}).at("result"), json({{"mayEndWithCaller", false}}));
+    const std::string ownerId = MonitoringClient(channel).read().ownerId;
+
+    job.close();
+
+    // Its input is still open, so only the job can have ended it.
+    EXPECT_TRUE(helper->exitCode(2s));
+    std::this_thread::sleep_for(500ms);
+    EXPECT_EQ(MonitoringClient(channel).read().ownerId, ownerId);
+}
+
 TEST_F(DesktopHelperTest, AutostartIsReadEnabledAndDisabledWithoutStartingAnOwner) {
     const auto ask = [&](const char* command) { return helper->ask({{"command", command}}); };
     const json off{{"entry", nullptr}};
