@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sentinel/monitoring/client.h"
+#include "sentinel/monitoring/monitor.h"
 
 #include <filesystem>
 #include <functional>
@@ -23,6 +24,10 @@ namespace detail { struct HistoryInputs; }
  * - `anomalies {from, to, types?, groups?, cursor?, limit?}`: anomalies that occurred in the UTC
  *   millisecond range `[from, to)`, with their captured process groups, in pages of `limit`,
  *   from 1 to 200 and 200 when absent.
+ * - `episodes {from, to, types?, cursor?, limit?}`: whole anomaly episodes that overlap `[from, to)`, in
+ *   pages as for `anomalies`, each with its start, null when no longer saved, its end, null when still in
+ *   progress or not observed, which `endState` tells apart, the highest percentage of its saved ticks, null
+ *   without any, and the process groups captured at either end. A sampling delay is a single moment.
  * - `systemSeries {from, to, bucket}`: system CPU and memory minimum, average, and maximum per
  *   bucket of `bucket` milliseconds over `[from, to)`, at most 1,000 buckets, each with its tick
  *   count and the ticks one per `sampleInterval` would have given. A bucket without ticks has
@@ -53,11 +58,15 @@ namespace detail { struct HistoryInputs; }
  */
 class HistoryQueries {
 public:
-    /** `sampleInterval` is the owner's time between sampling passes, which sets each bucket's expected ticks. */
+    /**
+     * `sampleInterval` is the owner's time between sampling passes, which sets each bucket's expected ticks.
+     * `readEpisodesInProgress` is the monitor's `episodesInProgress`; without it, `episodes` finds none in progress.
+     */
     HistoryQueries(std::filesystem::path database, std::function<MonitoringState()> readState,
-        std::chrono::milliseconds sampleInterval);
+        std::chrono::milliseconds sampleInterval, std::function<EpisodesInProgress()> readEpisodesInProgress = {});
     HistoryQueries(std::filesystem::path database, std::function<MonitoringState()> readState,
-        std::chrono::milliseconds sampleInterval, detail::HistoryInputs inputs);
+        std::chrono::milliseconds sampleInterval, detail::HistoryInputs inputs,
+        std::function<EpisodesInProgress()> readEpisodesInProgress = {});
     ~HistoryQueries();
     HistoryQueries(const HistoryQueries&) = delete;
     HistoryQueries& operator=(const HistoryQueries&) = delete;

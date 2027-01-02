@@ -106,6 +106,68 @@ struct AnomalyQuery {
     std::int64_t limit{};
 };
 
+/** How an anomaly episode ended, as far as history can tell. */
+enum class EpisodeEnd {
+    /** Its Stopped event was saved. */
+    Observed,
+    /** It has not ended: the running owner still sees it. */
+    InProgress,
+    /** Its monitoring generation ended first, so nobody saw when it stopped. */
+    NotObserved,
+};
+
+/** The highest percentage measured in an episode, and when: the earliest time if more than one had it. */
+struct EpisodePeak {
+    double percent{};
+    std::int64_t utcMilliseconds{};
+};
+
+/** One whole anomaly episode, or one sampling delay, which is a single moment: its `started` alone. */
+struct StoredEpisode {
+    detection::EventType type{};
+    /** Its Started event, or Occurred for a sampling delay; absent when that is no longer saved. */
+    std::optional<StoredAnomaly> started;
+    /** Its Stopped event; present exactly when an episode's `end` is Observed. */
+    std::optional<StoredAnomaly> stopped;
+    EpisodeEnd end{};
+    /** The last saved tick on which it is known to have held, when its end is not Observed; absent when that is unknown. */
+    std::optional<std::int64_t> lastHeldUtcMilliseconds;
+    /** Over those of its ticks that are still saved with a system sample; absent without any. */
+    std::optional<EpisodePeak> peak;
+    /** Its place in the order of pages. */
+    PageCursor position;
+};
+
+/** An episode that the running owner sees in progress. */
+struct LiveEpisode {
+    detection::EventType type{};
+    std::int64_t startedUtcMilliseconds{};
+};
+
+struct LiveEpisodes {
+    /** Those whose Started event was saved. */
+    std::vector<LiveEpisode> saved;
+    /** Those whose Started event is being saved: it may be in the database already. */
+    std::vector<LiveEpisode> beingSaved;
+};
+
+/** Whole episodes that overlap `[from, to)`, and sampling delays that occurred in it. */
+struct EpisodeQuery {
+    std::chrono::system_clock::time_point from;
+    std::chrono::system_clock::time_point to;
+    /** Empty selects every type. */
+    std::vector<detection::EventType> types;
+    /**
+     * Which episodes the owner of the database sees in progress at the moment it is called; without it, none.
+     * Only the owner can tell them from those whose end was not observed.
+     */
+    std::function<LiveEpisodes()> readLive;
+    /** Start after this episode; absent starts at the first one. */
+    std::optional<PageCursor> after;
+    /** The most episodes to read; the caller sets its page size. */
+    std::int64_t limit{};
+};
+
 /**
  * The range `[from, to)` split into buckets that ticks are summarised per. Buckets start at
  * `from` and step by `bucket`; the last one ends at `to`, so it may be shorter. Times are whole
@@ -439,6 +501,11 @@ public:
         std::int64_t limit = 256) const;
     /** One page of anomalies in occurrence order, each with its captured process groups. */
     [[nodiscard]] std::vector<StoredAnomaly> readAnomalies(const AnomalyQuery& query) const;
+    /**
+     * One page of whole episodes in order of their start, with their captured process groups and their peaks,
+     * which are read from the ticks. An episode keeps its place in that order as it goes on and ends.
+     */
+    [[nodiscard]] std::vector<StoredEpisode> readEpisodes(const EpisodeQuery& query) const;
     /** Every bucket of the range in time order, those without ticks included; the caller bounds `bucketCount`. */
     [[nodiscard]] std::vector<SystemBucket> readSystemSeries(const BucketedRangeQuery& query) const;
     /**

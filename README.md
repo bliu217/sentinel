@@ -300,7 +300,7 @@ recent diagnostics, the latest saved sampling pass (or `snapshot: null` during
 startup), and `episodesInProgress`: each anomaly episode whose start has been saved
 and whose stop has not, with its type, start time, and value at start. The list is
 empty after recovery begins a new monitoring generation, because an episode never
-spans two generations. System and process sources are optional independently;
+spans two generations, and while the owner is `Failed`. System and process sources are optional independently;
 older process values are never substituted. Owner identity, monitoring generation,
 sequence, and UTC timestamps distinguish repeated snapshots, stale evidence,
 recovery, and whole-owner restarts. Monotonic collector timestamps stay within the
@@ -390,6 +390,45 @@ collection failed on that pass, otherwise `sampledUtcMs` and the captured `group
 in the same shape as status, always under canonical names. `nextCursor` is `null`
 on the last page; following it returns every anomaly in the range exactly once,
 whatever `limit` each page asks for.
+
+`episodes` lists whole anomaly episodes, and sampling delays, in pages of up to 200. Use it instead of
+pairing `Started` and `Stopped` events from `anomalies`:
+
+| Parameter | Meaning |
+| --- | --- |
+| `from`, `to` | Required. UTC milliseconds since the Unix epoch. An episode is listed when any part of it lies in the half-open range `[from, to)`, and always whole. A sampling delay is listed when it occurred in the range. |
+| `types` | Optional. As for `anomalies`. |
+| `cursor` | Optional. The `nextCursor` of the previous page. |
+| `limit` | Optional. The most episodes in this page, a whole number from 1 to 200; 200 when absent or null. It may change from page to page. |
+
+Unknown or malformed parameters are `InvalidParams`. The result is `{monitoringState, episodes, nextCursor}`.
+Episodes are ordered by start, those whose start is no longer saved first. `nextCursor` is `null` on the last page;
+following it returns every episode exactly once, whatever `limit` each page asks for. An episode of `HighCpu` or
+`HighMemory` has:
+
+- `startUtcMs` and `startState`: `Observed`, or `NotSaved` with a `null` time when the start was deleted as old history.
+- `endUtcMs` and `endState`: `Observed`, or with a `null` time `InProgress` while the owner still sees the episode, or
+  `NotObserved` when its monitoring generation ended first, because the owner recovered, stopped or was ended.
+- `lastHeldUtcMs`: when the end is not `Observed`, the last saved tick on which the episode is known to have held, or `null`
+  when that is unknown. It is not the end. An episode without an observed end is in the ranges up to that tick.
+- `peak`: `{percent, utcMs}`, the highest CPU or memory percentage of its saved ticks and the first tick that had it, or
+  `null` when none of them is saved any more. Never zero for lack of data.
+- `startProcessContext` and `endProcessContext`: the process groups captured with either event, as `processContext` in
+  `anomalies`. `null` when there is no such event or process collection failed.
+
+A `SamplingDelay` is a single moment. It has `occurredUtcMs`, `delayMilliseconds`, the time since the sampling pass
+before it, and `processContext`.
+
+An episode goes on across a suspension, but never into another monitoring generation. A recovery while the machine
+sleeps leaves no gap of its own. So when the end is `NotObserved`, ticks after a suspension count towards `lastHeldUtcMs`
+and `peak` only if three high ones in a row show that the episode went on: a new generation would have started
+another. Without them, the episode may have lasted longer, with a higher peak. Only the running owner knows whether an
+episode is in progress, and it says so here exactly as in `status`.
+
+An episode's ticks are told by the order they were saved in, not by their times, so an episode whose end was observed is
+right also after the system clock was set back. `endUtcMs` and `lastHeldUtcMs` can then be earlier than `startUtcMs`, and a
+range that covers only the part of the episode past its `endUtcMs` does not include it. When the end is `NotObserved`, a
+recovery after the clock was set back may have left no gap, and then the episode can take in ticks of the next generation.
 
 `systemSeries` summarises system CPU and memory over a time range in buckets:
 

@@ -1,10 +1,12 @@
 #include "sentinel/storage/sqlite_store.h"
 
+#include "storage/anomaly_episodes.h"
 #include "storage/format_version.h"
 #include "storage/history_summary.h"
 #include "storage/history_totals.h"
 #include "storage/tick_block.h"
 #include "storage/tick_block_unpacker.h"
+#include "storage/utc_milliseconds.h"
 #include "sentinel/telemetry/process_aggregator.h"
 #include "sentinel/text_encoding.h"
 
@@ -113,14 +115,6 @@ void execute(sqlite3* db, const char* sql) {
         sqlite3_free(message);
         throw SqliteError(db, "execute SQL");
     }
-}
-
-[[nodiscard]] std::int64_t millis(Clock::time_point time) {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(time.time_since_epoch()).count();
-}
-
-[[nodiscard]] Clock::time_point fromMillis(std::int64_t value) {
-    return Clock::time_point{std::chrono::milliseconds(value)};
 }
 
 [[nodiscard]] std::int64_t scalar(sqlite3* db, const char* sql) {
@@ -962,16 +956,17 @@ bool isTickSaved(sqlite3* db, const std::string& identity, Clock::time_point tic
 /** Comes after every tick. */
 constexpr TickPosition END_OF_HISTORY{INT64_MAX, INT64_MAX};
 
+[[nodiscard]] telemetry::SystemSample unpackSystemSample(const PackedSystemSample& sample) {
+    return {.cpuUsagePercent = sample.cpuPercent,
+        .memoryUsedBytes = static_cast<std::uint64_t>(sample.memoryUsedBytes),
+        .memoryAvailableBytes = static_cast<std::uint64_t>(sample.memoryAvailableBytes),
+        .utcTimestamp = fromMillis(sample.utcMilliseconds)};
+}
+
 /** Take `tick` out of its block, whose group names are `names`. Its anomalies are not in the block. */
 [[nodiscard]] StoredTick unpackTick(const PackedTick& tick, const std::vector<std::string>& names) {
     StoredTick output{.id = tick.id, .utcMilliseconds = tick.utcMilliseconds};
-    if (tick.system) {
-        output.system = telemetry::SystemSample{
-            .cpuUsagePercent = tick.system->cpuPercent,
-            .memoryUsedBytes = static_cast<std::uint64_t>(tick.system->memoryUsedBytes),
-            .memoryAvailableBytes = static_cast<std::uint64_t>(tick.system->memoryAvailableBytes),
-            .utcTimestamp = fromMillis(tick.system->utcMilliseconds)};
-    }
+    if (tick.system) output.system = unpackSystemSample(*tick.system);
     if (tick.processUtcMilliseconds) {
         output.processContext.emplace();
         output.processContext->time.utc = fromMillis(*tick.processUtcMilliseconds);
@@ -1060,6 +1055,11 @@ struct PackedTickRange {
     TickBlockExtent extent{};
     /** Whether all of them will be read, rather than some first ones: then blocks are unpacked ahead. */
     bool isReadToEnd{};
+    /**
+     * When not empty, blocks that hold no tick of these spans may be left out. The spans are in order of time,
+     * and apart from each other. Ticks around them, from the same blocks, are still read.
+     */
+    std::vector<TimeSpan> wanted{};
 };
 
 /** Reads packed ticks in order, unpacking each block when its time comes or, to read all, a little before. */
@@ -1075,6 +1075,7 @@ public:
           found_(blocks_.find(firstWanted(range), range.toUtcMilliseconds)),
           unpacker_(range.extent, range.isReadToEnd) {
         const std::size_t foundCount = found_.size();
+        if (!range.wanted.empty()) leaveOutUnwanted();
         if (addSummary) takeSummaries(db, shouldStop, addSummary);
         // First, so that helpers unpack these while this thread checks every header, which takes a while.
         if (range.isReadToEnd) loadAhead(BLOCKS_LOADED_AHEAD);
@@ -1118,6 +1119,13 @@ private:
 
     [[nodiscard]] static std::int64_t firstWanted(const PackedTickRange& range) {
         return std::max(range.fromUtcMilliseconds, range.after.first);
+    }
+    void leaveOutUnwanted() {
+        std::erase_if(found_, [this](const TickBlockEntry& entry) {
+            const std::int64_t first = entry.header.firstUtcMilliseconds;
+            const auto next = std::ranges::upper_bound(range_.wanted, first, {}, &TimeSpan::toUtcMilliseconds);
+            return next == range_.wanted.end() || next->fromUtcMilliseconds >= first + TICK_BLOCK_LENGTH.count();
+        });
     }
     /** Give `addSummary` the summaries of every block that they can stand in for, and leave the other blocks to read. */
     void takeSummaries(sqlite3* db, const std::function<bool()>* shouldStop, const SummarySink& addSummary) {
@@ -1184,6 +1192,19 @@ struct TickColumn {
     enum : int { ID, UTC, SYSTEM_UTC, CPU, MEMORY_USED, MEMORY_AVAILABLE, PROCESS_UTC, REPLAY_IDENTITY };
 };
 
+/** The system sample of a row whose columns are TICK_COLUMNS, or nothing when the tick has none. */
+[[nodiscard]] std::optional<telemetry::SystemSample> readSystemSample(const Statement& ticks) {
+    using Column = TickColumn;
+    const auto systemUtc = ticks.readOptionalInteger(Column::SYSTEM_UTC);
+    if (!systemUtc) return std::nullopt;
+    sqlite3_stmt* const row = ticks.get();
+    return telemetry::SystemSample{
+        .cpuUsagePercent = sqlite3_column_double(row, Column::CPU),
+        .memoryUsedBytes = static_cast<std::uint64_t>(sqlite3_column_int64(row, Column::MEMORY_USED)),
+        .memoryAvailableBytes = static_cast<std::uint64_t>(sqlite3_column_int64(row, Column::MEMORY_AVAILABLE)),
+        .utcTimestamp = fromMillis(*systemUtc)};
+}
+
 /** Reads the rows of ticks that are not packed. Read-only connections may lack tables later versions added. */
 class TickRowReader {
 public:
@@ -1200,13 +1221,7 @@ public:
         StoredTick tick;
         tick.id = sqlite3_column_int64(row, Column::ID);
         tick.utcMilliseconds = sqlite3_column_int64(row, Column::UTC);
-        if (const auto systemUtc = ticks.readOptionalInteger(Column::SYSTEM_UTC)) {
-            tick.system = telemetry::SystemSample{
-                .cpuUsagePercent = sqlite3_column_double(row, Column::CPU),
-                .memoryUsedBytes = static_cast<std::uint64_t>(sqlite3_column_int64(row, Column::MEMORY_USED)),
-                .memoryAvailableBytes = static_cast<std::uint64_t>(sqlite3_column_int64(row, Column::MEMORY_AVAILABLE)),
-                .utcTimestamp = fromMillis(*systemUtc)};
-        }
+        tick.system = readSystemSample(ticks);
         if (const auto processUtc = ticks.readOptionalInteger(Column::PROCESS_UTC)) {
             tick.processContext.emplace();
             tick.processContext->time.utc = fromMillis(*processUtc);
@@ -2367,6 +2382,159 @@ std::vector<RankedProcessGroup> SQLiteReader::readTopProcessGroups(const Process
     return ranked;
 }
 
+namespace {
+
+/** Read a gap whose start, end and cause are three columns from `column` on. */
+[[nodiscard]] MonitoringGap readGap(const Statement& gaps, int column) {
+    sqlite3_stmt* const row = gaps.get();
+    return {fromMillis(sqlite3_column_int64(row, column)), fromMillis(sqlite3_column_int64(row, column + 1)),
+        readGapCause(sqlite3_column_int64(row, column + 2))};
+}
+
+/** Every gap, in order of time; none when the database predates them. */
+[[nodiscard]] std::vector<MonitoringGap> readAllGaps(sqlite3* db) {
+    std::vector<MonitoringGap> output;
+    const auto gaps = prepareIfTableExists(db, "monitoring_gaps",
+        "SELECT start_utc_ms,end_utc_ms,cause FROM monitoring_gaps ORDER BY start_utc_ms,id");
+    while (gaps && gaps->stepRow()) output.push_back(readGap(*gaps, 0));
+    return output;
+}
+
+/** ` WHERE event_type IN (...)` for `types`, or nothing when empty, which selects every type. */
+[[nodiscard]] std::string typeCondition(const std::vector<detection::EventType>& types) {
+    std::string list;
+    for (const detection::EventType type : types) {
+        list += (list.empty() ? "" : ",") + std::to_string(static_cast<int>(type));
+    }
+    return list.empty() ? "" : " WHERE event_type IN (" + list + ")";
+}
+
+/** Give `finder` every event that `query` may need, in the order they were saved, which the clock cannot change. */
+void readEpisodeEvents(sqlite3* db, const EpisodeQuery& query, EpisodeFinder& finder) {
+    Statement events(db, ("SELECT id,event_type,state,value,occurred_utc_ms,observed_utc_ms,tick_id FROM anomalies" +
+        typeCondition(query.types) + " ORDER BY id").c_str());
+    while (events.stepRow()) finder.add({sqlite3_column_int64(events.get(), 6), readAnomalyRow(events)});
+}
+
+/** The highest id that a row of `table` was ever given, deleted or not, or 0 when it never had any. */
+[[nodiscard]] std::int64_t readLastId(sqlite3* db, const std::string& table) {
+    Statement query(db, "SELECT seq FROM sqlite_sequence WHERE name=?1");
+    query.bind(1, table);
+    return query.stepRow() ? sqlite3_column_int64(query.get(), 0) : 0;
+}
+
+/** As `SavedHistory::eventsBeforeDeleted`. Deleting the oldest leaves none, so there seldom are any. */
+[[nodiscard]] std::vector<std::int64_t> findEventsBeforeDeleted(sqlite3* db) {
+    std::vector<std::int64_t> output;
+    Statement saved(db, "SELECT count(*),min(id),max(id) FROM anomalies");
+    if (!saved.stepRow() || sqlite3_column_int64(saved.get(), 0) == 0) return output;
+    const std::int64_t last = sqlite3_column_int64(saved.get(), 2);
+    if (sqlite3_column_int64(saved.get(), 0) != last - sqlite3_column_int64(saved.get(), 1) + 1) {
+        Statement events(db, "SELECT id FROM anomalies a WHERE id<?1 "
+            "AND NOT EXISTS (SELECT 1 FROM anomalies b WHERE b.id=a.id+1) ORDER BY id");
+        events.bind(1, last);
+        while (events.stepRow()) output.push_back(sqlite3_column_int64(events.get(), 0));
+    }
+    if (last < readLastId(db, "anomalies")) output.push_back(last);
+    return output;
+}
+
+[[nodiscard]] SavedHistory readSavedHistory(sqlite3* db) {
+    return {.gaps = readAllGaps(db), .firstTickUtcMilliseconds = findFirstTickTime(db), .lastTickId = readLastId(db, "ticks"),
+        .lastTickUtcMilliseconds = readTime(db, "SELECT utc_ms FROM ticks WHERE id=(SELECT seq FROM sqlite_sequence WHERE name='ticks')"),
+        .eventsBeforeDeleted = findEventsBeforeDeleted(db)};
+}
+
+/** Numbers owners, by the replay identities they gave their ticks: each starts with the owner's id and a colon. */
+class OwnerNumbers {
+public:
+    /** The same number for the same owner, from 1 on, or 0 when `replayIdentity` names none. */
+    [[nodiscard]] int find(std::string_view replayIdentity) {
+        const std::size_t length = replayIdentity.find(':');
+        if (length == std::string_view::npos) return 0;
+        const std::string_view owner = replayIdentity.substr(0, length);
+        const auto known = numbers_.find(owner);
+        return known != numbers_.end() ? known->second
+            : numbers_.emplace(std::string(owner), static_cast<int>(numbers_.size()) + 1).first->second;
+    }
+
+private:
+    std::map<std::string, int, std::less<>> numbers_;
+};
+
+/** Give the ticks saved within `spans`, packed or not, to `use`, as a `TickSource` does. */
+void readTicksWithin(sqlite3* db, const std::function<bool()>* shouldStop, const std::vector<TimeSpan>& spans, bool withOwners,
+    const std::function<void(const EpisodeTick&)>& use) {
+    OwnerNumbers owners;
+    PackedTickReader packedTicks(db, {.fromUtcMilliseconds = spans.front().fromUtcMilliseconds,
+        .toUtcMilliseconds = spans.back().toUtcMilliseconds,
+        .extent = withOwners ? TickBlockExtent::Everything : TickBlockExtent::SystemSamples, .isReadToEnd = true, .wanted = spans}, shouldStop);
+    const auto usePackedBefore = [&](TickPosition position) {
+        while (const auto packed = packedTicks.takeBefore(position)) {
+            const PackedTick& tick = packed->tick;
+            use({tick.id, tick.utcMilliseconds, tick.system ? std::optional(unpackSystemSample(*tick.system)) : std::nullopt,
+                withOwners && tick.replayIdentity ? owners.find(*tick.replayIdentity) : 0});
+        }
+    };
+    const bool hasIdentities = withOwners && hasColumn(db, "ticks", "replay_identity");
+    Statement rows(db, (std::string("SELECT " TICK_COLUMNS ",") + (hasIdentities ? "replay_identity" : "NULL") +
+        " FROM ticks WHERE utc_ms>=?1 AND utc_ms<?2 ORDER BY utc_ms,id").c_str());
+    for (const TimeSpan& span : spans) {
+        rows.bind(1, span.fromUtcMilliseconds);
+        rows.bind(2, span.toUtcMilliseconds);
+        while (rows.stepRow()) {
+            sqlite3_stmt* const row = rows.get();
+            const TickPosition position{sqlite3_column_int64(row, TickColumn::UTC), sqlite3_column_int64(row, TickColumn::ID)};
+            if (!packedTicks.isAtEnd()) usePackedBefore(position);
+            use({position.second, position.first, readSystemSample(rows),
+                hasIdentities ? owners.find(rows.readText(TickColumn::REPLAY_IDENTITY)) : 0});
+        }
+        rows.reset();
+        usePackedBefore({span.toUtcMilliseconds, INT64_MIN});
+    }
+}
+
+}  // namespace
+
+std::vector<StoredEpisode> SQLiteReader::readEpisodes(const EpisodeQuery& query) const {
+    std::vector<StoredEpisode> output;
+    // An empty range overlaps nothing.
+    if (query.from >= query.to) return output;
+    const auto readLive = [&query] { return query.readLive ? query.readLive() : LiveEpisodes{}; };
+    LiveSightings live{.before = readLive()};
+    const ReadSnapshot snapshot(db_);
+    const SavedHistory history = readSavedHistory(db_);
+    EpisodeFinder finder(query, history);
+    readEpisodeEvents(db_, query, finder);
+    live.after = readLive();
+    std::vector<FoundEpisode> found = finder.finish(live);
+    const auto readTicksOf = [&](bool isOverlapUnsure) {
+        std::vector<FoundEpisode*> episodes;
+        for (FoundEpisode& episode : found) {
+            if (episode.isOverlapUnsure == isOverlapUnsure) episodes.push_back(&episode);
+        }
+        readEpisodeTicks(episodes, std::bind_front(readTicksWithin, db_, shouldStop_.get()), history.firstTickUtcMilliseconds);
+    };
+    readTicksOf(true);
+    const TimeSpan range{millis(query.from), millis(query.to)};
+    std::erase_if(found, [&range](const FoundEpisode& episode) { return episode.isOverlapUnsure && !episode.overlaps(range); });
+    if (std::cmp_greater(found.size(), query.limit)) found.erase(found.begin() + static_cast<std::ptrdiff_t>(query.limit), found.end());
+    readTicksOf(false);
+    AnomalyContextReader context(db_);
+    const auto readEvent = [&context](const std::optional<EpisodeEvent>& event) -> std::optional<StoredAnomaly> {
+        if (!event) return std::nullopt;
+        StoredAnomaly stored = event->anomaly;
+        context.read(stored);
+        return stored;
+    };
+    for (const FoundEpisode& episode : found) {
+        const EpisodeBounds& bounds = episode.ticks.bounds();
+        output.push_back({.type = bounds.type, .started = readEvent(bounds.started), .stopped = readEvent(episode.stopped),
+            .end = bounds.end, .lastHeldUtcMilliseconds = episode.findLastHeld(), .peak = episode.ticks.peak(), .position = episode.position});
+    }
+    return output;
+}
+
 std::vector<StoredGap> SQLiteReader::readGaps(const GapQuery& query) const {
     std::vector<StoredGap> output;
     // An empty range overlaps nothing, and a database older than gap tracking has no gaps.
@@ -2381,9 +2549,7 @@ std::vector<StoredGap> SQLiteReader::readGaps(const GapQuery& query) const {
     gaps.bind(":after_id", query.after ? query.after->id : std::int64_t{0});
     gaps.bind(":limit", query.limit);
     while (gaps.stepRow()) {
-        sqlite3_stmt* const row = gaps.get();
-        output.push_back({sqlite3_column_int64(row, 0), MonitoringGap{fromMillis(sqlite3_column_int64(row, 1)),
-            fromMillis(sqlite3_column_int64(row, 2)), readGapCause(sqlite3_column_int64(row, 3))}});
+        output.push_back({sqlite3_column_int64(gaps.get(), 0), readGap(gaps, 1)});
     }
     return output;
 }

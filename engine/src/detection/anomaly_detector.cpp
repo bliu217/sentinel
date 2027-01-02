@@ -2,13 +2,13 @@
 
 #include <chrono>
 #include <cstdint>
+#include <stdexcept>
 
 namespace sentinel::detection {
 namespace {
 
 constexpr double kHighCpuPercent = 90.0;
 constexpr double kHighMemoryPercent = 90.0;
-constexpr std::size_t kConfirmationSamples = 3;
 constexpr auto kSamplingDelayThreshold = std::chrono::milliseconds(1500);
 
 [[nodiscard]] double memoryUsagePercent(const telemetry::SystemSample& sample) noexcept {
@@ -20,14 +20,32 @@ constexpr auto kSamplingDelayThreshold = std::chrono::milliseconds(1500);
     return 100.0 * static_cast<double>(sample.memoryUsedBytes) / totalBytes;
 }
 
+[[noreturn]] void refuseType() { throw std::invalid_argument("Only HighCpu and HighMemory are about a percentage"); }
+
 }  // namespace
+
+double measureUsagePercent(EventType type, const telemetry::SystemSample& sample) {
+    switch (type) {
+    case EventType::HighCpu: return sample.cpuUsagePercent;
+    case EventType::HighMemory: return memoryUsagePercent(sample);
+    default: refuseType();
+    }
+}
+
+bool isHighUsage(EventType type, double percent) {
+    switch (type) {
+    case EventType::HighCpu: return percent >= kHighCpuPercent;
+    case EventType::HighMemory: return percent >= kHighMemoryPercent;
+    default: refuseType();
+    }
+}
 
 std::vector<DetectionEvent> AnomalyDetector::analyze(const telemetry::SystemSample& sample) {
     std::vector<DetectionEvent> events;
 
     updateEpisode(
         EventType::HighCpu,
-        sample.cpuUsagePercent >= kHighCpuPercent,
+        isHighUsage(EventType::HighCpu, sample.cpuUsagePercent),
         sample.cpuUsagePercent,
         sample.timestamp,
         sample.utcTimestamp,
@@ -37,7 +55,7 @@ std::vector<DetectionEvent> AnomalyDetector::analyze(const telemetry::SystemSamp
     const double memoryPercent = memoryUsagePercent(sample);
     updateEpisode(
         EventType::HighMemory,
-        memoryPercent >= kHighMemoryPercent,
+        isHighUsage(EventType::HighMemory, memoryPercent),
         memoryPercent,
         sample.timestamp,
         sample.utcTimestamp,
@@ -82,7 +100,7 @@ void AnomalyDetector::updateEpisode(
     }
 
     ++episode.consecutiveSamples;
-    if (episode.consecutiveSamples < kConfirmationSamples) {
+    if (episode.consecutiveSamples < CONFIRMATION_SAMPLES) {
         return;
     }
 
