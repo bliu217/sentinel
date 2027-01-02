@@ -38,6 +38,11 @@ struct HistorySummary {
     std::vector<SummarizedGroup> groups;
 };
 
+/** What `saved`, of a packed tick, has to add to a group's totals. */
+[[nodiscard]] inline SavedGroupValues valuesOf(const PackedProcessGroup& saved) {
+    return {saved.cpuPercent, saved.workingSetBytes, saved.privateBytes, saved.processCount, saved.measuredProcessCount};
+}
+
 /** Summarize the ticks of `block`, one summary per stretch that has any, in order of time. */
 [[nodiscard]] std::vector<HistorySummary> summarizeHistory(const TickBlock& block);
 

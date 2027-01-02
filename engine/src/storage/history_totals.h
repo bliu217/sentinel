@@ -4,8 +4,6 @@
 #include "sentinel/telemetry/process_aggregator.h"
 #include "sentinel/text_encoding.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -216,12 +214,7 @@ private:
  * Compare text as Windows compares file names: ordinal, ignoring case across all of Unicode, never ignoring
  * accents. Negative, zero and positive mean less, equal and greater.
  */
-[[nodiscard]] inline int compareOrdinalIgnoringCase(std::wstring_view left, std::wstring_view right) {
-    if (left.empty() || right.empty()) return static_cast<int>(!left.empty()) - static_cast<int>(!right.empty());
-    // CSTR_LESS_THAN, CSTR_EQUAL, and CSTR_GREATER_THAN are 1, 2, and 3.
-    return CompareStringOrdinal(left.data(), static_cast<int>(left.size()),
-        right.data(), static_cast<int>(right.size()), TRUE) - CSTR_EQUAL;
-}
+[[nodiscard]] int compareOrdinalIgnoringCase(std::wstring_view left, std::wstring_view right);
 
 /** Order names as `compareOrdinalIgnoringCase` does. */
 struct OrderIgnoringCase {
@@ -236,6 +229,14 @@ struct OrderIgnoringCase {
  */
 template<class Value>
 using ByProcessGroup = std::map<std::wstring, Value, OrderIgnoringCase>;
+
+/** A saved name's canonical name, and what is kept of the group it counts toward. */
+template<class Group>
+struct Spelling {
+    /** As UTF-8. */
+    std::string name;
+    Group* group{};
+};
 
 /**
  * Remembers, per saved name, the value found for its group. The group is worked out once per distinct

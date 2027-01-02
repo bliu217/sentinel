@@ -9,7 +9,6 @@
 #include "sentinel/text_encoding.h"
 
 #include <sqlite3.h>
-#include <windows.h>
 
 #include <algorithm>
 #include <functional>
@@ -1373,6 +1372,7 @@ void createBlockTables(sqlite3* db) {
 void createSummaryTable(sqlite3* db) {
     // The checksum, of the block's header, tells a block's summaries from those left behind when it was cut, or
     // deleted and its id used again: an older version does not know this table, and deleting them can fail.
+    // Both may be null, so that a later version can keep a summary when its block goes. Every one now has both.
     execute(db, "CREATE TABLE IF NOT EXISTS history_summaries ("
         "id INTEGER PRIMARY KEY, stretch_utc_ms INTEGER NOT NULL, tick_count INTEGER NOT NULL,"
         "block_id INTEGER, block_checksum INTEGER, format_version INTEGER NOT NULL, checksum INTEGER NOT NULL,"
@@ -2149,6 +2149,10 @@ constexpr std::chrono::hours LONGEST_RANGE_OF_TICKS{24};
     return query.bucketCount() == 1 || (isStretchStart(millis(query.from)) && isStretchStart(query.bucket.count()));
 }
 
+[[nodiscard]] bool canUseSummaries(const BucketedRangeQuery& query) {
+    return isLongRange(query.from, query.to) && isLinedUpWithStretches(query);
+}
+
 /** The columns `groupRowsSql` answers, in order. */
 struct GroupRowColumn {
     enum : int { TICK, UTC, NAME, CPU, WORKING_SET, PRIVATE, MEASURED, MEMBERS };
@@ -2203,28 +2207,28 @@ class PackedGroup {
 public:
     PackedGroup(const PackedTick& tick, const PackedProcessGroup& saved) : tick_(tick), saved_(saved) {}
     [[nodiscard]] TickPosition tick() const { return {tick_.utcMilliseconds, tick_.id}; }
-    [[nodiscard]] SavedGroupValues saved() const {
-        return {saved_.cpuPercent, saved_.workingSetBytes, saved_.privateBytes, saved_.processCount,
-            saved_.measuredProcessCount};
-    }
+    [[nodiscard]] SavedGroupValues saved() const { return valuesOf(saved_); }
 
 private:
     const PackedTick& tick_;
     const PackedProcessGroup& saved_;
 };
 
+/** Takes in one group of a summary, for the group's `Value`, with when the summary's stretch starts. */
+template<class Value>
+using SummarizedGroupSink = std::function<void(const Value&, const SummarizedGroup&, std::int64_t stretchUtcMilliseconds)>;
+
 /**
  * Read every process group saved on the ticks in `[from, to)`, packed or not, tick by tick in order of
  * time, then id. Calls `find(canonicalName)` once per saved name for its group's `Value`, then
  * `add(value, group)` with a GroupRow or a PackedGroup. Every value lasts until the read ends.
- * With `mayUseSummaries`, calls `addSummary(value, group, stretch)` first, with a SummarizedGroup and when its
- * stretch starts, in place of the ticks that summaries can stand in for.
+ * With `addSummary`, gives it the groups of summaries first, in place of the ticks that these can stand in for.
  * A database older than saved process groups never saved any.
  */
-template<class Value, class Find, class Add, class AddSummary>
+template<class Value, class Find, class Add>
 void readSavedGroups(sqlite3* db, std::int64_t fromUtcMilliseconds, std::int64_t toUtcMilliseconds,
-    const std::function<bool()>* shouldStop, const Find& find, const Add& add, bool mayUseSummaries,
-    const AddSummary& addSummary) {
+    const std::function<bool()>* shouldStop, const Find& find, const Add& add,
+    const SummarizedGroupSink<Value>& addSummary) {
     const ReadSnapshot snapshot(db);
     if (!hasTable(db, "tick_process_groups")) return;
     Statement rows(db, groupRowsSql(db).c_str());
@@ -2238,7 +2242,7 @@ void readSavedGroups(sqlite3* db, std::int64_t fromUtcMilliseconds, std::int64_t
     };
     PackedTickReader packedTicks(db, {.fromUtcMilliseconds = fromUtcMilliseconds, .toUtcMilliseconds = toUtcMilliseconds,
         .extent = TickBlockExtent::ProcessGroups, .isReadToEnd = true}, shouldStop,
-        mayUseSummaries ? SummarySink(addGroups) : SummarySink());
+        addSummary ? SummarySink(addGroups) : SummarySink());
     // Per block, then per name of the block. Null until a tick in the range has the name: others may not.
     std::vector<std::vector<const Value*>> packedValues;
     const auto addPackedBefore = [&](TickPosition position) {
@@ -2269,14 +2273,6 @@ struct SavedGroup {
     GroupPresence presence;
 };
 
-/** A saved name's canonical name, and what the query keeps of the group it counts toward. */
-template<class Group>
-struct Spelling {
-    /** As UTF-8. */
-    std::string name;
-    Group* group{};
-};
-
 /** The names of `saved`, those saved on the most ticks first, ties by name. */
 [[nodiscard]] std::vector<std::wstring> orderByTickCount(const ByProcessGroup<SavedGroup>& saved) {
     std::vector<const GroupPresence*> ordered;
@@ -2303,6 +2299,14 @@ ProcessGroupSeriesResult SQLiteReader::readProcessGroupSeries(const BucketedRang
             static_cast<std::size_t>(query.bucketCount())).first);
     }
     ByProcessGroup<SavedGroup> saved;
+    SummarizedGroupSink<Spelling<SavedGroup>> addSummary;
+    if (canUseSummaries(query)) {
+        addSummary = [&query](const Spelling<SavedGroup>& spelling, const SummarizedGroup& group, std::int64_t stretchUtcMilliseconds) {
+            spelling.group->presence.add(group.presence);
+            if (spelling.group->requestedTotals == nullptr) return;
+            spelling.group->requestedTotals->at(findBucket(query, stretchUtcMilliseconds)).add(group.values.total);
+        };
+    }
     readSavedGroups<Spelling<SavedGroup>>(db_, millis(query.from), millis(query.to), shouldStop_.get(),
         [&](const std::wstring& name) {
             const auto requested = totals.find(name);
@@ -2315,12 +2319,7 @@ ProcessGroupSeriesResult SQLiteReader::readProcessGroupSeries(const BucketedRang
             if (spelling.group->requestedTotals == nullptr) return;
             spelling.group->requestedTotals->at(findBucket(query, tick.first)).add(group.saved(), tick);
         },
-        isLongRange(query.from, query.to) && isLinedUpWithStretches(query),
-        [&query](const Spelling<SavedGroup>& spelling, const SummarizedGroup& group, std::int64_t stretchUtcMilliseconds) {
-            spelling.group->presence.add(group.presence);
-            if (spelling.group->requestedTotals == nullptr) return;
-            spelling.group->requestedTotals->at(findBucket(query, stretchUtcMilliseconds)).add(group.values.total);
-        });
+        addSummary);
     for (std::size_t index = 0; index < result.series.size(); ++index) {
         const auto& [name, bucketTotals] = *requestedGroups[index];
         std::vector<ProcessGroupBucket>& buckets = result.series[index].buckets;
@@ -2340,15 +2339,18 @@ std::vector<RankedProcessGroup> SQLiteReader::readTopProcessGroups(const Process
     std::vector<RankedProcessGroup> ranked;
     if (query.limit < 1) return ranked;
     ByProcessGroup<GroupTotal> totals;
+    SummarizedGroupSink<Spelling<GroupTotal>> addSummary;
+    if (isLongRange(query.from, query.to)) {
+        addSummary = [](const Spelling<GroupTotal>& spelling, const SummarizedGroup& group, std::int64_t) {
+            spelling.group->add(group.values);
+        };
+    }
     readSavedGroups<Spelling<GroupTotal>>(db_, millis(query.from), millis(query.to), shouldStop_.get(),
         [&totals](const std::wstring& name) { return Spelling<GroupTotal>{text::toUtf8(name), &totals[name]}; },
         [](const Spelling<GroupTotal>& spelling, const auto& group) {
             spelling.group->add(spelling.name, group.tick(), group.saved());
         },
-        isLongRange(query.from, query.to),
-        [](const Spelling<GroupTotal>& spelling, const SummarizedGroup& group, std::int64_t) {
-            spelling.group->add(group.values);
-        });
+        addSummary);
     for (const auto& [firstName, group] : totals) {
         ranked.push_back({text::fromUtf8(group.name->name), group.total.summarize(), group.total.cpuPercentSum()});
     }
@@ -2402,7 +2404,7 @@ std::vector<SystemBucket> SQLiteReader::readSystemSeries(const BucketedRangeQuer
     // First, so that helpers unpack while this thread reads the rows.
     PackedTickReader packedTicks(db_, {.fromUtcMilliseconds = millis(query.from), .toUtcMilliseconds = millis(query.to),
         .extent = TickBlockExtent::SystemSamples, .isReadToEnd = true}, shouldStop_.get(),
-        isLongRange(query.from, query.to) && isLinedUpWithStretches(query) ? SummarySink(addSummary) : SummarySink());
+        canUseSummaries(query) ? SummarySink(addSummary) : SummarySink());
     // Added up here: grouping the rows in SQLite takes longer than reading them.
     Statement rows(db_, (std::string("SELECT ") + BUCKET_OF_TICK + ",cpu_percent,memory_used_bytes "
         "FROM ticks t WHERE t.utc_ms>=:from AND t.utc_ms<:to").c_str());

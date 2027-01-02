@@ -17,6 +17,7 @@ add_library(sentinel_engine STATIC
     src/storage/sqlite_store.cpp
     src/storage/packed_data.cpp
     src/storage/history_summary.cpp
+    src/storage/history_totals.cpp
     src/storage/tick_block.cpp
     src/storage/tick_block_unpacker.cpp
     src/storage/archive_manager.cpp
