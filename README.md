@@ -238,6 +238,10 @@ rounding.
   At about one block a second, 30 days take about two and a half hours. That is calculated from the number of blocks and
   the rate observed over two minutes, not measured to the end. Until it is done, `beingSummarized`
   [says where](#how-history-is-kept) answers still come from ticks.
+- **Ticks with per-process rows from old versions are not summarized** unless they are deleted to save space. They are never
+  packed, as a block cannot hold those rows, and a summary of ticks that are still there belongs to a block. A
+  long range over them stays slow and can run past the time limit, without `beingSummarized` or the `Timeout` error saying why,
+  until they are 30 days old and deleted.
 - **A series uses summaries only when its buckets line up with them:** `from` and `bucket` must be multiples of 5 minutes
   (300,000 ms). Otherwise it reads ticks, which takes longer and can run past the time limit over 30 days.
 - **Saving them** is part of packing, so a block and its summaries are saved or fail together, and a failure is reported as
@@ -485,17 +489,20 @@ reduced for parts of the range in the future or older than retention, which hold
 no ticks.
 
 <a id="how-history-is-kept"></a>`systemSeries`, `processGroupSeries` and `topProcessGroups` have two fields that tell a client why a part of the range looks
-different. Each is a list of `{startUtcMs, endUtcMs}` in order, within the range and otherwise in whole 5 minutes,
-and `[]` when there is none:
+different. Each is a list of `{startUtcMs, endUtcMs}` in order, within the range, and `[]` when there is none:
 
 - `detailDeleted`: time whose single ticks were [deleted to save space](#what-is-kept-for-30-days). It was recorded, and a summary of
-  each 5 minutes is left. A bucket includes those that lie wholly in it. One that an edge of a bucket or of the range cuts
+  each 5 minutes is left, unless that had to go too: the time stays listed for 30 days, and its buckets are then empty.
+  A bucket includes the summaries that lie wholly in it. One that an edge of a bucket or of the range cuts
   through is in none, as nothing tells which side its ticks were on. So use buckets that are multiples
-  of 5 minutes and start at one. Time that was never recorded is not listed, nor is time whose summaries were deleted
-  too.
-- `beingSummarized`: older time that the owner has not summarized yet, as after an upgrade. Always `[]` for a range of up to 24
+  of 5 minutes and start at one. Time in a monitoring gap was never recorded and is not listed, also within 5 minutes.
+  Nothing tells so precisely of time before `recordedSince`, when gaps were not recorded yet: of that, every whole 5
+  minutes with a summary are listed, and none without. Time that the system clock skipped leaves no gap, and may be
+  listed once its summaries are gone.
+- `beingSummarized`: older time that the owner has not summarized yet, as after an upgrade, in whole 5 minutes. Always `[]` for a range of up to 24
   hours, which does not use summaries. The answer is right, but takes longer, and can run past the time limit. The `Timeout` error
-  then says in its `message` that history is still being summarized.
+  then says in its `message` that history is still being summarized. Ticks with per-process rows from old versions are not
+  listed, as they [are never summarized](#history-summaries) while they are kept.
 
 A tick saves the process groups its sampling pass selected (the busiest by CPU and by
 memory, plus tracked process groups), so a group's statistics cover the ticks that saved it.

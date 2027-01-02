@@ -235,9 +235,10 @@ struct HistorySpan {
 struct SystemSeriesResult {
     std::vector<SystemBucket> buckets;
     /**
-     * The parts of the range whose ticks were deleted to save space, in whole 5 minutes, in order. A summary is kept of
-     * each 5 minutes, and is in the bucket that holds all of them: one that a bucket's edge, or an end of the
-     * range, cuts through is in none.
+     * The parts of the range that were recorded and whose ticks were deleted to save space, in order. A summary is kept of
+     * each 5 minutes until it must go too, and is in the bucket that holds all of them: one that a bucket's edge, or an
+     * end of the range, cuts through is in none. Of time before gaps were recorded, only these summaries tell, in
+     * whole 5 minutes.
      */
     std::vector<HistorySpan> detailDeleted;
 };

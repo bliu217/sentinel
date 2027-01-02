@@ -332,7 +332,7 @@ constexpr const char* SERIES_EVIDENCE_RULES =
 /** What the fields that tell how history is kept mean. */
 constexpr const char* KEPT_HISTORY_RULES =
     "`detailDeleted` lists times whose single ticks were deleted to save space, not time Sentinel saved nothing. "
-    "Statistics of each 5 minutes stay, and count only where a bucket holds all of them: use `bucketSeconds` 300 or a "
+    "Statistics of each 5 minutes stay longer, and count only where a bucket holds all of them: use `bucketSeconds` 300 or a "
     "multiple, and a `from` on a multiple of 5 minutes. `beingSummarized` lists older times still being prepared for "
     "fast answers; a long range over them is right, but may time out.";
 
@@ -412,7 +412,7 @@ constexpr const char* KEPT_HISTORY_RULES =
                 "and `CpuTime`. By `Cpu` or `Memory`, compare `tickCount` with `expectedTickCount`: a group saved on "
                 "few ticks averages only those ticks, so it can rank high from a brief burst. " + GROUP_NAMING_RULES +
                 " `detailDeleted` lists times whose single ticks were deleted to save space, not time Sentinel saved "
-                "nothing. Statistics of each 5 minutes stay, and count unless the range cuts through them. "
+                "nothing. Statistics of each 5 minutes stay longer, and count unless the range cuts through them. "
                 "`beingSummarized` lists older times still being prepared for fast answers; a long range over them is "
                 "right, but may time out."},
             {"inputSchema", {{"type", "object"},

@@ -288,6 +288,44 @@ void writeMetadataInteger(sqlite3* db, const char* key, std::int64_t value) {
     write.stepDone();
 }
 
+void deleteMetadata(sqlite3* db, const char* key) {
+    Statement remove(db, "DELETE FROM metadata WHERE key=?1");
+    remove.bind(1, std::string(key));
+    remove.stepDone();
+}
+
+/**
+ * Metadata keys (UTC ms) that tell of ticks deleted for space once nothing else does: when the first of them was saved,
+ * just after the last one, and up to when some have no history summary left.
+ */
+constexpr const char* DETAIL_DELETED_FROM = "detail_deleted_from_utc_ms";
+constexpr const char* DETAIL_DELETED_UNTIL = "detail_deleted_until_utc_ms";
+constexpr const char* DETAIL_UNSUMMARIZED_UNTIL = "detail_unsummarized_until_utc_ms";
+
+/** Have `key` hold `utcMilliseconds` unless it holds a later time. */
+void advanceMetadataTime(sqlite3* db, const char* key, std::int64_t utcMilliseconds) {
+    if (readMetadataInteger(db, key).value_or(INT64_MIN) < utcMilliseconds) writeMetadataInteger(db, key, utcMilliseconds);
+}
+
+/** Note that ticks saved in `span` were deleted for space. */
+void noteDeletedDetail(sqlite3* db, const TimeSpan& span) {
+    if (readMetadataInteger(db, DETAIL_DELETED_FROM).value_or(INT64_MAX) > span.fromUtcMilliseconds) {
+        writeMetadataInteger(db, DETAIL_DELETED_FROM, span.fromUtcMilliseconds);
+    }
+    advanceMetadataTime(db, DETAIL_DELETED_UNTIL, span.toUtcMilliseconds);
+}
+
+/** Forget what was deleted for space before `cutoffUtcMilliseconds`. */
+void forgetDeletedDetailBefore(sqlite3* db, std::int64_t cutoffUtcMilliseconds) {
+    const auto until = readMetadataInteger(db, DETAIL_DELETED_UNTIL);
+    if (!until) return;
+    if (*until > cutoffUtcMilliseconds) {
+        advanceMetadataTime(db, DETAIL_DELETED_FROM, cutoffUtcMilliseconds);
+    } else {
+        for (const char* key : {DETAIL_DELETED_FROM, DETAIL_DELETED_UNTIL, DETAIL_UNSUMMARIZED_UNTIL}) deleteMetadata(db, key);
+    }
+}
+
 void insertGap(sqlite3* db, std::int64_t startUtcMilliseconds, std::int64_t endUtcMilliseconds, GapCause cause) {
     Statement gap(db, "INSERT INTO monitoring_gaps(start_utc_ms,end_utc_ms,cause) VALUES(?1,?2,?3)");
     gap.bind(1, startUtcMilliseconds);
@@ -721,9 +759,7 @@ void SQLiteStore::recordOwnerStart(Clock::time_point now) {
                 ? GapCause::OwnerStopped : GapCause::OwnerInterrupted);
         }
         // This owner has not stopped; only its own clean stop can record one.
-        Statement forget(db_, "DELETE FROM metadata WHERE key=?1");
-        forget.bind(1, std::string(CLEAN_STOP_UTC_MS));
-        forget.stepDone();
+        deleteMetadata(db_, CLEAN_STOP_UTC_MS);
     });
 }
 
@@ -753,6 +789,7 @@ void SQLiteStore::pruneBefore(Clock::time_point cutoff) {
         const auto failureToDelete = deleteTicklessSummariesBefore(db_, millis(cutoff));
         if (!summaryFailure) summaryFailure = failureToDelete;
         forgetGapsBefore(millis(cutoff));
+        forgetDeletedDetailBefore(db_, millis(cutoff));
     });
     noteSummaryFailure(std::move(summaryFailure));
     execute(db_, "PRAGMA incremental_vacuum;");
@@ -1132,20 +1169,82 @@ void addStretch(std::vector<HistorySpan>& spans, std::int64_t stretchUtcMillisec
     else spans.push_back(span);
 }
 
+/** What of `spans`, which are in order and may overlap, is in `[from, to)` and in no monitoring gap. */
+[[nodiscard]] std::vector<HistorySpan> leaveOutGaps(sqlite3* db, const std::vector<TimeSpan>& spans, std::int64_t fromUtcMilliseconds,
+    std::int64_t toUtcMilliseconds) {
+    std::vector<HistorySpan> recorded;
+    std::vector<TimeSpan> gaps;
+    // Gaps are few, and an older database has none.
+    const auto rows = spans.empty() ? nullptr : prepareIfTableExists(db, "monitoring_gaps",
+        "SELECT start_utc_ms,end_utc_ms FROM monitoring_gaps WHERE start_utc_ms<?1 AND end_utc_ms>?2 ORDER BY start_utc_ms");
+    if (rows) {
+        rows->bind(1, toUtcMilliseconds);
+        rows->bind(2, fromUtcMilliseconds);
+        while (rows->stepRow()) gaps.push_back({sqlite3_column_int64(rows->get(), 0), sqlite3_column_int64(rows->get(), 1)});
+    }
+    /** Everything before it is dealt with. */
+    std::int64_t position = fromUtcMilliseconds;
+    auto gap = gaps.begin();
+    const auto addUntil = [&recorded, &position](std::int64_t end) {
+        if (position >= end) return;
+        if (!recorded.empty() && recorded.back().end == fromMillis(position)) recorded.back().end = fromMillis(end);
+        else recorded.push_back({fromMillis(position), fromMillis(end)});
+        position = end;
+    };
+    for (const TimeSpan& span : spans) {
+        position = std::max(position, span.fromUtcMilliseconds);
+        const std::int64_t end = std::min(span.toUtcMilliseconds, toUtcMilliseconds);
+        for (; gap != gaps.end() && gap->fromUtcMilliseconds < end; ++gap) {
+            addUntil(gap->fromUtcMilliseconds);
+            position = std::max(position, gap->toUtcMilliseconds);
+        }
+        addUntil(end);
+    }
+    return recorded;
+}
+
 /**
- * Read the summaries of ticks deleted for space whose stretches overlap `[from, to)`, and return these stretches within
- * the range, those that follow each other as one. Gives `add` each summary whose whole stretch is in the range; of a
+ * The parts of `[from, to)` whose ticks were deleted for space, given the `stretches` of the summaries left of such ticks
+ * there, in order. Each of these was recorded, if only in part. Of time without a summary only gaps tell whether it was,
+ * and before gaps were recorded nothing does.
+ */
+[[nodiscard]] std::vector<HistorySpan> findDeletedDetail(sqlite3* db, const std::vector<std::int64_t>& stretches,
+    std::int64_t fromUtcMilliseconds, std::int64_t toUtcMilliseconds) {
+    const auto deletedFrom = readMetadataInteger(db, DETAIL_DELETED_FROM);
+    const auto deletedUntil = readMetadataInteger(db, DETAIL_DELETED_UNTIL);
+    std::vector<TimeSpan> spans;
+    for (const std::int64_t stretch : stretches) {
+        TimeSpan span{stretch, stretch + SUMMARY_STRETCH.count()};
+        const auto isInside = [span](const std::optional<std::int64_t>& time) {
+            return time && *time > span.fromUtcMilliseconds && *time < span.toUtcMilliseconds;
+        };
+        if (isInside(deletedFrom)) span.fromUtcMilliseconds = *deletedFrom;
+        if (isInside(deletedUntil)) span.toUtcMilliseconds = *deletedUntil;
+        spans.push_back(span);
+    }
+    const auto unsummarizedUntil = readMetadataInteger(db, DETAIL_UNSUMMARIZED_UNTIL);
+    const auto gapsRecordedSince = readMetadataInteger(db, GAPS_RECORDED_SINCE);
+    if (unsummarizedUntil && gapsRecordedSince && deletedFrom && deletedUntil) {
+        spans.push_back({std::max(*deletedFrom, *gapsRecordedSince), std::min(*unsummarizedUntil, *deletedUntil)});
+    }
+    std::ranges::sort(spans, {}, &TimeSpan::fromUtcMilliseconds);
+    return leaveOutGaps(db, spans, fromUtcMilliseconds, toUtcMilliseconds);
+}
+
+/**
+ * Read the summaries of ticks deleted for space whose stretches overlap `[from, to)`, and return where in the range ticks
+ * were deleted, as `findDeletedDetail` does. Gives `add` each summary whose whole stretch is in the range; of a
  * stretch that an end of the range cuts through, nothing tells which ticks were in it. Throws when one is damaged,
  * as nothing else has its answer.
  */
 [[nodiscard]] std::vector<HistorySpan> readTicklessSummaries(sqlite3* db, std::int64_t fromUtcMilliseconds,
     std::int64_t toUtcMilliseconds, SummaryExtent extent, const std::function<bool()>* shouldStop, const SummarySink& add) {
-    std::vector<HistorySpan> spans;
     // An empty range overlaps nothing.
-    if (fromUtcMilliseconds >= toUtcMilliseconds) return spans;
+    if (fromUtcMilliseconds >= toUtcMilliseconds) return {};
+    std::vector<std::int64_t> stretches;
     const auto summaries = prepareIfTableExists(db, "history_summaries", "SELECT " SUMMARY_COLUMNS " FROM history_summaries "
         "WHERE stretch_utc_ms>?1 AND stretch_utc_ms<?2 AND +block_id IS NULL ORDER BY stretch_utc_ms");
-    if (!summaries) return spans;
+    if (!summaries) return findDeletedDetail(db, stretches, fromUtcMilliseconds, toUtcMilliseconds);
     const std::int64_t length = SUMMARY_STRETCH.count();
     summaries->bind(1, fromUtcMilliseconds - length);
     summaries->bind(2, toUtcMilliseconds);
@@ -1153,10 +1252,10 @@ void addStretch(std::vector<HistorySpan>& spans, std::int64_t stretchUtcMillisec
         throwIfStopped(shouldStop);
         const EncodedSummary encoded = readEncodedSummary(*summaries);
         const std::int64_t start = encoded.stretchUtcMilliseconds;
-        addStretch(spans, start, fromUtcMilliseconds, toUtcMilliseconds);
+        stretches.push_back(start);
         if (start >= fromUtcMilliseconds && start + length <= toUtcMilliseconds) add(decodeSummary(encoded, extent));
     }
-    return spans;
+    return findDeletedDetail(db, stretches, fromUtcMilliseconds, toUtcMilliseconds);
 }
 
 /** Reads the summaries saved with blocks; a database without any has none. */
@@ -1810,6 +1909,8 @@ struct KeptSummaries {
     std::vector<HistorySummary> summaries;
     /** The blocks that go whole and whose own summaries stay as they are. */
     std::vector<std::int64_t> blockIds;
+    /** Just after the last tick that can have been in a block without summaries that cannot be read, if there is one. */
+    std::optional<std::int64_t> unsummarizedUntil;
 };
 
 /** Work out the summaries of the ticks up to and including `last`. A block that cannot be read has none but its own. */
@@ -1845,6 +1946,7 @@ struct KeptSummaries {
         if (own.empty()) {
             if (!block) block = blocks.readIfReadable(entry);
             if (block) keepThoseOf(*block);
+            else kept.unsummarizedUntil = lastPossiblePosition(entry.header).first + 1;
         } else if (std::ranges::any_of(own, isStretchKept)) {
             std::ranges::move(own, std::back_inserter(kept.summaries));
         } else {
@@ -1861,18 +1963,26 @@ std::optional<MaintenanceFailure> deleteTicksThrough(sqlite3* db, TickPosition l
     const SizeLimitLift lift(db);
     KeptSummaries kept;
     std::optional<MaintenanceFailure> failureToKeep;
+    std::int64_t firstDeleted = last.first;
     if (isForSpace) {
+        firstDeleted = std::min(firstDeleted, readTime(db, "SELECT min(utc_ms) FROM ticks").value_or(firstDeleted));
         createBlockTables(db);
         failureToKeep = tryOnSummaries(db, [&] {
             createSummaryTable(db);
             kept = summarizeTicksThrough(db, last);
         });
     }
-    const auto keepSummaries = [&] {
-        const auto failure = tryOnSummaries(db, [&] {
+    /** Save and note what is to stay of the ticks deleted for space. Returns `failure`, or else why saving failed, if so. */
+    const auto finish = [&](std::optional<MaintenanceFailure> failure) {
+        if (!isForSpace) return failure;
+        const auto failureToSave = tryOnSummaries(db, [&] {
             for (HistorySummary& summary : kept.summaries) keepSummary(db, std::move(summary));
         });
-        if (!failureToKeep) failureToKeep = failure;
+        if (!failure) failure = failureToSave;
+        noteDeletedDetail(db, {firstDeleted, last.first + 1});
+        if (failure) kept.unsummarizedUntil = last.first + 1;
+        if (kept.unsummarizedUntil) advanceMetadataTime(db, DETAIL_UNSUMMARIZED_UNTIL, *kept.unsummarizedUntil);
+        return failure;
     };
     // An anomaly outlives its tick's row, so it is deleted by its tick's id; its captured process
     // groups follow it by foreign key.
@@ -1892,10 +2002,8 @@ std::optional<MaintenanceFailure> deleteTicksThrough(sqlite3* db, TickPosition l
     };
     /** The blocks that may hold ticks to delete. */
     std::vector<TickBlockEntry> expiring = findExpiring();
-    if (expiring.empty()) {
-        keepSummaries();
-        return failureToKeep;
-    }
+    if (expiring.empty()) return finish(std::move(failureToKeep));
+    firstDeleted = std::min(firstDeleted, expiring.front().header.firstUtcMilliseconds);
     createBlockTables(db);
     // SQLite deletes no block that its index describes differently, as it can after damage to either.
     if (!isIndexCurrent(db, expiring)) {
@@ -1959,11 +2067,8 @@ std::optional<MaintenanceFailure> deleteTicksThrough(sqlite3* db, TickPosition l
     const auto failureToSave = tryOnSummaries(db, [&] {
         for (const RestOfBlock& rest : rests) insertSummaries(db, TickBlockEntry{rest.id, rest.encoded.header}, encodeSummaries(rest.ticks));
     });
-    keepSummaries();
-    for (const auto& failure : {failureToKeep, failureToDelete, failureToSave}) {
-        if (failure) return failure;
-    }
-    return std::nullopt;
+    const auto failureToStay = finish(failureToKeep ? std::move(failureToKeep) : failureToDelete);
+    return failureToStay ? failureToStay : failureToSave;
 }
 
 /** A condition on `anomalies` that selects those whose tick is gone, packed or not. */
@@ -2015,10 +2120,12 @@ bool deleteOldestTicklessSummaries(sqlite3* db) {
     createBlockTables(db);
     createSummaryTable(db);
     Statement remove(db, (std::string("DELETE FROM history_summaries WHERE id IN (SELECT id FROM history_summaries WHERE ") +
-        TICKLESS_SUMMARY + " ORDER BY stretch_utc_ms LIMIT ?1)").c_str());
+        TICKLESS_SUMMARY + " ORDER BY stretch_utc_ms LIMIT ?1) RETURNING stretch_utc_ms").c_str());
     remove.bind(1, KEPT_ROWS_DELETED_AT_ONCE);
-    remove.stepDone();
-    return sqlite3_changes(db) != 0;
+    std::optional<std::int64_t> lastStretch;
+    while (remove.stepRow()) lastStretch = std::max(lastStretch, std::optional(sqlite3_column_int64(remove.get(), 0)));
+    if (lastStretch) advanceMetadataTime(db, DETAIL_UNSUMMARIZED_UNTIL, *lastStretch + SUMMARY_STRETCH.count());
+    return lastStretch.has_value();
 }
 
 /** Text compared as `compareOrdinalIgnoringCase` does. SQLite's own NOCASE folds only ASCII letters. */

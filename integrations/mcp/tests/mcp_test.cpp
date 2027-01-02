@@ -964,7 +964,8 @@ TEST_F(McpServerTest, EveryHistoryToolAnswersOverATimeWhoseTicksWereDeletedToSav
     ASSERT_TRUE(sentinel::storage::SQLiteStore(database).makeRoom());
     ASSERT_LT(readInteger(database, "SELECT count(*) FROM ticks"), 700);
 
-    const json deleted = json::parse(R"([{"startUtc": "2026-12-09T10:00:00.000Z", "endUtc": "2026-12-09T10:05:00.000Z"}])");
+    // 256 ticks are gone: those of 255 seconds and the one that the anomaly was saved with.
+    const json deleted = json::parse(R"([{"startUtc": "2026-12-09T10:00:00.000Z", "endUtc": "2026-12-09T10:04:14.001Z"}])");
     for (std::size_t index = 0; index < 3; ++index) expected[index]["detailDeleted"] = deleted;
     EXPECT_EQ(ask("systemSeries", {{"bucketSeconds", 300}}), expected[0]);
     EXPECT_EQ(ask("processGroupSeries", groups), expected[1]);

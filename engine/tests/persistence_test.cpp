@@ -3629,10 +3629,13 @@ TEST(KeptHistory, LongRangesAnswerTheSameAfterTheSizeLimitDeletedTicksAndSayWher
                 SCOPED_TRACE(std::to_string(second) + " " + method + " " + params.dump());
                 const nlohmann::json answer = askHistory(database, method, params);
                 expectSameAnswer(withoutDetailFields(answer), withoutDetailFields(askHistory(reference, method, params)));
-                // Nothing was recorded before the stretch that second 1000 is in.
+                // Nothing was recorded before second 1000, which is inside a stretch.
                 ASSERT_EQ(answer.value("detailDeleted", nlohmann::json::array()).size(), 1u);
-                EXPECT_EQ(answer["detailDeleted"][0].at("startUtcMs"), 900'000);
-                EXPECT_EQ(answer["detailDeleted"][0].at("endUtcMs"), (findOldestTick(database) - 1) / 300'000 * 300'000 + 300'000);
+                EXPECT_EQ(answer["detailDeleted"][0].at("startUtcMs"), 1'000'000);
+                const std::int64_t end = answer["detailDeleted"][0].at("endUtcMs");
+                // Just after the last tick deleted, which is at most a second before the oldest one left.
+                EXPECT_LE(end, findOldestTick(database));
+                EXPECT_GE(end, findOldestTick(database) - 1000);
                 EXPECT_EQ(askHistory(reference, method, params).value("detailDeleted", nlohmann::json()), nlohmann::json::array());
             }
         }
@@ -3701,18 +3704,41 @@ namespace {
     return readInteger(database, "SELECT coalesce(sum(tick_count),0) FROM history_summaries");
 }
 
+/** What `detailDeleted` says of `database` between two times. */
+[[nodiscard]] nlohmann::json detailDeleted(const std::filesystem::path& database, std::int64_t from = 0, std::int64_t to = 1000 * HOUR) {
+    return askHistory(database, "systemSeries", {{"from", from}, {"to", to}, {"bucket", 1000 * HOUR}}).at("detailDeleted");
+}
+
+/** Delete ticks, then summaries, then anomalies, until nothing but the latest tick may go. */
+void deleteAllThatMayGo(sentinel::storage::SQLiteStore& store) {
+    while (store.makeRoom()) {}
+}
+
+/** Three times that an owner recorded, with what it saved of the times between them, the last one deleted in part. */
+void saveHistoryWithGaps(sentinel::storage::SQLiteStore& store) {
+    using sentinel::storage::GapCause;
+    store.recordOwnerStart(at(995));
+    saveVariedTicks(store, 1000, 1010); // From 1000.010 to 1009.073.
+    store.writeTick(at(2000), system(2000), selectedProcessGroups(2000), {},
+        sentinel::storage::MonitoringGap{atMilliseconds(1'009'073), at(2000), GapCause::Recovery});
+    saveVariedTicks(store, 2001, 2010); // To 2009.083.
+    store.writeTick(at(3000), system(3000), selectedProcessGroups(3000), {},
+        sentinel::storage::MonitoringGap{atMilliseconds(2'009'083), at(3000), GapCause::Suspension});
+    saveVariedTicks(store, 3001, 3300);
+}
+
 }  // namespace
 
 TEST(KeptHistory, TimeNeverRecordedIsNotMarkedAsDeletedDetailAndADamagedSummaryIsNotReadAsNone) {
     TemporaryDirectory directory;
     const auto database = directory.path / "sentinel.db";
     sentinel::storage::SQLiteStore store(database);
-    saveVariedTicks(store, 1000, 1010);
-    saveVariedTicks(store, 2000, 2010);
-    saveVariedTicks(store, 3000, 3300);
+    saveHistoryWithGaps(store);
+    EXPECT_EQ(detailDeleted(database), nlohmann::json::array());
     ASSERT_TRUE(store.makeRoom());
-    const nlohmann::json expected = nlohmann::json::parse(R"([{"startUtcMs": 900000, "endUtcMs": 1200000},
-        {"startUtcMs": 1800000, "endUtcMs": 2100000}, {"startUtcMs": 3000000, "endUtcMs": 3300000}])");
+    // 256 ticks are gone: ten of each time before the last, and those of the last up to 3235.085.
+    const nlohmann::json expected = nlohmann::json::parse(R"([{"startUtcMs": 1000010, "endUtcMs": 1009073},
+        {"startUtcMs": 2000000, "endUtcMs": 2009083}, {"startUtcMs": 3000000, "endUtcMs": 3235086}])");
     const nlohmann::json series{{"bucket", 300'000}, {"groups", {"Cursor"}}};
     const nlohmann::json ranking{{"metric", "Cpu"}, {"limit", 5}};
     const auto ask = [&](const char* method, nlohmann::json params, std::int64_t from, std::int64_t to) {
@@ -3724,9 +3750,10 @@ TEST(KeptHistory, TimeNeverRecordedIsNotMarkedAsDeletedDetailAndADamagedSummaryI
         SCOPED_TRACE(method);
         EXPECT_EQ(ask(method, params, 0, 9'000'000).at("detailDeleted"), expected);
         // Cut off at the ends of the range.
-        EXPECT_EQ(ask(method, params, 1'000'000, 1'850'000).at("detailDeleted"),
-            nlohmann::json::parse(R"([{"startUtcMs": 1000000, "endUtcMs": 1200000}, {"startUtcMs": 1800000, "endUtcMs": 1850000}])"));
-        EXPECT_EQ(ask(method, params, 1'200'000, 1'800'000).at("detailDeleted"), nlohmann::json::array());
+        EXPECT_EQ(ask(method, params, 1'005'000, 2'003'000).at("detailDeleted"),
+            nlohmann::json::parse(R"([{"startUtcMs": 1005000, "endUtcMs": 1009073}, {"startUtcMs": 2000000, "endUtcMs": 2003000}])"));
+        EXPECT_EQ(ask(method, params, 1'010'000, 2'000'000).at("detailDeleted"), nlohmann::json::array());
+        EXPECT_EQ(ask(method, params, 3'240'000, 3'300'000).at("detailDeleted"), nlohmann::json::array());
     }
     // Ten ticks a stretch before the last, and some of the last.
     EXPECT_EQ(ask("systemSeries", {{"bucket", 3'000'000}}, 0, 3'000'000).at("buckets")[0].at("tickCount"), 20);
@@ -3735,6 +3762,59 @@ TEST(KeptHistory, TimeNeverRecordedIsNotMarkedAsDeletedDetailAndADamagedSummaryI
     executeSql(database, "UPDATE history_summaries SET data=x'' WHERE stretch_utc_ms=900000");
     EXPECT_EQ(ask("topProcessGroups", ranking, 0, 9'000'000).at("reason"), "Unreadable");
     EXPECT_FALSE(ask("topProcessGroups", ranking, 1'200'000, 9'000'000).contains("error"));
+}
+
+TEST(KeptHistory, DeletedDetailStaysMarkedOnceItsSummariesAreGoneTooUntilRetentionReachesIt) {
+    for (const bool isPacked : {false, true}) {
+        SCOPED_TRACE(isPacked);
+        TemporaryDirectory directory;
+        const auto database = directory.path / "sentinel.db";
+        sentinel::storage::SQLiteStore store(database);
+        saveHistoryWithGaps(store);
+        if (isPacked) packEverything(store, database);
+        deleteAllThatMayGo(store);
+        ASSERT_EQ(countRows(database, "history_summaries WHERE block_id IS NULL"), 0);
+        // All but the tick at 3299.023.
+        EXPECT_EQ(detailDeleted(database), nlohmann::json::parse(R"([{"startUtcMs": 1000010, "endUtcMs": 1009073},
+            {"startUtcMs": 2000000, "endUtcMs": 2009083}, {"startUtcMs": 3000000, "endUtcMs": 3298077}])"));
+
+        store.pruneBefore(at(2005));
+        EXPECT_EQ(detailDeleted(database), nlohmann::json::parse(
+            R"([{"startUtcMs": 2005000, "endUtcMs": 2009083}, {"startUtcMs": 3000000, "endUtcMs": 3298077}])"));
+        store.pruneBefore(at(3299));
+        EXPECT_EQ(detailDeleted(database), nlohmann::json::array());
+    }
+}
+
+TEST(KeptHistory, DeletedDetailIsMarkedAlsoWhenItsBlockCouldNotBeReadToSummarizeIt) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    store.recordOwnerStart(at(1000));
+    saveVariedTicks(store, 1000, 1300);
+    packEverything(store, database);
+    executeSql(database, "DELETE FROM history_summaries");
+    damageEveryBlock(database);
+    saveVariedTicks(store, 1300, 1302);
+    deleteAllThatMayGo(store);
+    ASSERT_EQ(countRows(database, "tick_blocks"), 0);
+    EXPECT_EQ(detailDeleted(database), nlohmann::json::parse(R"([{"startUtcMs": 1000010, "endUtcMs": 1300041}])"));
+}
+
+TEST(KeptHistory, TimeThatTheClockSkippedIsNotMarkedAsLongAsSummariesTell) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    store.recordOwnerStart(at(1000));
+    saveVariedTicks(store, 1000, 1100);
+    // Set forward, which leaves no gap.
+    saveVariedTicks(store, 5000, 5200);
+    ASSERT_TRUE(store.makeRoom());
+    const nlohmann::json deleted = detailDeleted(database);
+    ASSERT_EQ(deleted.size(), 2u) << deleted;
+    EXPECT_EQ(deleted[0], nlohmann::json({{"startUtcMs", 1'000'010}, {"endUtcMs", 1'200'000}}));
+    // Within 5 minutes, nothing tells when the first tick was.
+    EXPECT_EQ(deleted[1].at("startUtcMs"), 4'800'000);
 }
 
 TEST(KeptHistory, HistoryOfAnOlderVersionIsSummarizedALittleAtATimeAndTheNextOwnerGoesOn) {
@@ -3843,9 +3923,6 @@ TEST(KeptHistory, TheSizeLimitHoldsAndDeletesTicksBeforeSummariesAndTheOldestSum
     const auto database = directory.path / "sentinel.db";
     sentinel::storage::SQLiteStore store(database, capBytes);
     store.recordOwnerStart(at(0));
-    const auto detailDeleted = [&] {
-        return askHistory(database, "systemSeries", {{"from", 0}, {"to", 1000 * HOUR}, {"bucket", 1000 * HOUR}}).at("detailDeleted");
-    };
     bool hasDeletedSummaries = false;
     // One tick in every 5 minutes, whose summary takes more space than the tick did.
     for (int tick = 0; tick < 1000; ++tick) {
@@ -3857,9 +3934,11 @@ TEST(KeptHistory, TheSizeLimitHoldsAndDeletesTicksBeforeSummariesAndTheOldestSum
         hasDeletedSummaries = true;
     }
     ASSERT_TRUE(hasDeletedSummaries);
-    ASSERT_EQ(detailDeleted().size(), 1u) << "Not the oldest went first";
-    // Every stretch from the oldest summary kept to the latest tick still has its answer.
-    EXPECT_EQ(detailDeleted()[0].at("endUtcMs"), findOldestTick(database) - 7'000);
+    // The oldest went first: from the oldest summary kept to the latest tick, every stretch still has its answer.
+    const std::int64_t firstKept = readInteger(database, "SELECT min(stretch_utc_ms) FROM history_summaries WHERE block_id IS NULL");
+    EXPECT_EQ(countRows(database, "history_summaries WHERE block_id IS NULL"), (findOldestTick(database) - 7'000 - firstKept) / 300'000);
+    // All of it is marked, with and without a summary.
+    EXPECT_EQ(detailDeleted(database), nlohmann::json::array({{{"startUtcMs", 7'000}, {"endUtcMs", findOldestTick(database) - 300'000 + 1}}}));
     const sentinel::storage::SQLiteReader reader(database);
     EXPECT_EQ(reader.gapsRecordedSince(), at(0));
     EXPECT_EQ(reader.readTicks(at(0), at(1'000'000), INT64_MIN, 0, 1000).back().utcMilliseconds, (999 * 300 + 7) * 1000LL);
@@ -3871,6 +3950,7 @@ TEST(KeptHistory, TicksThatCannotBeSummarizedStayUntilASaveNeedsTheirRoom) {
     const auto database = directory.path / "sentinel.db";
     {
         sentinel::storage::SQLiteStore store(database);
+        store.recordOwnerStart(at(999));
         saveNoisyTicks(store, 1000, 2500);
         packEverything(store, database);
         saveNoisyTicks(store, 2500, 2600);
@@ -3890,6 +3970,8 @@ TEST(KeptHistory, TicksThatCannotBeSummarizedStayUntilASaveNeedsTheirRoom) {
         EXPECT_EQ(store.readTicks(at(second), at(second + 1)).size(), 1u);
     }
     EXPECT_TRUE(store.takeSummaryFailure());
+    EXPECT_EQ(countRows(database, "history_summaries WHERE block_id IS NULL"), 0);
+    EXPECT_EQ(detailDeleted(database), nlohmann::json::array({{{"startUtcMs", 1'000'000}, {"endUtcMs", findOldestTick(database) - 999}}}));
 
     executeSql(database, "DROP TRIGGER failure; DROP TRIGGER failure2");
     store.enforceCap();

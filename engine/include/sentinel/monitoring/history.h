@@ -53,10 +53,10 @@ namespace detail { struct HistoryInputs; }
  * ticks, which makes them faster and changes nothing else. A series needs `from` and `bucket` to be multiples
  * of 5 minutes for that.
  *
- * They also have two lists of `{startUtcMs, endUtcMs}`, in whole 5 minutes: `detailDeleted`, recorded time whose ticks
- * were deleted to save space, of which a summary of each 5 minutes is left, and is in the bucket that holds all
- * of them; and, for more than 24 hours, `beingSummarized`, older time that takes longer to read until the owner has
- * summarized it. A `Timeout` over such time says so in its message.
+ * They also have two lists of `{startUtcMs, endUtcMs}`: `detailDeleted`, recorded time whose ticks were deleted to
+ * save space, of which a summary of each 5 minutes is left until it must go too, and is in the bucket that holds all
+ * of them; and, for more than 24 hours, `beingSummarized`, older time in whole 5 minutes that takes longer to read until
+ * the owner has summarized it. A `Timeout` over such time says so in its message.
  *
  * Group names match case-insensitively and by known executable alias, history saved under any
  * name of a group is that group's, and answers use canonical names.
