@@ -213,7 +213,8 @@ rounding.
 - **A series uses summaries only when its buckets line up with them:** `from` and `bucket` must be multiples of 5 minutes
   (300,000 ms). Otherwise it reads ticks, which takes longer and can run past the time limit over 30 days.
 - **Saving them** is part of packing, so a block and its summaries are saved or fail together, and a failure is reported as
-  described above.
+  described above. Deleting old ticks can cut a block, whose rest is then summarized again. If that fails, the ticks are
+  still deleted, queries read the rest from its ticks, and a `summarizing` failure is reported, the same one at most once a day.
 
 `archive create` makes a permanent project folder under the Windows Documents known folder at `Sentinel\investigations\`. `archive add` copies records from the half-open UTC range `[from, to)` into `anomalies.jsonl` and, when requested, `samples.jsonl`. Repeating the same selection does not duplicate records. Application names match case-insensitively. An anomaly record contains its captured process groups, while a sample record contains the selected process groups for that tick. An application filter selects matching groups; known executable names such as `cursor.exe` also match their group names. System samples remain in the chosen range. The manifest records project metadata, contents, and committed file lengths so an interrupted append can be repaired on the next add. `archive add` opens the database read-only, without migrating, vacuuming, or writing it, so it works with or without a running owner and never delays the owner's saves. It may leave SQLite's empty `sentinel.db-wal` and `sentinel.db-shm` side files, which the next owner reuses. If an older version of Sentinel was interrupted mid-save, `archive add` asks you to start Sentinel once so the owner can roll that save back. Archives are not pruned with SQLite. Automatic archive rules and generated project READMEs are future work.
 

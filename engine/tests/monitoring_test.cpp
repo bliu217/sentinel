@@ -114,6 +114,9 @@ struct ControlledCollection final : detail::MonitoringEngine {
     detail::SamplingPass collect() override { return pass; }
     sentinel::storage::WriteResult save(const detail::PendingTick& tick) override { return production->save(tick); }
     void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
+    [[nodiscard]] std::optional<sentinel::storage::MaintenanceFailure> takeSummaryFailure() override {
+        return production->takeSummaryFailure();
+    }
     [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
         return production->packHistory(time, shouldStop);
     }
@@ -1081,6 +1084,33 @@ TEST_F(MonitoringTest, APackingFailureIsReportedOnceADayAndRetriedWithoutInterru
     EXPECT_EQ(reported().size(), 3u);
 }
 
+namespace {
+
+void executeSql(const std::filesystem::path& database, const char* sql) {
+    sqlite3* opened{};
+    const int result = sqlite3_open16(database.c_str(), &opened);
+    const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(opened, &sqlite3_close);
+    ASSERT_EQ(result, SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db.get(), sql, nullptr, nullptr, nullptr), SQLITE_OK) << sqlite3_errmsg(db.get());
+}
+
+/** Have every save of a history summary in `database` fail. */
+void refuseSummaries(const std::filesystem::path& database) {
+    executeSql(database, "CREATE TRIGGER failure BEFORE INSERT ON history_summaries "
+        "BEGIN SELECT RAISE(ABORT,'no summary'); END");
+}
+
+/** The failures of `operation` that `monitor` still holds. */
+[[nodiscard]] std::vector<Diagnostic> failuresOf(const Monitor& monitor, const std::string& operation) {
+    std::vector<Diagnostic> found;
+    for (const Diagnostic& item : monitor.read().diagnostics) {
+        if (item.source == "persistence" && item.operation == operation) found.push_back(item);
+    }
+    return found;
+}
+
+}  // namespace
+
 TEST_F(MonitoringTest, AFailureToSaveAHistorySummaryIsReportedAndLeavesMonitoringAndTheTicksAsTheyWere) {
     const auto database = directory / "sentinel.db";
     std::vector<SavedGroupTick> ticks;
@@ -1092,11 +1122,7 @@ TEST_F(MonitoringTest, AFailureToSaveAHistorySummaryIsReportedAndLeavesMonitorin
         const auto run = store.findPackableTicks(std::chrono::system_clock::time_point{300s}, 150s);
         ASSERT_EQ(store.packTicks(run.value()), 150);
     }
-    sqlite3* db{};
-    ASSERT_EQ(sqlite3_open16(database.c_str(), &db), SQLITE_OK);
-    EXPECT_EQ(sqlite3_exec(db, "CREATE TRIGGER failure BEFORE INSERT ON history_summaries "
-        "BEGIN SELECT RAISE(ABORT,'no summary'); END", nullptr, nullptr, nullptr), SQLITE_OK);
-    sqlite3_close(db);
+    refuseSummaries(database);
     auto runtime = inputs();
     runtime.createEngine = [&] {
         return std::make_unique<ControlledCollection>(detail::createWindowsEngine({}, database), pass);
@@ -1117,6 +1143,90 @@ TEST_F(MonitoringTest, AFailureToSaveAHistorySummaryIsReportedAndLeavesMonitorin
     EXPECT_EQ(status.health.lastFailure->operation, "packing");
     EXPECT_NE(status.health.lastFailure->message.find("no summary"), std::string::npos) << status.health.lastFailure->message;
     EXPECT_EQ(countTicksInRows(database, 300 * 1000), 150);
+}
+
+TEST_F(MonitoringTest, AnOwnerStartsAlsoWhenTheRestOfABlockCannotBeSummarized) {
+    const auto database = directory / "sentinel.db";
+    std::vector<SavedGroupTick> ticks;
+    for (int second = 0; second < 300; ++second) ticks.push_back({second * 1000, {{L"Cursor", 5, 1000, 500, 3, 2}}});
+    saveGroupTicks(database, ticks);
+    {
+        sentinel::storage::SQLiteStore store(database);
+        const auto run = store.findPackableTicks(std::chrono::system_clock::time_point{300s}, 300s);
+        ASSERT_EQ(store.packTicks(run.value()), 300);
+    }
+    sentinel::MonitoringConfig config;
+    config.retentionPeriod = std::chrono::days(1);
+    const auto startAt = [&](std::chrono::seconds time) {
+        now = std::chrono::steady_clock::time_point{time};
+        auto runtime = inputs();
+        runtime.createEngine = [&] {
+            return std::make_unique<ControlledCollection>(detail::createWindowsEngine(config, database), pass);
+        };
+        auto monitor = std::make_unique<Monitor>(config, directory / "diagnostics.log", std::move(runtime));
+        monitor->poll();
+        return monitor;
+    };
+    const auto countPackedTicks = [&] { return readInteger(database, "SELECT sum(tick_count) FROM tick_blocks"); };
+
+    // Ticks that cannot be deleted are still a failure to start.
+    executeSql(database, "CREATE TRIGGER broken BEFORE INSERT ON tick_blocks BEGIN SELECT RAISE(ABORT,'no block'); END");
+    const auto broken = startAt(24h + 150s);
+    EXPECT_EQ(broken->read().health.state, MonitoringState::Recovering);
+    EXPECT_EQ(failuresOf(*broken, "summarizing").size(), 0u);
+    EXPECT_EQ(countPackedTicks(), 300);
+    executeSql(database, "DROP TRIGGER broken");
+
+    refuseSummaries(database);
+    const auto monitor = startAt(24h + 150s);
+    EXPECT_EQ(monitor->read().health.state, MonitoringState::Operating);
+    ASSERT_TRUE(monitor->read().snapshot);
+    EXPECT_EQ(monitor->read().snapshot->sequence, 1u);
+    EXPECT_EQ(monitor->read().generation, 1u);
+    EXPECT_EQ(countPackedTicks(), 150);
+    const auto failures = failuresOf(*monitor, "summarizing");
+    ASSERT_EQ(failures.size(), 1u);
+    EXPECT_NE(failures.front().message.find("no summary"), std::string::npos) << failures.front().message;
+    EXPECT_TRUE(failures.front().code);
+}
+
+TEST_F(MonitoringTest, ASaveIntoAFullDatabaseMakesRoomAlsoWhenTheRestOfABlockCannotBeSummarized) {
+    const auto database = directory / "sentinel.db";
+    std::vector<SavedGroupTick> ticks;
+    for (int second = 0; second < 900; ++second) ticks.push_back({second * 1000, {{L"Cursor", 5, 1000, 500, 3, 2}}});
+    saveGroupTicks(database, ticks);
+    {
+        sentinel::storage::SQLiteStore store(database);
+        while (const auto run = store.findPackableTicks(std::chrono::system_clock::time_point{900s}, 300s)) {
+            ASSERT_EQ(store.packTicks(*run), 300);
+        }
+    }
+    refuseSummaries(database);
+    // Leaves no page free of the 1 MiB that the owner may use.
+    executeSql(database, "PRAGMA incremental_vacuum; PRAGMA max_page_count=256; CREATE TABLE filler(data BLOB);"
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<(256-(SELECT page_count FROM pragma_page_count))) "
+        "INSERT INTO filler SELECT randomblob(4000) FROM n");
+    ASSERT_EQ(readInteger(database, "PRAGMA page_count"), 256);
+    sentinel::MonitoringConfig config;
+    config.maxDatabaseSizeMiB = 1;
+    auto runtime = inputs();
+    runtime.createEngine = [&] {
+        return std::make_unique<ControlledCollection>(detail::createWindowsEngine(config, database), pass);
+    };
+    Monitor monitor(config, directory / "diagnostics.log", std::move(runtime));
+    // Each time there is no room, the oldest 256 ticks go, which twice cuts a block.
+    for (std::uint64_t saves = 1; readInteger(database, "SELECT count(*) FROM tick_blocks") > 1; ++saves) {
+        ASSERT_LT(saves, 1000u);
+        now = std::chrono::steady_clock::time_point{std::chrono::seconds(4100 + saves)};
+        monitor.poll();
+        ASSERT_EQ(monitor.read().health.state, MonitoringState::Operating) << monitor.read().health.lastFailure->message;
+        ASSERT_EQ(monitor.read().snapshot->sequence, saves);
+    }
+    EXPECT_EQ(monitor.read().generation, 1u);
+    const auto failures = failuresOf(monitor, "summarizing");
+    // Not once for every block that is cut.
+    ASSERT_EQ(failures.size(), 1u);
+    EXPECT_NE(failures.front().message.find("no summary"), std::string::npos) << failures.front().message;
 }
 
 TEST_F(MonitoringTest, MaintenanceFailuresPublishButUnresolvedCommitsDoNot) {

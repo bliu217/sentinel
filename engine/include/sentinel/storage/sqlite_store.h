@@ -41,6 +41,12 @@ struct WriteResult {
     std::optional<int> maintenanceCode;
 };
 
+/** Why some maintenance could not be done, with the SQLite result code when SQLite refused it. */
+struct MaintenanceFailure {
+    std::string error;
+    std::optional<int> code;
+};
+
 /** SQLite's own `PRAGMA synchronous` levels. */
 enum class Synchronous { Off = 0, Normal = 1, Full = 2, Extra = 3 };
 
@@ -298,6 +304,9 @@ public:
      * could hold is before `cutoff`. Its description is saved twice, in its row and in an index; only
      * when both are damaged is its age unknown, and the block never deleted. Damage to one is repaired from
      * the other when it stands in the way of deleting.
+     *
+     * What is left of a block that is cut gets new history summaries. Failing to save these does not stop the
+     * deletion: `takeSummaryFailure` tells of it, and queries read the ticks instead.
      */
     void pruneBefore(std::chrono::system_clock::time_point cutoff);
     /**
@@ -351,6 +360,11 @@ public:
         std::int64_t afterUtcMilliseconds = INT64_MIN,
         std::int64_t afterId = 0,
         std::int64_t limit = 256) const;
+    /**
+     * The last failure to keep history summaries up to date while ticks were deleted, by retention, for the size
+     * cap or to make room for a save, or nothing when there was none since the last call.
+     */
+    [[nodiscard]] std::optional<MaintenanceFailure> takeSummaryFailure() { return std::exchange(summaryFailure_, std::nullopt); }
     [[nodiscard]] const std::string& storeId() const noexcept { return storeId_; }
     /** Report how this owner connection journals and syncs its writes. */
     [[nodiscard]] JournalSettings journalSettings() const;
@@ -374,6 +388,7 @@ private:
     std::uint64_t maxBytes_{};
     std::string storeId_;
     std::function<void(WriteStage)> writeCheckpoint_;
+    std::optional<MaintenanceFailure> summaryFailure_;
     /** The time and id from which to look for ticks to pack: every earlier one is packed, or not to be found. */
     std::pair<std::int64_t, std::int64_t> packFrom_{INT64_MIN, INT64_MIN};
     /** How many pages the write-ahead log held after the last commit, or 0 once all of it was moved. */

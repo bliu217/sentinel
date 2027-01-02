@@ -3377,6 +3377,44 @@ TEST(HistorySummaries, DeletingTicksLeavesSummariesOfExactlyThoseKept) {
     }
 }
 
+TEST(HistorySummaries, TicksAnswerForTheRestOfABlockThatCannotBeSummarized) {
+    TemporaryDirectory directory;
+    const auto databases = saveHistoryInEveryForm(directory.path);
+    const auto questions = askOverLongRange(0, 25 * HOUR);
+    int cutoff = 1100;
+    for (const std::string failure : {"BEFORE DELETE ON history_summaries BEGIN SELECT RAISE(ABORT,'injected'); END",
+            "BEFORE INSERT ON history_summaries BEGIN SELECT RAISE(ABORT,'injected'); END",
+            "AFTER INSERT ON history_summaries BEGIN SELECT RAISE(ABORT,'injected'); END"}) {
+        SCOPED_TRACE(failure);
+        // Cuts a block again each time.
+        cutoff += 20;
+        for (const auto& [state, database] : databases) {
+            SCOPED_TRACE(state);
+            sentinel::storage::SQLiteStore store(database);
+            const bool hasBlocks = state != "unpacked";
+            if (hasBlocks) executeSql(database, ("CREATE TRIGGER failure " + failure).c_str());
+            EXPECT_NO_THROW(store.pruneBefore(at(cutoff)));
+            const auto reported = store.takeSummaryFailure();
+            ASSERT_EQ(reported.has_value(), hasBlocks);
+            if (reported) {
+                EXPECT_NE(reported->error.find("injected"), std::string::npos) << reported->error;
+                EXPECT_EQ(reported->code, SQLITE_CONSTRAINT);
+                executeSql(database, "DROP TRIGGER failure");
+            }
+            EXPECT_FALSE(store.takeSummaryFailure());
+        }
+        expectSameAnswersInEveryForm(databases, questions);
+    }
+    // One that ends the whole transaction is a failure to delete.
+    const auto database = databases.at("packed");
+    const nlohmann::json saved = allTicks(database);
+    sentinel::storage::SQLiteStore store(database);
+    executeSql(database, "CREATE TRIGGER failure BEFORE INSERT ON history_summaries BEGIN SELECT RAISE(ROLLBACK,'injected'); END");
+    EXPECT_THROW(store.pruneBefore(at(cutoff + 20)), sentinel::storage::SQLiteError);
+    EXPECT_FALSE(store.takeSummaryFailure());
+    EXPECT_EQ(allTicks(database), saved);
+}
+
 TEST(HistorySummaries, QueriesGiveUpAtTheirTimeLimitWhileAddingThemUp) {
     TemporaryDirectory directory;
     const auto database = directory.path / "sentinel.db";

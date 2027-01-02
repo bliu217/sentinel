@@ -36,6 +36,11 @@ public:
     /** Remove saved history older than the retention period, measured back from `now`. */
     virtual void applyRetention(std::chrono::system_clock::time_point now) = 0;
     /**
+     * The last failure to keep history summaries up to date while `save` or `applyRetention` deleted ticks, or
+     * nothing when there was none since the last call.
+     */
+    [[nodiscard]] virtual std::optional<storage::MaintenanceFailure> takeSummaryFailure() { return std::nullopt; }
+    /**
      * Pack a little of the history older than an hour at `now`, and give up soon after `shouldStop` returns
      * true. Returns whether there may be more to do. Throws on a failure, which leaves all history as it was.
      */

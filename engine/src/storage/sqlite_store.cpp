@@ -350,8 +350,9 @@ void inTransaction(sqlite3* db, Work&& work) {
  * Delete the ticks up to and including position `last`, packed or not, and their anomalies. A block
  * that holds later ticks too is replaced by one without the deleted ticks. A block that cannot be
  * read goes once `last` is past every tick it could hold. The caller runs this in a transaction.
+ * Returns why history summaries could not be kept up to date, if so; none that is wrong is ever used.
  */
-void deleteTicksThrough(sqlite3* db, TickPosition last);
+[[nodiscard]] std::optional<MaintenanceFailure> deleteTicksThrough(sqlite3* db, TickPosition last);
 
 /** How many ticks the size cap deletes at a time. */
 constexpr std::int64_t DELETED_AT_ONCE = 256;
@@ -672,26 +673,30 @@ void SQLiteStore::forgetGapsBefore(std::int64_t cutoffUtcMilliseconds) {
 }
 
 void SQLiteStore::pruneBefore(Clock::time_point cutoff) {
+    std::optional<MaintenanceFailure> summaryFailure;
     inTransaction(db_, [&] {
-        deleteTicksThrough(db_, {millis(cutoff) - 1, INT64_MAX});
+        summaryFailure = deleteTicksThrough(db_, {millis(cutoff) - 1, INT64_MAX});
         // What no longer has a tick goes by its own time.
         deleteTicklessAnomaliesBefore(db_, millis(cutoff));
         forgetGapsBefore(millis(cutoff));
     });
+    if (summaryFailure) summaryFailure_ = std::move(summaryFailure);
     execute(db_, "PRAGMA incremental_vacuum;");
 }
 
 bool SQLiteStore::deleteOldest() {
     bool isDeleted = false;
+    std::optional<MaintenanceFailure> summaryFailure;
     inTransaction(db_, [&] {
         const std::optional<TickPosition> last = findLastOfOldest(db_, DELETED_AT_ONCE);
         if (!last) return;
-        deleteTicksThrough(db_, *last);
+        summaryFailure = deleteTicksThrough(db_, *last);
         // Anomalies whose tick is already gone stay until retention: the oldest tick kept says
         // nothing about their age limit. Gaps go with the ticks around them.
         if (const auto oldestKept = findFirstTickTime(db_)) forgetGapsBefore(*oldestKept);
         isDeleted = true;
     });
+    if (summaryFailure) summaryFailure_ = std::move(summaryFailure);
     // Deleting from blocks may have passed the cap for a moment. Left in the file, the space it freed
     // would still count as used, and `enforceCap` would delete more than it needs to.
     if (isDeleted) execute(db_, "PRAGMA incremental_vacuum;");
@@ -1351,8 +1356,8 @@ private:
     return block;
 }
 
-/** Create the tables of packed history that do not exist yet. */
-void createPackedHistoryTables(sqlite3* db) {
+/** Create the tables of blocks that do not exist yet. */
+void createBlockTables(sqlite3* db) {
     execute(db, "CREATE TABLE IF NOT EXISTS tick_blocks ("
         "id INTEGER PRIMARY KEY, first_utc_ms INTEGER NOT NULL, tick_count INTEGER NOT NULL,"
         "format_version INTEGER NOT NULL, data_checksum INTEGER NOT NULL, header_checksum INTEGER NOT NULL,"
@@ -1361,10 +1366,14 @@ void createPackedHistoryTables(sqlite3* db) {
         "CREATE INDEX IF NOT EXISTS tick_blocks_header ON tick_blocks(" TICK_BLOCK_HEADER_COLUMNS ");"
         // The packed ticks that have anomalies, so that finding these never needs unpacking.
         "CREATE TABLE IF NOT EXISTS packed_anomaly_ticks (tick_id INTEGER PRIMARY KEY, block_id INTEGER NOT NULL);"
-        "CREATE INDEX IF NOT EXISTS packed_anomaly_ticks_block ON packed_anomaly_ticks(block_id);"
-        // The statistics of each block's ticks. The checksum, of the block's header, tells them from those an
-        // older version left behind when it deleted or cut the block: it does not know this table.
-        "CREATE TABLE IF NOT EXISTS history_summaries ("
+        "CREATE INDEX IF NOT EXISTS packed_anomaly_ticks_block ON packed_anomaly_ticks(block_id);");
+}
+
+/** Create the table of history summaries if it does not exist yet. */
+void createSummaryTable(sqlite3* db) {
+    // The checksum, of the block's header, tells a block's summaries from those left behind when it was cut, or
+    // deleted and its id used again: an older version does not know this table, and deleting them can fail.
+    execute(db, "CREATE TABLE IF NOT EXISTS history_summaries ("
         "id INTEGER PRIMARY KEY, stretch_utc_ms INTEGER NOT NULL, tick_count INTEGER NOT NULL,"
         "block_id INTEGER, block_checksum INTEGER, format_version INTEGER NOT NULL, checksum INTEGER NOT NULL,"
         "data BLOB NOT NULL);"
@@ -1380,41 +1389,58 @@ void bindHeader(Statement& statement, const TickBlockHeader& header) {
     statement.bind(5, header.headerChecksum);
 }
 
-/** A block and the summaries of its ticks, which are saved and deleted together. */
-struct SummarizedBlock {
-    EncodedTickBlock block;
-    std::vector<EncodedSummary> summaries;
-};
+/** Save `block` as a new block, or as block `id`, which must not exist. Returns its id. */
+std::int64_t insertTickBlock(sqlite3* db, const EncodedTickBlock& block, std::optional<std::int64_t> id = std::nullopt) {
+    Statement insert(db, "INSERT INTO tick_blocks(" TICK_BLOCK_HEADER_COLUMNS ",data,id) VALUES(?1,?2,?3,?4,?5,?6,?7)");
+    bindHeader(insert, block.header);
+    insert.bind(6, std::span(block.data));
+    if (id) insert.bind(7, *id);
+    insert.stepDone();
+    return id.value_or(sqlite3_last_insert_rowid(db));
+}
 
-[[nodiscard]] SummarizedBlock encodeWithSummaries(const TickBlock& block) {
-    SummarizedBlock encoded{.block = encodeTickBlock(block)};
-    for (const HistorySummary& summary : summarizeHistory(block)) encoded.summaries.push_back(encodeSummary(summary));
+[[nodiscard]] std::vector<EncodedSummary> encodeSummaries(const TickBlock& block) {
+    std::vector<EncodedSummary> encoded;
+    for (const HistorySummary& summary : summarizeHistory(block)) encoded.push_back(encodeSummary(summary));
     return encoded;
 }
 
-/** Save `encoded` as a new block, or as block `id`, which must not exist. Returns its id. */
-std::int64_t insertTickBlock(sqlite3* db, const SummarizedBlock& encoded, std::optional<std::int64_t> id = std::nullopt) {
-    Statement insert(db, "INSERT INTO tick_blocks(" TICK_BLOCK_HEADER_COLUMNS ",data,id) VALUES(?1,?2,?3,?4,?5,?6,?7)");
-    const TickBlockHeader& header = encoded.block.header;
-    bindHeader(insert, header);
-    insert.bind(6, std::span(encoded.block.data));
-    if (id) insert.bind(7, *id);
-    insert.stepDone();
-    const std::int64_t blockId = id.value_or(sqlite3_last_insert_rowid(db));
-    Statement summarize(db, "INSERT INTO history_summaries(stretch_utc_ms,tick_count,block_id,block_checksum,"
+/** Save `summaries` as those of the block `entry` describes. */
+void insertSummaries(sqlite3* db, const TickBlockEntry& entry, const std::vector<EncodedSummary>& summaries) {
+    Statement insert(db, "INSERT INTO history_summaries(stretch_utc_ms,tick_count,block_id,block_checksum,"
         "format_version,checksum,data) VALUES(?1,?2,?3,?4,?5,?6,?7)");
-    for (const EncodedSummary& summary : encoded.summaries) {
-        summarize.bind(1, summary.stretchUtcMilliseconds);
-        summarize.bind(2, summary.tickCount);
-        summarize.bind(3, blockId);
-        summarize.bind(4, header.headerChecksum);
-        summarize.bind(5, summary.formatVersion);
-        summarize.bind(6, summary.checksum);
-        summarize.bind(7, std::span(summary.data));
-        summarize.stepDone();
-        summarize.reset();
+    for (const EncodedSummary& summary : summaries) {
+        insert.bind(1, summary.stretchUtcMilliseconds);
+        insert.bind(2, summary.tickCount);
+        insert.bind(3, entry.id);
+        insert.bind(4, entry.header.headerChecksum);
+        insert.bind(5, summary.formatVersion);
+        insert.bind(6, summary.checksum);
+        insert.bind(7, std::span(summary.data));
+        insert.stepDone();
+        insert.reset();
     }
-    return blockId;
+}
+
+/**
+ * Do `work` on history summaries within the caller's transaction. When it fails, undo it and return why: ticks
+ * have every answer that summaries have, so the transaction can go on without. Throws when the failure ended
+ * the transaction too.
+ */
+template<class Work>
+[[nodiscard]] std::optional<MaintenanceFailure> tryOnSummaries(sqlite3* db, const Work& work) {
+    std::optional<MaintenanceFailure> failure;
+    execute(db, "SAVEPOINT summaries");
+    try {
+        work();
+    } catch (const std::exception& error) {
+        if (sqlite3_get_autocommit(db) != 0) throw;
+        const auto* sqliteError = dynamic_cast<const SQLiteError*>(&error);
+        failure = MaintenanceFailure{error.what(), sqliteError ? std::optional(sqliteError->code()) : std::nullopt};
+        execute(db, "ROLLBACK TO summaries");
+    }
+    execute(db, "RELEASE summaries");
+    return failure;
 }
 
 [[nodiscard]] TickPosition positionOf(const PackedTick& tick) { return {tick.utcMilliseconds, tick.id}; }
@@ -1566,7 +1592,7 @@ void repairBlockIndex(sqlite3* db) {
     }
 }
 
-void deleteTicksThrough(sqlite3* db, TickPosition last) {
+std::optional<MaintenanceFailure> deleteTicksThrough(sqlite3* db, TickPosition last) {
     // An anomaly outlives its tick's row, so it is deleted by its tick's id; its captured process
     // groups follow it by foreign key.
     for (const char* target : {"anomalies WHERE tick_id", "ticks WHERE id"}) {
@@ -1584,9 +1610,9 @@ void deleteTicksThrough(sqlite3* db, TickPosition last) {
     };
     /** The blocks that may hold ticks to delete. */
     std::vector<TickBlockEntry> expiring = findExpiring();
-    if (expiring.empty()) return;
+    if (expiring.empty()) return std::nullopt;
     const SizeLimitLift lift(db);
-    createPackedHistoryTables(db);
+    createBlockTables(db);
     // SQLite deletes no block that its index describes differently, as it can after damage to either.
     if (!isIndexCurrent(db, expiring)) {
         repairBlockIndex(db);
@@ -1597,8 +1623,15 @@ void deleteTicksThrough(sqlite3* db, TickPosition last) {
         remove.bind(1, id);
         remove.stepDone();
     };
-    /** What is left of the blocks that hold later ticks too, with their ids. */
-    std::vector<std::pair<std::int64_t, SummarizedBlock>> rests;
+    /** What is left of a block that holds later ticks too. */
+    struct RestOfBlock {
+        std::int64_t id{};
+        TickBlock ticks;
+        EncodedTickBlock encoded;
+    };
+    std::vector<RestOfBlock> rests;
+    /** The blocks whose row goes, those with a rest included. */
+    std::vector<std::int64_t> deletedIds;
     for (const TickBlockEntry& entry : expiring) {
         /** The block when it also holds later ticks; otherwise all of it goes. */
         std::optional<TickBlock> block;
@@ -1615,16 +1648,25 @@ void deleteTicksThrough(sqlite3* db, TickPosition last) {
                 deleteWhere("packed_anomaly_ticks WHERE tick_id=?1", tick.id);
             }
             removeTicksThrough(*block, last);
-            rests.emplace_back(entry.id, encodeWithSummaries(*block));
+            EncodedTickBlock encoded = encodeTickBlock(*block);
+            rests.push_back({entry.id, std::move(*block), std::move(encoded)});
         } else {
             deleteWhere("anomalies WHERE tick_id IN (SELECT tick_id FROM packed_anomaly_ticks WHERE block_id=?1)", entry.id);
             deleteWhere("packed_anomaly_ticks WHERE block_id=?1", entry.id);
         }
-        deleteWhere("history_summaries WHERE block_id=?1", entry.id);
         deleteWhere("tick_blocks WHERE id=?1", entry.id);
+        deletedIds.push_back(entry.id);
     }
+    const auto failureToDelete = tryOnSummaries(db, [&] {
+        createSummaryTable(db);
+        for (const std::int64_t id : deletedIds) deleteWhere("history_summaries WHERE block_id=?1", id);
+    });
     // Saved last, into the space just freed. Updating the blocks instead would need space for both.
-    for (const auto& [id, rest] : rests) insertTickBlock(db, rest, id);
+    for (const RestOfBlock& rest : rests) insertTickBlock(db, rest.encoded, rest.id);
+    const auto failureToSave = tryOnSummaries(db, [&] {
+        for (const RestOfBlock& rest : rests) insertSummaries(db, {rest.id, rest.encoded.header}, encodeSummaries(rest.ticks));
+    });
+    return failureToDelete ? failureToDelete : failureToSave;
 }
 
 void deleteTicklessAnomaliesBefore(sqlite3* db, std::int64_t cutoffUtcMilliseconds) {
@@ -1744,7 +1786,8 @@ private:
     const TickBlock block = gatherTicks(db, run.firstUtcMilliseconds, run.endUtcMilliseconds);
     if (block.ticks.empty()) return 0;
     stop.check();
-    const SummarizedBlock encoded = encodeWithSummaries(block);
+    const EncodedTickBlock encoded = encodeTickBlock(block);
+    const std::vector<EncodedSummary> summaries = encodeSummaries(block);
     // The rows go first, so a database at its size cap has room for the block. Only the rows:
     // the ticks' anomalies stay, and no foreign key takes them along.
     Statement remove(db, "DELETE FROM ticks WHERE id=?1");
@@ -1756,8 +1799,10 @@ private:
         remove.reset();
     }
     // Created when first needed: a database without blocks gains no pages it may have no room for.
-    createPackedHistoryTables(db);
+    createBlockTables(db);
+    createSummaryTable(db);
     const std::int64_t blockId = insertTickBlock(db, encoded);
+    insertSummaries(db, {blockId, encoded.header}, summaries);
     Statement note(db, "INSERT INTO packed_anomaly_ticks(tick_id,block_id) "
         "SELECT DISTINCT tick_id,?2 FROM anomalies WHERE tick_id=?1");
     for (const PackedTick& tick : block.ticks) {
@@ -1768,7 +1813,7 @@ private:
         note.reset();
     }
     stop.check();
-    return encoded.block.header.tickCount;
+    return encoded.header.tickCount;
 }
 
 /** Thrown to roll back a block that takes the database past its size cap. */
