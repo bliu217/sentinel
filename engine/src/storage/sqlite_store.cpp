@@ -414,7 +414,7 @@ public:
 
     /** Give up here as SQLite does as it works. */
     void check() const {
-        if (shouldStop_ && shouldStop_()) throw SQLiteError(SQLITE_INTERRUPT, "Packing history was stopped");
+        if (shouldStop_ && shouldStop_()) throw SQLiteError(SQLITE_INTERRUPT, "Work on older history was stopped");
     }
 
 private:
@@ -831,7 +831,7 @@ SQLiteStore::SpaceMade SQLiteStore::deleteOldest(SpaceFor purpose, const std::fu
     noteSummaryFailure(std::move(summaryFailure));
     if (!isDeleted) return isRefused ? SpaceMade::NotYet : SpaceMade::None;
     // Deleting from blocks may have passed the cap for a moment. Left in the file, the space it freed
-    // would still count as used, and `enforceCap` would delete more than it needs to.
+    // would still count as used, and `shrinkOnce` would delete more than it needs to.
     execute(db_, "PRAGMA incremental_vacuum;");
     return SpaceMade::Some;
 }
@@ -843,10 +843,6 @@ std::uint64_t SQLiteStore::allocatedBytes() const {
 }
 
 bool SQLiteStore::isOverCap() const { return maxBytes_ != 0 && allocatedBytes() > maxBytes_; }
-
-void SQLiteStore::enforceCap() {
-    while (shrinkOnce()) {}
-}
 
 void SQLiteStore::shrinkBriefly() {
     const bool isNearCap = allocatedBytes() <= maxBytes_ + NEAR_CAP_BYTES;
@@ -1662,7 +1658,6 @@ void createSummaryTable(sqlite3* db) {
         "CREATE INDEX IF NOT EXISTS history_summaries_stretch ON history_summaries(stretch_utc_ms,block_id);");
 }
 
-
 /** Bind `header` to the first five parameters, in the order of TICK_BLOCK_HEADER_COLUMNS. */
 void bindHeader(Statement& statement, const TickBlockHeader& header) {
     statement.bind(1, header.firstUtcMilliseconds);
@@ -1854,7 +1849,7 @@ std::optional<std::int64_t> findLastTickTime(sqlite3* db) {
 /**
  * While it exists, lets the database grow past its size cap. What is left of a block can compress worse
  * than the whole did, and a repaired index can be larger, both by little, but a full database has no page
- * to spare, and deleting must work there. `enforceCap` shrinks the database again.
+ * to spare, and deleting must work there. `shrinkOnce` shrinks the database again.
  */
 class SizeLimitLift {
 public:
@@ -1984,16 +1979,19 @@ std::optional<MaintenanceFailure> deleteTicksThrough(sqlite3* db, TickPosition l
         if (kept.unsummarizedUntil) advanceMetadataTime(db, DETAIL_UNSUMMARIZED_UNTIL, *kept.unsummarizedUntil);
         return failure;
     };
-    // An anomaly outlives its tick's row, so it is deleted by its tick's id; its captured process
-    // groups follow it by foreign key.
-    for (const char* target : {"anomalies WHERE tick_id", "ticks WHERE id"}) {
-        if (isForSpace && std::string_view(target).starts_with("anomalies")) continue;
-        Statement remove(db, (std::string("DELETE FROM ") + target +
-            " IN (SELECT id FROM ticks WHERE (utc_ms,id)<=(?1,?2))").c_str());
-        remove.bind(1, last.first);
-        remove.bind(2, last.second);
+    /** Delete the anomalies whose tick's id `ticks` selects, which for space stay. Their captured process groups go too. */
+    const auto deleteAnomaliesOf = [&](const char* ticks, const auto&... values) {
+        if (isForSpace) return;
+        Statement remove(db, (std::string("DELETE FROM anomalies WHERE tick_id IN (") + ticks + ")").c_str());
+        int parameter = 0;
+        (remove.bind(++parameter, values), ...);
         remove.stepDone();
-    }
+    };
+    deleteAnomaliesOf("SELECT id FROM ticks WHERE (utc_ms,id)<=(?1,?2)", last.first, last.second);
+    Statement removeRows(db, "DELETE FROM ticks WHERE (utc_ms,id)<=(?1,?2)");
+    removeRows.bind(1, last.first);
+    removeRows.bind(2, last.second);
+    removeRows.stepDone();
     TickBlockReader blocks(db);
     const auto findExpiring = [&blocks, last] {
         std::vector<TickBlockEntry> entries = blocks.findDated();
@@ -2036,14 +2034,14 @@ std::optional<MaintenanceFailure> deleteTicksThrough(sqlite3* db, TickPosition l
         if (block) {
             for (const PackedTick& tick : block->ticks) {
                 if (positionOf(tick) > last) break;
-                if (!isForSpace) deleteWhere("anomalies WHERE tick_id=?1", tick.id);
+                deleteAnomaliesOf("?1", tick.id);
                 deleteWhere("packed_anomaly_ticks WHERE tick_id=?1", tick.id);
             }
             removeTicksThrough(*block, last);
             EncodedTickBlock encoded = encodeTickBlock(*block);
             rests.push_back({entry.id, std::move(*block), std::move(encoded)});
         } else {
-            if (!isForSpace) deleteWhere("anomalies WHERE tick_id IN (SELECT tick_id FROM packed_anomaly_ticks WHERE block_id=?1)", entry.id);
+            deleteAnomaliesOf("SELECT tick_id FROM packed_anomaly_ticks WHERE block_id=?1", entry.id);
             deleteWhere("packed_anomaly_ticks WHERE block_id=?1", entry.id);
         }
         deleteWhere("tick_blocks WHERE id=?1", entry.id);
@@ -2101,31 +2099,34 @@ bool deleteOldestTicklessAnomalies(sqlite3* db) {
 constexpr const char* TICKLESS_SUMMARY = "(+block_id IS NULL OR NOT EXISTS (SELECT 1 FROM tick_blocks b "
     "WHERE b.id=block_id AND b.header_checksum=block_checksum))";
 
-std::optional<MaintenanceFailure> deleteTicklessSummariesBefore(sqlite3* db, std::int64_t cutoffUtcMilliseconds) {
-    return tryOnSummaries(db, [&] {
-        if (!hasTable(db, "history_summaries")) return;
-        // For the index that an older version did not make.
-        const SizeLimitLift lift(db);
-        createBlockTables(db);
-        createSummaryTable(db);
-        Statement remove(db, (std::string("DELETE FROM history_summaries WHERE stretch_utc_ms<=?1 AND ") + TICKLESS_SUMMARY).c_str());
-        remove.bind(1, cutoffUtcMilliseconds - SUMMARY_STRETCH.count());
-        remove.stepDone();
-    });
-}
-
-bool deleteOldestTicklessSummaries(sqlite3* db) {
-    if (!hasTable(db, "history_summaries")) return false;
+/**
+ * Delete the summaries that `filter`, with its parameter ?1, selects of those no block has. Returns the start of the
+ * latest stretch among them, or nothing when there were none.
+ */
+[[nodiscard]] std::optional<std::int64_t> deleteTicklessSummaries(sqlite3* db, const std::string& filter, std::int64_t value) {
+    std::optional<std::int64_t> last;
+    if (!hasTable(db, "history_summaries")) return last;
+    // For the index that an older version did not make.
     const SizeLimitLift lift(db);
     createBlockTables(db);
     createSummaryTable(db);
     Statement remove(db, (std::string("DELETE FROM history_summaries WHERE id IN (SELECT id FROM history_summaries WHERE ") +
-        TICKLESS_SUMMARY + " ORDER BY stretch_utc_ms LIMIT ?1) RETURNING stretch_utc_ms").c_str());
-    remove.bind(1, KEPT_ROWS_DELETED_AT_ONCE);
-    std::optional<std::int64_t> lastStretch;
-    while (remove.stepRow()) lastStretch = std::max(lastStretch, std::optional(sqlite3_column_int64(remove.get(), 0)));
-    if (lastStretch) advanceMetadataTime(db, DETAIL_UNSUMMARIZED_UNTIL, *lastStretch + SUMMARY_STRETCH.count());
-    return lastStretch.has_value();
+        TICKLESS_SUMMARY + filter + ") RETURNING stretch_utc_ms").c_str());
+    remove.bind(1, value);
+    while (remove.stepRow()) last = std::max(last, std::optional(sqlite3_column_int64(remove.get(), 0)));
+    return last;
+}
+
+std::optional<MaintenanceFailure> deleteTicklessSummariesBefore(sqlite3* db, std::int64_t cutoffUtcMilliseconds) {
+    return tryOnSummaries(db, [&] {
+        static_cast<void>(deleteTicklessSummaries(db, " AND stretch_utc_ms<=?1", cutoffUtcMilliseconds - SUMMARY_STRETCH.count()));
+    });
+}
+
+bool deleteOldestTicklessSummaries(sqlite3* db) {
+    const auto last = deleteTicklessSummaries(db, " ORDER BY stretch_utc_ms LIMIT ?1", KEPT_ROWS_DELETED_AT_ONCE);
+    if (last) advanceMetadataTime(db, DETAIL_UNSUMMARIZED_UNTIL, *last + SUMMARY_STRETCH.count());
+    return last.has_value();
 }
 
 /** Text compared as `compareOrdinalIgnoringCase` does. SQLite's own NOCASE folds only ASCII letters. */
@@ -2300,14 +2301,14 @@ bool SQLiteStore::findUnsummarizedBlock(const std::function<bool()>& shouldStop)
     const StopCondition stop(db_, shouldStop);
     Statement blocks(db_, ("SELECT first_utc_ms,id," + unsummarizedCondition(db_) + " FROM tick_blocks INDEXED BY tick_blocks_header "
         "WHERE (first_utc_ms,id)>=(?1,?2) ORDER BY first_utc_ms,id").c_str());
-    blocks.bind(1, summarizeFrom_.first);
-    blocks.bind(2, summarizeFrom_.second);
+    blocks.bind(1, lastSearchedBlock_.first);
+    blocks.bind(2, lastSearchedBlock_.second);
     while (blocks.stepRow()) {
-        summarizeFrom_ = {sqlite3_column_int64(blocks.get(), 0), sqlite3_column_int64(blocks.get(), 1)};
+        lastSearchedBlock_ = {sqlite3_column_int64(blocks.get(), 0), sqlite3_column_int64(blocks.get(), 1)};
         if (sqlite3_column_int(blocks.get(), 2) != 0) return true;
     }
     // Every new block gets its summaries when it is made.
-    summarizeFrom_ = {INT64_MAX, INT64_MAX};
+    lastSearchedBlock_ = {INT64_MAX, INT64_MAX};
     return false;
 }
 
@@ -2319,7 +2320,7 @@ bool SQLiteStore::summarizeBlock(const std::function<bool()>& shouldStop) {
         inTransaction(db_, [&] {
             const StopCondition stop(db_, shouldStop);
             TickBlockReader blocks(db_);
-            const TickBlockEntry entry{summarizeFrom_.second, blocks.readRowHeader(summarizeFrom_.second)};
+            const TickBlockEntry entry{lastSearchedBlock_.second, blocks.readRowHeader(lastSearchedBlock_.second)};
             const std::optional<TickBlock> block = blocks.readIfReadable(entry);
             // Nothing can be made of one that cannot be read.
             if (!block) return;
@@ -2336,12 +2337,12 @@ bool SQLiteStore::summarizeBlock(const std::function<bool()>& shouldStop) {
     } catch (const NoRoomForBlock&) {
         return false;
     }
-    leaveUnsummarized();
+    passFoundBlock();
     return true;
 }
 
-void SQLiteStore::leaveUnsummarized(std::optional<MaintenanceFailure> failure) {
-    ++summarizeFrom_.second;
+void SQLiteStore::passFoundBlock(std::optional<MaintenanceFailure> failure) {
+    ++lastSearchedBlock_.second;
     noteSummaryFailure(std::move(failure));
 }
 
@@ -2350,7 +2351,7 @@ bool SQLiteStore::makeRoom(const std::function<bool()>& shouldStop) { return del
 bool SQLiteStore::hasMissedSummaries() const noexcept { return hasMissedSummaries_; }
 
 void SQLiteStore::findMissedSummaries() {
-    summarizeFrom_ = {INT64_MIN, INT64_MIN};
+    lastSearchedBlock_ = {INT64_MIN, INT64_MIN};
     hasMissedSummaries_ = false;
 }
 
@@ -2386,15 +2387,7 @@ void SQLiteStore::emptyLog() {
 bool SQLiteStore::isLogLong() const noexcept { return logPages_ >= LONG_LOG_PAGES; }
 
 bool HistoryPacker::step(Clock::time_point now, const std::function<bool()>& shouldStop) {
-    // Left over from an earlier step, or from saves.
-    if (isCleanupDue_ || store_.isLogLong()) {
-        // Were it to fail for good, packing would still go on.
-        isCleanupDue_ = false;
-        isCleanupDue_ = !cleanUp(shouldStop);
-        // On a slow disk it has the step to itself: what time is left would not do for packing. While a reader
-        // keeps the log long, nothing is packed, which would make it longer still.
-        if (isCleanupDue_ || store_.isLogLong() || halvings_ != 0) return true;
-    }
+    if (cleanUpFirst(shouldStop)) return true;
     if (store_.isOverCap() && shrink(shouldStop)) return true;
     std::optional<TickRun> run;
     try {
@@ -2405,30 +2398,45 @@ bool HistoryPacker::step(Clock::time_point now, const std::function<bool()>& sho
         throw;
     }
     if (!run) return summarizeNext(now, shouldStop);
+    pack(*run, now, shouldStop);
+    return true;
+}
+
+bool HistoryPacker::cleanUpFirst(const std::function<bool()>& shouldStop) {
+    if (!isCleanupDue_ && !store_.isLogLong()) return false;
+    // Were it to fail for good, packing would still go on.
+    isCleanupDue_ = false;
+    isCleanupDue_ = !cleanUp(shouldStop);
+    // On a slow disk it has the step to itself: what time is left would not do for packing. While a reader
+    // keeps the log long, nothing is packed, which would make it longer still.
+    return isCleanupDue_ || store_.isLogLong() || halvings_ != 0;
+}
+
+void HistoryPacker::pack(const TickRun& run, Clock::time_point now, const std::function<bool()>& shouldStop) {
     try {
-        if (!store_.packTicks(*run, shouldStop)) {
+        if (!store_.packTicks(run, shouldStop)) {
             // A few ticks on their own can take more space packed, which a database at its cap does not have.
             // Newer ticks make that space when they are packed, so this is no failure.
-            passOver(*run, now);
-            return true;
+            passOver(run, now);
+            return;
         }
     } catch (const SQLiteError& error) {
         // Another connection's lock says nothing about these ticks.
         if (error.code() == SQLITE_BUSY) throw;
         if (error.code() == SQLITE_INTERRUPT) {
             shortenRuns();
-            if (++cutShortCount_ < CUT_SHORT_LIMIT) return true;
+            if (++cutShortCount_ < CUT_SHORT_LIMIT) return;
             cutShortCount_ = 0;
-            passOver(*run, now);
+            passOver(run, now);
             throw SQLiteError(SQLITE_INTERRUPT, "Packing older history does not finish in the time between sampling passes");
         }
-        passOver(*run, now);
+        passOver(run, now);
         throw;
     } catch (...) {
-        passOver(*run, now);
+        passOver(run, now);
         throw;
     }
-    removePassedOver(*run);
+    removePassedOver(run);
     cutShortCount_ = 0;
     if (halvings_ == 0) {
         isCleanupDue_ = !cleanUp(shouldStop);
@@ -2440,7 +2448,6 @@ bool HistoryPacker::step(Clock::time_point now, const std::function<bool()>& sho
             --halvings_;
         }
     }
-    return true;
 }
 
 bool HistoryPacker::shrink(const std::function<bool()>& shouldStop) {
@@ -2454,8 +2461,10 @@ bool HistoryPacker::shrink(const std::function<bool()>& shouldStop) {
         // Saving reports it. Packing may still make room.
     } catch (const SQLiteError& error) {
         // Saves go on making room, however little time there is between them.
-        if (error.code() != SQLITE_INTERRUPT) throw;
+        if (error.code() != SQLITE_INTERRUPT) throw ShrinkFailure(error.what(), error.code());
         hasShrunk = true;
+    } catch (const std::exception& error) {
+        throw ShrinkFailure(error.what(), std::nullopt);
     }
     return hasShrunk;
 }
@@ -2463,7 +2472,7 @@ bool HistoryPacker::shrink(const std::function<bool()>& shouldStop) {
 bool HistoryPacker::summarizeNext(Clock::time_point now, const std::function<bool()>& shouldStop) {
     const auto leaveFailed = [this](const std::exception& error, std::optional<int> code) {
         summaryCutShortCount_ = 0;
-        store_.leaveUnsummarized(MaintenanceFailure{error.what(), code});
+        store_.passFoundBlock(MaintenanceFailure{error.what(), code});
     };
     try {
         if (!store_.findUnsummarizedBlock(shouldStop)) {
@@ -2479,7 +2488,7 @@ bool HistoryPacker::summarizeNext(Clock::time_point now, const std::function<boo
             return false;
         }
         // Without room the oldest history makes some, as for a tick. The block may be in it.
-        if (!store_.summarizeBlock(shouldStop) && !store_.makeRoom(shouldStop)) store_.leaveUnsummarized();
+        if (!store_.summarizeBlock(shouldStop) && !store_.makeRoom(shouldStop)) store_.passFoundBlock();
         summaryCutShortCount_ = 0;
     } catch (const SQLiteError& error) {
         // Another connection's lock says nothing about this block.

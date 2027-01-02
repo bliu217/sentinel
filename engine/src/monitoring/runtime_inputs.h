@@ -41,8 +41,10 @@ public:
      */
     [[nodiscard]] virtual std::optional<storage::MaintenanceFailure> takeSummaryFailure() { return std::nullopt; }
     /**
-     * Pack a little of the history older than an hour at `now`, or summarize what an older version packed, or delete
-     * the oldest when the database is over its size cap. Gives up soon after `shouldStop` returns true. Returns whether there may be more to do. Throws on a failure, which leaves all history as it was.
+     * Do a little of what keeps history small: delete the oldest when the database is over its size cap, pack history
+     * older than an hour at `now`, or summarize what an older version packed. Gives up soon after `shouldStop` returns
+     * true. Returns whether there may be more to do. Throws `ShrinkFailure` when deleting fails and another exception
+     * when packing does. What failed changed nothing, but something deleted before it in the same call stays deleted.
      */
     [[nodiscard]] virtual bool packHistory(std::chrono::system_clock::time_point now,
         const std::function<bool()>& shouldStop) = 0;

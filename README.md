@@ -191,6 +191,8 @@ summarized, so a week or a month still has its CPU, memory, rankings and anomali
 - **An episode** whose ticks are gone keeps its start, end and captured process groups, and has no `peak`. When only some of
   its ticks are gone, `peak` is that of the others and says so with `isPartial`.
 - **`archive add`** still copies such an anomaly, with `system` null, as that was its tick's. It copies no sample of a deleted tick.
+- **A failure to delete** between sampling passes is reported as `persistence` / `shrinking`, the same one at most once a
+  day, and tried again.
 - **Lowering the limit** does not hold up monitoring: the owner deletes a little after each save and between sampling
   passes, and the file stays larger until it is done.
 - **Ticks that cannot be summarized** because of a failure are not deleted, and the file stays a little over the limit, unless a save

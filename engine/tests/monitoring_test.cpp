@@ -1051,7 +1051,7 @@ TEST_F(MonitoringTest, APackingFailureIsReportedOnceADayAndRetriedWithoutInterru
     const auto reported = [&] {
         std::vector<Diagnostic> found;
         for (const Diagnostic& item : monitor.read().diagnostics) {
-            if (item.operation == "packing") found.push_back(item);
+            if (item.operation == "packing" || item.operation == "shrinking") found.push_back(item);
         }
         return found;
     };
@@ -1066,22 +1066,29 @@ TEST_F(MonitoringTest, APackingFailureIsReportedOnceADayAndRetriedWithoutInterru
     EXPECT_EQ(monitor.read().generation, 1u);
     EXPECT_EQ(monitor.read().snapshot->sequence, 3600u);
 
-    // Another failure is news; then packing works, and the first failure comes back.
-    attempt = []() -> bool { throw std::runtime_error("Cannot compress data"); };
+    // The same while deleting for space instead says that it was that.
+    attempt = []() -> bool { throw sentinel::storage::ShrinkFailure("disk I/O error", SQLITE_IOERR); };
     runUntil(4300);
     ASSERT_EQ(reported().size(), 2u);
+    EXPECT_EQ(reported().back().operation, "shrinking");
+    EXPECT_EQ(reported().back().code, SQLITE_IOERR);
+
+    // Another failure is news; then packing works, and the first failure comes back.
+    attempt = []() -> bool { throw std::runtime_error("Cannot compress data"); };
+    runUntil(5000);
+    ASSERT_EQ(reported().size(), 3u);
     EXPECT_FALSE(reported().back().code);
     attempt = [] { return true; };
-    runUntil(5000);
+    runUntil(5700);
     const std::size_t before = attempts.size();
-    runUntil(5010);
+    runUntil(5710);
     EXPECT_EQ(attempts.size(), before + 10);
     attempt = []() -> bool { throw sentinel::storage::SQLiteError(SQLITE_IOERR, "disk I/O error"); };
-    runUntil(6000);
-    EXPECT_EQ(reported().size(), 2u);
-    now += 24h;
-    runUntil(6000 + 24 * 3600 + 700);
+    runUntil(6700);
     EXPECT_EQ(reported().size(), 3u);
+    now += 24h;
+    runUntil(6700 + 24 * 3600 + 700);
+    EXPECT_EQ(reported().size(), 4u);
 }
 
 namespace {

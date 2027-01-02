@@ -151,6 +151,11 @@ std::int64_t packOldestTicks(sentinel::storage::SQLiteStore& store, std::chrono:
     return run ? store.packTicks(*run, shouldStop).value() : 0;
 }
 
+/** Have `store` delete what it must to fit its size cap, all at once. */
+void shrinkToCap(sentinel::storage::SQLiteStore& store) {
+    while (store.shrinkOnce()) {}
+}
+
 [[nodiscard]] std::int64_t countRows(const std::filesystem::path& database, const std::string& tableAndFilter) {
     return readInteger(database, "SELECT count(*) FROM " + tableAndFilter);
 }
@@ -2353,7 +2358,7 @@ TEST(PackedHistoryDeletion, CuttingABlockOfAFullDatabaseSucceedsAlsoWhenTheRestT
         ++grown;
         // The owner enforces the cap right after retention, and the latest tick is still kept.
         sentinel::storage::SQLiteStore store(database, size);
-        store.enforceCap();
+        shrinkToCap(store);
         EXPECT_EQ(allTicks(database), nlohmann::json::array({expected.back()}));
         executeSql(database, "PRAGMA wal_checkpoint(TRUNCATE)");
         EXPECT_LE(std::filesystem::file_size(database), size);
@@ -2372,7 +2377,7 @@ TEST(PackedHistoryDeletion, TheSizeCapAlwaysKeepsTheLatestTick) {
     }
     const nlohmann::json saved = allTicks(database);
     sentinel::storage::SQLiteStore store(database, 128 * 1024);
-    EXPECT_THROW(store.enforceCap(), std::runtime_error);
+    EXPECT_THROW(shrinkToCap(store), std::runtime_error);
     EXPECT_EQ(allTicks(database), nlohmann::json::array({saved.back()}));
 }
 
@@ -2652,7 +2657,7 @@ TEST(PackedHistoryDeletion, TheSizeCapKeepsTheLatestReadableTickBesideAnUnreadab
     }
     executeSql(database, "UPDATE tick_blocks SET data=x'00'; CREATE TABLE filler AS SELECT randomblob(150000)");
     sentinel::storage::SQLiteStore store(database, 128 * 1024);
-    EXPECT_THROW(store.enforceCap(), std::runtime_error);
+    EXPECT_THROW(shrinkToCap(store), std::runtime_error);
     EXPECT_EQ(countRows(database, "ticks"), 1);
     EXPECT_EQ(countRows(database, "ticks WHERE utc_ms=1320000"), 1);
 }
@@ -3606,7 +3611,7 @@ void deleteForSpaceUntil(const std::filesystem::path& database, int second) {
         const std::int64_t oldest = findOldestTick(database);
         { const sentinel::storage::SQLiteStore trimmed(database); }
         sentinel::storage::SQLiteStore store(database, checkpointedSize(database) - 4096);
-        store.enforceCap();
+        shrinkToCap(store);
         ASSERT_FALSE(store.takeSummaryFailure());
         ASSERT_GT(findOldestTick(database), oldest);
     }
@@ -3961,7 +3966,7 @@ TEST(KeptHistory, TicksThatCannotBeSummarizedStayUntilASaveNeedsTheirRoom) {
         "CREATE TRIGGER failure2 BEFORE UPDATE ON history_summaries BEGIN SELECT RAISE(ABORT,'no summary'); END");
     const nlohmann::json saved = allHistory(database);
     sentinel::storage::SQLiteStore store(database, capBytes);
-    store.enforceCap();
+    shrinkToCap(store);
     ASSERT_TRUE(store.takeSummaryFailure());
     EXPECT_EQ(allHistory(database), saved);
     for (int second = 2600; allTicks(database).front() == saved.at("ticks").front(); ++second) {
@@ -3974,7 +3979,7 @@ TEST(KeptHistory, TicksThatCannotBeSummarizedStayUntilASaveNeedsTheirRoom) {
     EXPECT_EQ(detailDeleted(database), nlohmann::json::array({{{"startUtcMs", 1'000'000}, {"endUtcMs", findOldestTick(database) - 999}}}));
 
     executeSql(database, "DROP TRIGGER failure; DROP TRIGGER failure2");
-    store.enforceCap();
+    shrinkToCap(store);
     EXPECT_FALSE(store.takeSummaryFailure());
     EXPECT_LE(checkpointedSize(database), capBytes);
 }
@@ -4063,6 +4068,27 @@ TEST(KeptHistory, ALoweredSizeLimitIsReachedALittleAtATimeAndGivesWayToSampling)
     EXPECT_LE(checkpointedSize(database), capBytes);
     EXPECT_EQ(askHistory(database, "topProcessGroups", {{"from", 0}, {"to", 25 * HOUR}, {"metric", "Cpu"}, {"limit", 1}})
         .at("groups")[0].at("tickCount"), 5001);
+}
+
+TEST(KeptHistory, FailingToDeleteForSpaceBetweenSavesIsToldFromFailingToPackAndLosesNothing) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    {
+        sentinel::storage::SQLiteStore store(database);
+        saveNoisyTicks(store, 1000, 2000);
+    }
+    executeSql(database, "CREATE TRIGGER failure BEFORE DELETE ON ticks BEGIN SELECT RAISE(ABORT,'cannot delete'); END");
+    const nlohmann::json saved = allHistory(database);
+    sentinel::storage::SQLiteStore store(database, 256 * 1024);
+    sentinel::storage::HistoryPacker packer(store);
+    try {
+        static_cast<void>(packer.step(at(1'000'000)));
+        ADD_FAILURE() << "Did not fail";
+    } catch (const sentinel::storage::ShrinkFailure& failure) {
+        EXPECT_NE(std::string(failure.what()).find("cannot delete"), std::string::npos) << failure.what();
+        EXPECT_EQ(failure.code(), SQLITE_CONSTRAINT);
+    }
+    EXPECT_EQ(allHistory(database), saved);
 }
 
 TEST(KeptHistory, AnOwnerThatStartsAfterItsOlderTicksWereDeletedRecordsTheGapSinceTheLatest) {

@@ -498,6 +498,9 @@ struct Monitor::Impl {
             reportSummaryFailure();
             packingFailureCount = 0;
             rest = hasMore ? SteadyClock::duration(PACKING_INTERVAL) : PACKING_IDLE_INTERVAL;
+        } catch (const storage::ShrinkFailure& error) {
+            reportUnlessRepeated("shrinking", error.what(), error.code());
+            rest = waitAfterPackingFailures(++packingFailureCount);
         } catch (const storage::SQLiteError& error) {
             reportUnlessRepeated("packing", error.what(), error.code());
             rest = waitAfterPackingFailures(++packingFailureCount);
