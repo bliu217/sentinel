@@ -152,8 +152,9 @@ void transferSummary(Stream& stream, HistorySummary& summary, std::vector<GroupR
         if (!lowest) continue;
         transferCountValue(stream, lowest->coverage.processCount);
         transferDifference(stream, lowest->coverage.measuredProcessCount, lowest->coverage.processCount);
-        // Works out the share again.
-        *lowest = {lowest->coverage, lowest->tick};
+        // Worked out again rather than saved.
+        lowest->share = static_cast<double>(lowest->coverage.measuredProcessCount)
+            / static_cast<double>(lowest->coverage.processCount);
     }
     for (std::uint64_t GroupReferences::* const index : {&GroupReferences::coverageTick, &GroupReferences::mostPrivateTick,
             &GroupReferences::mostPrivateName, &GroupReferences::firstTick, &GroupReferences::firstName}) {

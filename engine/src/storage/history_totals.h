@@ -38,24 +38,36 @@ struct MeasurementTotal {
     /** What rounding has left out of `roundedSum`. */
     double lost{};
 
-    void add(T value) { add({.count = 1, .minimum = value, .maximum = value, .roundedSum = static_cast<double>(value)}); }
+    void add(T value) {
+        minimum = count == 0 ? value : std::min(minimum, value);
+        maximum = count == 0 ? value : std::max(maximum, value);
+        ++count;
+        addToSum(static_cast<double>(value));
+    }
     void add(const MeasurementTotal& other) {
         if (other.count == 0) return;
         minimum = count == 0 ? other.minimum : std::min(minimum, other.minimum);
         maximum = count == 0 ? other.maximum : std::max(maximum, other.maximum);
         count += other.count;
-        // Neumaier's compensated sum, as SQLite's TOTAL uses, so a long run of ticks does not build up
-        // a plain sum's rounding. The average itself is still rounded.
-        const double sum = roundedSum + other.roundedSum;
-        lost += other.lost + (std::abs(roundedSum) >= std::abs(other.roundedSum)
-            ? (roundedSum - sum) + other.roundedSum : (other.roundedSum - sum) + roundedSum);
-        roundedSum = sum;
+        addToSum(other.roundedSum);
+        lost += other.lost;
     }
     [[nodiscard]] double sum() const { return roundedSum + lost; }
     /** Absent when nothing was added. */
     [[nodiscard]] std::optional<MeasurementSummary<T>> summarize() const {
         if (count == 0) return std::nullopt;
         return MeasurementSummary<T>{minimum, sum() / static_cast<double>(count), maximum};
+    }
+
+private:
+    /**
+     * Neumaier's compensated sum, as SQLite's TOTAL uses, so a long run of ticks does not build up
+     * a plain sum's rounding. The average itself is still rounded.
+     */
+    void addToSum(double added) {
+        const double sum = roundedSum + added;
+        lost += std::abs(roundedSum) >= std::abs(added) ? (roundedSum - sum) + added : (added - sum) + roundedSum;
+        roundedSum = sum;
     }
 };
 
@@ -87,7 +99,7 @@ struct CoverageOfTick {
     ProcessGroupCoverage coverage;
     TickPosition tick;
     /** Of the members, those measured. */
-    double share{static_cast<double>(coverage.measuredProcessCount) / static_cast<double>(coverage.processCount)};
+    double share{};
 };
 
 /** Totals what ticks saved of a process group. */
@@ -102,7 +114,7 @@ struct ProcessGroupTotal {
     std::optional<CoverageOfTick> lowestCoverage;
 
     /** Add what the tick at `tick` saved of the group. */
-    void add(const SavedGroupValues& saved, TickPosition tick) {
+    void add(const SavedGroupValues& saved, const TickPosition& tick) {
         ++savedCount;
         // A pass on which no member was measured counts toward memory but not CPU.
         if (saved.cpuPercent) cpuUsagePercent.add(*saved.cpuPercent);
@@ -110,7 +122,7 @@ struct ProcessGroupTotal {
         privateBytes.add(saved.privateBytes);
         if (!saved.measuredProcessCount) hasUnknownCoverage = true;
         // A tick without members has no measured share, so it is never the lowest.
-        else if (saved.processCount > 0) addCoverage({{*saved.measuredProcessCount, saved.processCount}, tick});
+        else if (saved.processCount > 0) addCoverage({*saved.measuredProcessCount, saved.processCount}, tick);
     }
     void add(const ProcessGroupTotal& other) {
         savedCount += other.savedCount;
@@ -118,7 +130,7 @@ struct ProcessGroupTotal {
         workingSetBytes.add(other.workingSetBytes);
         privateBytes.add(other.privateBytes);
         hasUnknownCoverage |= other.hasUnknownCoverage;
-        if (other.lowestCoverage) addCoverage(*other.lowestCoverage);
+        if (other.lowestCoverage) addCoverage(other.lowestCoverage->coverage, other.lowestCoverage->tick);
     }
     [[nodiscard]] ProcessGroupStatistics summarize() const {
         return {.tickCount = savedCount, .cpuUsagePercent = cpuUsagePercent.summarize(),
@@ -132,10 +144,14 @@ struct ProcessGroupTotal {
     }
 
 private:
-    void addCoverage(const CoverageOfTick& added) {
-        if (lowestCoverage && added.share > lowestCoverage->share) return;
-        if (lowestCoverage && added.share == lowestCoverage->share && added.tick >= lowestCoverage->tick) return;
-        lowestCoverage = added;
+    void addCoverage(const ProcessGroupCoverage& coverage, const TickPosition& tick) {
+        const double share = static_cast<double>(coverage.measuredProcessCount)
+            / static_cast<double>(coverage.processCount);
+        if (lowestCoverage) {
+            if (share > lowestCoverage->share) return;
+            if (share == lowestCoverage->share && tick >= lowestCoverage->tick) return;
+        }
+        lowestCoverage = {coverage, tick, share};
     }
 };
 
@@ -157,7 +173,7 @@ struct GroupPresence {
     std::optional<NameOfTick> first;
 
     /** Count the tick at `tick`, which saved the group as `name`. Calls for one tick come one after another. */
-    void add(const std::string& name, TickPosition tick) {
+    void add(const std::string& name, const TickPosition& tick) {
         if (lastTick_ == tick) return;
         lastTick_ = tick;
         ++tickCount;
@@ -179,7 +195,7 @@ struct GroupTotal {
     /** From the tick with the most private bytes, the earliest when several have it. Absent before the first tick. */
     std::optional<NameOfTick> name;
 
-    void add(const std::string& savedName, TickPosition tick, const SavedGroupValues& saved) {
+    void add(const std::string& savedName, const TickPosition& tick, const SavedGroupValues& saved) {
         if (isNamedBy(saved.privateBytes, tick)) name = {savedName, tick};
         total.add(saved, tick);
     }
@@ -189,9 +205,10 @@ struct GroupTotal {
     }
 
 private:
-    [[nodiscard]] bool isNamedBy(std::int64_t privateBytes, TickPosition tick) const {
+    [[nodiscard]] bool isNamedBy(std::int64_t privateBytes, const TickPosition& tick) const {
         if (!name || privateBytes > total.privateBytes.maximum) return true;
-        return privateBytes == total.privateBytes.maximum && tick < name->tick;
+        // The tick first: ticks are mostly added in order, so that is hardly ever true and costs least.
+        return tick < name->tick && privateBytes == total.privateBytes.maximum;
     }
 };
 
