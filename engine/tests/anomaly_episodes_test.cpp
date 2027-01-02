@@ -524,7 +524,9 @@ TEST_F(AnomalyEpisodeTicksTest, AnEpisodeHasNoTicksThatWereSavedAfterItAtItsTime
 }
 
 TEST_F(AnomalyEpisodeTicksTest, AnEpisodeHasNoTicksThatWereSavedBeforeItAtItsTimes) {
-    passesAt(1100, 1110, 20);
+    passesAt(1100, 1105, 20);
+    passAt(1105, 100); // When the episode will start.
+    passesAt(1106, 1110, 20);
     passAt(1110, 100);
     passesAt(1111, 1200, 20);
     clockOffset = -100s;
@@ -611,6 +613,15 @@ TEST_F(AnomalyEpisodePagesTest, AnEpisodeWhoseStartIsNoLongerSavedSaysSoAndGives
     EXPECT_EQ(episodesIn(130, 135), json::array());
     EXPECT_EQ(episodesIn(50, 115), json::array()) << "nothing saved shows that it held then";
     EXPECT_EQ(readAllPages({{"from", 0}, {"to", 1'000'000}}, 1), episodesIn(0, 1'000));
+}
+
+TEST_F(AnomalyEpisodeTicksTest, AnEpisodeKeepsTheTicksThatRetentionLeftAroundItsStart) {
+    passesAt(100, 101, 95);
+    passAt(101, 99);
+    passesAt(102, 110, 92);
+    passesAt(110, 115, 20);
+    SQLiteStore(database).pruneBefore(std::chrono::system_clock::time_point{101s}); // Its start is saved with second 102.
+    EXPECT_EQ(outlineHoweverPacked(0, 1'000), json::parse(R"([[100000, 110000, "Observed", null, 99.0]])"));
 }
 
 TEST_F(AnomalyEpisodePagesTest, EpisodesInProgressWhoseStartsAreNoLongerSavedAreStillReturned) {

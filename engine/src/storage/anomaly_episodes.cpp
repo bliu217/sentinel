@@ -170,15 +170,15 @@ bool EpisodeTicks::begin(const EpisodeTick& tick) {
         if (state.lastId && tick.id <= *state.lastId) return false;
         state.lastId = tick.id;
         hold(tick);
-        if (state.held.size() > CONFIRMATION_SAMPLES) state.held.erase(state.held.begin());
         return false;
     }
     if (tick.id == started.tickId) {
         hold(tick);
-        const auto first = std::ranges::find(state.held, started.anomaly.occurredUtcMilliseconds, &Sample::measuredUtcMilliseconds);
-        state.isMissingTicks = first == state.held.end();
-        // Without the first one, only the last one is sure to be the episode's.
-        state.held.erase(state.held.begin(), state.isMissingTicks && !state.held.empty() ? std::prev(state.held.end()) : first);
+        const std::int64_t start = started.anomaly.occurredUtcMilliseconds;
+        // Not the first one when retention has reached it.
+        const auto first = std::ranges::find_if(state.held, [start](const Sample& sample) { return sample.measuredUtcMilliseconds >= start; });
+        state.isMissingTicks = first == state.held.end() || first->measuredUtcMilliseconds != start;
+        state.held.erase(state.held.begin(), first);
     } else {
         state.held.clear();
         state.isMissingTicks = true;
@@ -194,9 +194,9 @@ void EpisodeTicks::hold(const EpisodeTick& tick) {
     state.held.push_back({.utcMilliseconds = tick.utcMilliseconds, .measuredUtcMilliseconds = millis(tick.system->utcTimestamp),
         .percent = detection::measureUsagePercent(bounds_.type, *tick.system),
         .canBeLaterGeneration = std::exchange(state.canBeLaterGeneration, false)});
-    const bool areTicksKnown = !bounds_.started || state.hasBegun;
-    if (areTicksKnown && state.held.size() > CONFIRMATION_SAMPLES) {
-        take(state.held.front());
+    if (state.held.size() > CONFIRMATION_SAMPLES) {
+        // Until its ticks begin, they are of before it.
+        if (!bounds_.started || state.hasBegun) take(state.held.front());
         state.held.erase(state.held.begin());
     }
 }
