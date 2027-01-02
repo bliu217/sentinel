@@ -284,7 +284,7 @@ recent diagnostics, the latest saved sampling pass (or `snapshot: null` during
 startup), and `episodesInProgress`: each anomaly episode whose start has been saved
 and whose stop has not, with its type, start time, and value at start. The list is
 empty after recovery begins a new monitoring generation, because an episode never
-spans two generations. System and process sources are optional independently;
+spans two generations, and while the owner is `Failed`. System and process sources are optional independently;
 older process values are never substituted. Owner identity, monitoring generation,
 sequence, and UTC timestamps distinguish repeated snapshots, stale evidence,
 recovery, and whole-owner restarts. Monotonic collector timestamps stay within the

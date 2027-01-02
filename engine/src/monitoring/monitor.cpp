@@ -298,6 +298,12 @@ struct Monitor::Impl {
         }
     }
 
+    /** The monitoring generation ended, and nobody will see its episodes end. The caller holds `statusMutex`. */
+    void interruptEpisodes() {
+        status.episodesInProgress.clear();
+        episodesBeingSaved.clear();
+    }
+
     void scheduleRecovery(const std::string& error, std::optional<int> code = {}) {
         engine.reset();
         successfulSince.reset();
@@ -311,6 +317,8 @@ struct Monitor::Impl {
             if (status.health.recoveryAttempts == std::size(RECOVERY_DELAYS)) {
                 status.health.state = MonitoringState::Failed;
                 status.health.nextRecoveryUtcMs.reset();
+                // No later generation will begin to say so, but this one is over.
+                interruptEpisodes();
             } else {
                 status.health.state = MonitoringState::Recovering;
                 const std::chrono::seconds delay = RECOVERY_DELAYS[status.health.recoveryAttempts];
@@ -524,8 +532,7 @@ struct Monitor::Impl {
                         const std::lock_guard lock(statusMutex);
                         ++status.health.recoveryAttempts;
                         ++status.generation;
-                        status.episodesInProgress.clear();
-                        episodesBeingSaved.clear();
+                        interruptEpisodes();
                         status.health.nextRecoveryUtcMs.reset();
                         status.health.system = {};
                         status.health.processes = {};

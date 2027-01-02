@@ -370,6 +370,21 @@ TEST_F(AnomalyEpisodesTest, AnEpisodeNeverSpansARecoveryAndIsAnsweredWhileRecove
         [113000, null, "NotObserved", 119000, 99.0]])"));
 }
 
+TEST_F(AnomalyEpisodesTest, AnEpisodeOfAnOwnerThatFailedHasNoObservedEndAlsoWithoutAnotherRecoveryAttempt) {
+    isSavingRefused = true;
+    for (const int second : {100, 101, 103}) passAt(second, 20);
+    isSavingRefused = false;
+    passesAt(107, 113, 95); // The last attempt works, and no other is allowed for a minute.
+    ASSERT_EQ(owner->monitor.state(), MonitoringState::Operating);
+    isSavingRefused = true;
+    passAt(113, 95);
+    ASSERT_EQ(owner->monitor.state(), MonitoringState::Failed);
+
+    EXPECT_EQ(outline(episodesIn(0, 1'000)), json::parse(R"([[107000, null, "NotObserved", 112000, 95.0]])"));
+    EXPECT_EQ(episodesIn(4'000, 5'000), json::array());
+    EXPECT_EQ(MonitoringClient(channel).request("status").result->at("episodesInProgress"), json::array());
+}
+
 TEST_F(AnomalyEpisodesTest, AnEpisodeGoesOnAcrossASuspension) {
     passesAt(100, 110, 95);
     notifyPower(detail::PowerEvent::Suspend);
