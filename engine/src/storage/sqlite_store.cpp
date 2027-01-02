@@ -2417,19 +2417,40 @@ void readEpisodeEvents(sqlite3* db, const EpisodeQuery& query, EpisodeFinder& fi
         .eventsBeforeDeleted = findEventsBeforeDeleted(db)};
 }
 
+/** Numbers owners, by the replay identities they gave their ticks: each starts with the owner's id and a colon. */
+class OwnerNumbers {
+public:
+    /** The same number for the same owner, from 1 on, or 0 when `replayIdentity` names none. */
+    [[nodiscard]] int find(std::string_view replayIdentity) {
+        const std::size_t length = replayIdentity.find(':');
+        if (length == std::string_view::npos) return 0;
+        const std::string_view owner = replayIdentity.substr(0, length);
+        const auto known = numbers_.find(owner);
+        return known != numbers_.end() ? known->second
+            : numbers_.emplace(std::string(owner), static_cast<int>(numbers_.size()) + 1).first->second;
+    }
+
+private:
+    std::map<std::string, int, std::less<>> numbers_;
+};
+
 /** Give the ticks saved within `spans`, packed or not, to `use`, as a `TickSource` does. */
-void readTicksWithin(sqlite3* db, const std::function<bool()>* shouldStop, const std::vector<TimeSpan>& spans,
+void readTicksWithin(sqlite3* db, const std::function<bool()>* shouldStop, const std::vector<TimeSpan>& spans, bool withOwners,
     const std::function<void(const EpisodeTick&)>& use) {
+    OwnerNumbers owners;
     PackedTickReader packedTicks(db, {.fromUtcMilliseconds = spans.front().fromUtcMilliseconds,
-        .toUtcMilliseconds = spans.back().toUtcMilliseconds, .extent = TickBlockExtent::SystemSamples, .isReadToEnd = true,
-        .wanted = spans}, shouldStop);
+        .toUtcMilliseconds = spans.back().toUtcMilliseconds,
+        .extent = withOwners ? TickBlockExtent::Everything : TickBlockExtent::SystemSamples, .isReadToEnd = true, .wanted = spans}, shouldStop);
     const auto usePackedBefore = [&](TickPosition position) {
         while (const auto packed = packedTicks.takeBefore(position)) {
             const PackedTick& tick = packed->tick;
-            use({tick.id, tick.utcMilliseconds, tick.system ? std::optional(unpackSystemSample(*tick.system)) : std::nullopt});
+            use({tick.id, tick.utcMilliseconds, tick.system ? std::optional(unpackSystemSample(*tick.system)) : std::nullopt,
+                withOwners && tick.replayIdentity ? owners.find(*tick.replayIdentity) : 0});
         }
     };
-    Statement rows(db, "SELECT " TICK_COLUMNS " FROM ticks WHERE utc_ms>=?1 AND utc_ms<?2 ORDER BY utc_ms,id");
+    const bool hasIdentities = withOwners && hasColumn(db, "ticks", "replay_identity");
+    Statement rows(db, (std::string("SELECT " TICK_COLUMNS ",") + (hasIdentities ? "replay_identity" : "NULL") +
+        " FROM ticks WHERE utc_ms>=?1 AND utc_ms<?2 ORDER BY utc_ms,id").c_str());
     for (const TimeSpan& span : spans) {
         rows.bind(1, span.fromUtcMilliseconds);
         rows.bind(2, span.toUtcMilliseconds);
@@ -2437,7 +2458,8 @@ void readTicksWithin(sqlite3* db, const std::function<bool()>* shouldStop, const
             sqlite3_stmt* const row = rows.get();
             const TickPosition position{sqlite3_column_int64(row, TickColumn::UTC), sqlite3_column_int64(row, TickColumn::ID)};
             if (!packedTicks.isAtEnd()) usePackedBefore(position);
-            use({position.second, position.first, readSystemSample(rows)});
+            use({position.second, position.first, readSystemSample(rows),
+                hasIdentities ? owners.find(rows.readText(TickColumn::REPLAY_IDENTITY)) : 0});
         }
         rows.reset();
         usePackedBefore({span.toUtcMilliseconds, INT64_MIN});

@@ -8,6 +8,7 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 /**
@@ -31,6 +32,8 @@ struct EpisodeTick {
     std::int64_t id{};
     std::int64_t utcMilliseconds{};
     std::optional<telemetry::SystemSample> system;
+    /** Which owner saved it, as a number that means the same within one read, or 0 when that is unknown or was not asked for. */
+    int owner{};
 };
 
 /** The time from `fromUtcMilliseconds` until `toUtcMilliseconds`. */
@@ -115,11 +118,14 @@ public:
     [[nodiscard]] const std::optional<EpisodePeak>& peak() const noexcept { return reading_.found.peak; }
     /** The last tick on which the episode is known to have held, when its end is not Observed. */
     [[nodiscard]] std::optional<std::int64_t> lastHeld() const;
+    /** The id of the last of its ticks; null without any. */
+    [[nodiscard]] const std::optional<std::int64_t>& lastId() const noexcept { return reading_.found.lastId; }
     /** From the earliest to the latest time of its ticks, which is not its first and last one after the clock was set back. */
     [[nodiscard]] const std::optional<TimeSpan>& times() const noexcept { return reading_.found.times; }
 
 private:
     struct Sample {
+        std::int64_t id{};
         std::int64_t utcMilliseconds{};
         /** When it was measured, a little before its tick was saved. Events have this time. */
         std::int64_t measuredUtcMilliseconds{};
@@ -131,6 +137,7 @@ private:
         std::optional<EpisodePeak> peak;
         std::optional<std::int64_t> lastHeld;
         std::optional<TimeSpan> times;
+        std::optional<std::int64_t> lastId;
     };
     struct Reading {
         Findings found;
@@ -141,8 +148,8 @@ private:
          * only then is it known that they are the first ones of an episode, or no longer its own.
          */
         std::vector<Sample> held;
-        /** `found.lastHeld` before the latest run of samples under the threshold, and how long that run is. */
-        std::optional<std::int64_t> lastHeldBeforeLow;
+        /** What was found before the latest run of samples under the threshold, and how long that run is. */
+        Findings beforeLow;
         std::size_t lowCount{};
         /** Since a place where the generation can have ended. */
         std::size_t highCount{};
@@ -150,6 +157,7 @@ private:
         std::optional<std::int64_t> lastId;
         std::int64_t lastUtcMilliseconds{};
         std::int64_t firstUtcMilliseconds{};
+        int lastOwner{};
         bool hasBegun{};
         bool canBeLaterGeneration{};
         /** A later generation is known to have begun. */
@@ -163,6 +171,7 @@ private:
     /** Take a tick of an episode whose first samples may not be known yet. Returns whether its ticks have begun. */
     [[nodiscard]] bool begin(const EpisodeTick& tick);
     void hold(const EpisodeTick& tick);
+    void takeHeld();
     /** Move a sample that is the episode's into `found`. */
     void take(const Sample& sample);
     [[nodiscard]] bool isAtLastTick() const { return reading_.lastId == bounds_.lastTickId; }
@@ -230,8 +239,11 @@ private:
     std::vector<FoundEpisode> found_;
 };
 
-/** Gives the ticks saved within `spans`, which are in order of time and apart from each other, to `use` in order of time. */
-using TickSource = std::function<void(const std::vector<TimeSpan>& spans, const std::function<void(const EpisodeTick&)>& use)>;
+/**
+ * Gives the ticks saved within `spans`, which are in order of time and apart from each other, to `use` in order of time.
+ * Telling which owner saved each takes longer, so it is done only on request.
+ */
+using TickSource = std::function<void(const std::vector<TimeSpan>& spans, bool withOwners, const std::function<void(const EpisodeTick&)>& use)>;
 
 /** Have `episodes` read their ticks from `source`, each tick once however many episodes it belongs to. */
 void readEpisodeTicks(std::span<FoundEpisode* const> episodes, const TickSource& source, std::optional<std::int64_t> firstTickUtcMilliseconds);

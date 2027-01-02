@@ -91,18 +91,53 @@ constexpr std::int64_t SEARCHED_MILLISECONDS_PER_TICK = 2'000;
     return mergeSpans(std::move(spans));
 }
 
+/** The ticks within `spans` in order of their ids. */
+[[nodiscard]] std::vector<EpisodeTick> readById(const TickSource& source, const std::vector<TimeSpan>& spans, bool withOwners = false) {
+    std::vector<EpisodeTick> ticks;
+    if (!spans.empty()) source(spans, withOwners, [&ticks](const EpisodeTick& tick) { ticks.push_back(tick); });
+    std::ranges::sort(ticks, {}, &EpisodeTick::id);
+    return ticks;
+}
+
 /** Have `episodes` read all ticks within `spans` again, and return those that still miss some. */
 [[nodiscard]] std::vector<FoundEpisode*> readAgainWithin(const std::vector<TimeSpan>& spans, std::span<FoundEpisode* const> episodes,
     const TickSource& source, std::int64_t firstTickUtcMilliseconds) {
-    std::vector<EpisodeTick> ticks;
-    if (!spans.empty()) source(spans, [&ticks](const EpisodeTick& tick) { ticks.push_back(tick); });
-    std::ranges::sort(ticks, {}, &EpisodeTick::id);
+    const std::vector<EpisodeTick> ticks = readById(source, spans);
     std::vector<FoundEpisode*> incomplete;
     for (FoundEpisode* episode : episodes) {
         episode->ticks.readAgain(ticks);
         if (!episode->ticks.isComplete(firstTickUtcMilliseconds)) incomplete.push_back(episode);
     }
     return incomplete;
+}
+
+/**
+ * After the clock was set back, no gap tells of an owner that ended, but each tick tells which owner saved it. Have
+ * those of `episodes` whose end was not observed give up the ticks of a later owner.
+ */
+void leaveOutLaterOwners(std::span<FoundEpisode* const> episodes, const TickSource& source) {
+    std::vector<FoundEpisode*> unended;
+    std::vector<TimeSpan> ends;
+    for (FoundEpisode* episode : episodes) {
+        const EpisodeTicks& ticks = episode->ticks;
+        if (ticks.bounds().end != EpisodeEnd::NotObserved || !ticks.lastId()) continue;
+        unended.push_back(episode);
+        const std::int64_t start = ticks.bounds().started->anomaly.occurredUtcMilliseconds;
+        ends.push_back({start, start + SAVE_DELAY_MILLISECONDS});
+        ends.push_back({*ticks.lastHeld(), *ticks.lastHeld() + 1});
+    }
+    const std::vector<EpisodeTick> found = readById(source, mergeSpans(std::move(ends)), true);
+    const auto ownerOf = [&found](std::int64_t id) {
+        const auto tick = std::ranges::lower_bound(found, id, {}, &EpisodeTick::id);
+        return tick != found.end() && tick->id == id ? tick->owner : 0;
+    };
+    for (FoundEpisode* episode : unended) {
+        const int first = ownerOf(episode->ticks.bounds().started->tickId);
+        const int last = ownerOf(*episode->ticks.lastId());
+        if (first == 0 || last == 0 || first == last) continue;
+        const TimeSpan times = *episode->ticks.times();
+        episode->ticks.readAgain(readById(source, {{times.fromUtcMilliseconds, times.toUtcMilliseconds + 1}}, true));
+    }
 }
 
 }  // namespace
@@ -154,6 +189,10 @@ void EpisodeTicks::add(const EpisodeTick& tick) {
         if (!isNext && !bounds_.started) {
             // Its Started event went with its tick, so the episode's own ticks all come after the last one missing.
             state = Reading{.firstUtcMilliseconds = tick.utcMilliseconds, .isOutOfOrder = state.isOutOfOrder};
+        } else if (bounds_.end == EpisodeEnd::NotObserved && state.lastOwner != 0 && tick.owner != 0 && tick.owner != state.lastOwner) {
+            takeHeld();
+            state.isOver = true;
+            return;
         } else if (bounds_.end == EpisodeEnd::NotObserved && gaps_->canSeparate(state.lastUtcMilliseconds, tick.utcMilliseconds)) {
             state.canBeLaterGeneration = true;
         }
@@ -161,6 +200,7 @@ void EpisodeTicks::add(const EpisodeTick& tick) {
     }
     state.lastId = tick.id;
     state.lastUtcMilliseconds = tick.utcMilliseconds;
+    state.lastOwner = tick.owner;
 }
 
 bool EpisodeTicks::begin(const EpisodeTick& tick) {
@@ -191,7 +231,7 @@ bool EpisodeTicks::begin(const EpisodeTick& tick) {
 void EpisodeTicks::hold(const EpisodeTick& tick) {
     Reading& state = reading_;
     if (!tick.system) return;
-    state.held.push_back({.utcMilliseconds = tick.utcMilliseconds, .measuredUtcMilliseconds = millis(tick.system->utcTimestamp),
+    state.held.push_back({.id = tick.id, .utcMilliseconds = tick.utcMilliseconds, .measuredUtcMilliseconds = millis(tick.system->utcTimestamp),
         .percent = detection::measureUsagePercent(bounds_.type, *tick.system),
         .canBeLaterGeneration = std::exchange(state.canBeLaterGeneration, false)});
     if (state.held.size() > CONFIRMATION_SAMPLES) {
@@ -216,14 +256,11 @@ void EpisodeTicks::take(const Sample& sample) {
             if (++state.highCount >= CONFIRMATION_SAMPLES && bounds_.isEveryEventSaved) state.certain.reset();
         } else {
             state.highCount = 0;
-            if (state.lowCount == 0) state.lastHeldBeforeLow = found.lastHeld;
+            if (state.lowCount == 0) state.beforeLow = found;
             if (++state.lowCount == CONFIRMATION_SAMPLES) {
                 // The episode's own generation would have stopped it, so these are of a later one.
                 state.isOver = true;
-                if (!state.certain) {
-                    found.lastHeld = state.lastHeldBeforeLow;
-                    if (!found.lastHeld) found.peak.reset();
-                }
+                if (!state.certain) found = state.beforeLow;
                 return;
             }
         }
@@ -232,8 +269,14 @@ void EpisodeTicks::take(const Sample& sample) {
     found.lastHeld = utc;
     if (!found.peak || sample.percent > found.peak->percent) found.peak = EpisodePeak{sample.percent, utc};
     if (!found.times) found.times = TimeSpan{utc, utc};
+    found.lastId = sample.id;
     found.times->fromUtcMilliseconds = std::min(found.times->fromUtcMilliseconds, utc);
     found.times->toUtcMilliseconds = std::max(found.times->toUtcMilliseconds, utc);
+}
+
+void EpisodeTicks::takeHeld() {
+    for (const Sample& sample : reading_.held) take(sample);
+    reading_.held.clear();
 }
 
 void EpisodeTicks::finish() {
@@ -246,8 +289,7 @@ void EpisodeTicks::finish() {
         const auto first = std::ranges::find(state.held, bounds_.next->anomaly.occurredUtcMilliseconds, &Sample::measuredUtcMilliseconds);
         state.held.erase(first, state.held.end());
     }
-    for (const Sample& sample : state.held) take(sample);
-    state.held.clear();
+    takeHeld();
     state.endsAtGap = state.certain.has_value();
     if (state.certain) state.found = *std::exchange(state.certain, std::nullopt);
 }
@@ -452,7 +494,7 @@ void readEpisodeTicks(std::span<FoundEpisode* const> episodes, const TickSource&
     spans = mergeSpans(std::move(spans));
     if (spans.empty() || !firstTickUtcMilliseconds) return;
     EpisodeTickSorter sorter(episodes);
-    source(spans, [&sorter](const EpisodeTick& tick) { sorter.add(tick); });
+    source(spans, false, [&sorter](const EpisodeTick& tick) { sorter.add(tick); });
     std::vector<FoundEpisode*> incomplete;
     for (FoundEpisode* episode : episodes) {
         if (episode->ticks.bounds().lastTickId == 0) continue; // A single moment, without ticks.
@@ -465,6 +507,7 @@ void readEpisodeTicks(std::span<FoundEpisode* const> episodes, const TickSource&
     if (!incomplete.empty()) {
         static_cast<void>(readAgainWithin({{*firstTickUtcMilliseconds, INT64_MAX}}, incomplete, source, *firstTickUtcMilliseconds));
     }
+    leaveOutLaterOwners(episodes, source);
 }
 
 }  // namespace sentinel::storage

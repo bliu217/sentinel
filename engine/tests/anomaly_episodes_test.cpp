@@ -576,6 +576,17 @@ TEST_F(AnomalyEpisodeTicksTest, AGapSavedAfterTheClockGoesBackDoesNotCutAnEarlie
     EXPECT_EQ(outlineHoweverPacked(0, 10'000), json::parse(R"([[1100000, null, "NotObserved", 1119000, 95.0]])"));
 }
 
+TEST_F(AnomalyEpisodeTicksTest, AnEpisodeTakesNothingFromTheNextOwnerWhenTheClockLeftNoGapBetweenThem) {
+    passesAt(1000, 1100, 20);
+    clockOffset = -100s;
+    passesAt(1100, 1110, 95);
+    startOwner();
+    unsteadyPassesAt(1140, 1160);
+    passesAt(1160, 1165, 20);
+    ASSERT_EQ(readInteger(database, "SELECT count(*) FROM monitoring_gaps"), 0); // That time was recorded before.
+    EXPECT_EQ(outlineHoweverPacked(0, 10'000), json::parse(R"([[1000000, null, "NotObserved", 1009000, 95.0]])"));
+}
+
 TEST_F(AnomalyEpisodeTicksTest, AnEndIsNotJoinedToAnEarlierStartWhenRetentionDeletedItsOwn) {
     passesAt(1100, 1110, 95);
     clockOffset = -1000s;
@@ -797,10 +808,13 @@ TEST_F(AnomalyEpisodesTest, ADatabaseOfAnOlderVersionIsAnsweredUnchanged) {
     passesAt(100, 110, 95);
     passesAt(110, 120, 20);
     passesAt(120, 130, 97);
+    startOwner();
+    passesAt(140, 145, 20);
     owner.reset();
     executeSql(database, "DROP TABLE monitoring_gaps; DROP TABLE anomaly_process_groups; DROP TABLE anomaly_process_context");
     EXPECT_EQ(outline(askDirectly(database, {{"from", 0}, {"to", 1'000'000}}).at("episodes")), json::parse(
         R"([[100000, 110000, "Observed", null, 95.0], [120000, null, "NotObserved", 129000, 97.0]])"));
+    EXPECT_EQ(askDirectly(database, {{"from", 130'000}, {"to", 1'000'000}}).at("episodes"), json::array());
 }
 
 }  // namespace
