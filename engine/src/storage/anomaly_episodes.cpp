@@ -21,6 +21,8 @@ constexpr std::int64_t SAVE_DELAY_MILLISECONDS = 10'000;
     return {position.utcMilliseconds, position.id};
 }
 
+[[nodiscard]] std::pair<std::int64_t, std::int64_t> positionOf(const FoundEpisode& episode) { return orderOf(episode.position); }
+
 /** The first of `gaps` that starts at `utcMilliseconds` or later. */
 [[nodiscard]] std::vector<TimeSpan>::const_iterator findFrom(const std::vector<TimeSpan>& gaps, std::int64_t utcMilliseconds) {
     return std::ranges::lower_bound(gaps, utcMilliseconds, {}, &TimeSpan::fromUtcMilliseconds);
@@ -91,11 +93,27 @@ constexpr std::int64_t SEARCHED_MILLISECONDS_PER_TICK = 2'000;
     return mergeSpans(std::move(spans));
 }
 
+/** Sort ticks that are in order of time, and so nearly in order of their ids: only the clock set back mixes them. */
+void sortById(std::vector<EpisodeTick>& ticks) {
+    std::vector<EpisodeTick> late;
+    std::int64_t highest = INT64_MIN;
+    std::erase_if(ticks, [&](const EpisodeTick& tick) {
+        const bool isLate = tick.id < highest;
+        if (isLate) late.push_back(tick);
+        else highest = tick.id;
+        return isLate;
+    });
+    std::ranges::sort(late, {}, &EpisodeTick::id);
+    const auto middle = static_cast<std::ptrdiff_t>(ticks.size());
+    ticks.insert(ticks.end(), late.begin(), late.end());
+    std::ranges::inplace_merge(ticks, ticks.begin() + middle, {}, &EpisodeTick::id);
+}
+
 /** The ticks within `spans` in order of their ids. */
 [[nodiscard]] std::vector<EpisodeTick> readById(const TickSource& source, const std::vector<TimeSpan>& spans, bool withOwners = false) {
     std::vector<EpisodeTick> ticks;
     if (!spans.empty()) source(spans, withOwners, [&ticks](const EpisodeTick& tick) { ticks.push_back(tick); });
-    std::ranges::sort(ticks, {}, &EpisodeTick::id);
+    sortById(ticks);
     return ticks;
 }
 
@@ -350,7 +368,10 @@ void EpisodeFinder::add(const EpisodeEvent& event) {
     const std::int64_t occurred = event.anomaly.occurredUtcMilliseconds;
     if (event.anomaly.state == EventState::Occurred) {
         // A single moment, without ticks of its own.
-        keep({.position = {occurred, event.anomaly.id}, .ticks = {{.type = type, .started = event}, gaps_}}, {occurred, occurred + 1});
+        const PageCursor position{occurred, event.anomaly.id};
+        if (isInRange({occurred, occurred + 1}) && canBeOnPage(position)) {
+            keep({.position = position, .ticks = {{.type = type, .started = event}, gaps_}});
+        }
         return;
     }
     std::optional<EpisodeEvent> started;
@@ -383,18 +404,16 @@ bool EpisodeFinder::isEveryEventSaved(std::int64_t fromId, std::int64_t toId) co
 void EpisodeFinder::keepObserved(const EpisodeEvent& started, const EpisodeEvent& stopped) {
     const std::int64_t start = started.anomaly.occurredUtcMilliseconds;
     const std::int64_t end = stopped.anomaly.occurredUtcMilliseconds;
-    FoundEpisode episode{.stopped = stopped, .position = {start, started.anomaly.id},
+    const PageCursor position{start, started.anomaly.id};
+    // After the clock was set back, only the ticks tell how late it got before that.
+    const bool isOverlapUnsure = end <= start;
+    if (!canBeOnPage(position) || (!isOverlapUnsure && !isInRange({start, end}))) return;
+    keep({.stopped = stopped, .position = position,
         .ticks = {{.type = started.anomaly.type, .end = EpisodeEnd::Observed,
             .span = {std::min(start, end), std::max(start, stopped.anomaly.observedUtcMilliseconds) + SAVE_DELAY_MILLISECONDS},
             .started = started, .next = stopped, .lastTickId = stopped.tickId,
-            .lastTickUtcMilliseconds = stopped.anomaly.observedUtcMilliseconds, .isEveryEventSaved = true}, gaps_}};
-    if (end > start) {
-        keep(std::move(episode), {start, end});
-    } else {
-        // The clock was set back, and how late it got before that only the ticks tell.
-        episode.isOverlapUnsure = true;
-        keepIfAfterCursor(std::move(episode));
-    }
+            .lastTickUtcMilliseconds = stopped.anomaly.observedUtcMilliseconds, .isEveryEventSaved = true}, gaps_},
+        .isOverlapUnsure = isOverlapUnsure});
 }
 
 void EpisodeFinder::keepUnstarted(const EpisodeEvent& stopped) {
@@ -404,22 +423,27 @@ void EpisodeFinder::keepUnstarted(const EpisodeEvent& stopped) {
     std::int64_t from = firstTick;
     if (const auto latest = latest_.find(stopped.anomaly.type); latest != latest_.end()) from = std::max(from, latest->second);
     if (const auto beginning = gaps_.findBeginning(end)) from = std::max(from, *beginning);
-    keep({.stopped = stopped, .position = {INT64_MIN, stopped.anomaly.id},
+    const PageCursor position{INT64_MIN, stopped.anomaly.id};
+    if (!isInRange({std::min(from, end), end}) || !canBeOnPage(position)) return;
+    keep({.stopped = stopped, .position = position,
         .ticks = {{.type = stopped.anomaly.type, .end = EpisodeEnd::Observed,
             .span = {firstTick, stopped.anomaly.observedUtcMilliseconds + SAVE_DELAY_MILLISECONDS},
-            .next = stopped, .lastTickId = stopped.tickId}, gaps_}}, {std::min(from, end), end});
+            .next = stopped, .lastTickId = stopped.tickId}, gaps_}});
 }
 
 void EpisodeFinder::keepUnstarted(const LiveEpisode& live) {
     const TimeSpan span{std::max(live.startedUtcMilliseconds, history_.firstTickUtcMilliseconds.value_or(INT64_MIN)), INT64_MAX};
     // After the others without a start. There is one of each type at most.
-    const std::int64_t place = INT64_MAX - static_cast<std::int64_t>(live.type);
-    keep({.position = {INT64_MIN, place}, .ticks = {{.type = live.type, .end = EpisodeEnd::InProgress, .span = span,
-        .lastTickId = history_.lastTickId}, gaps_}}, span);
+    const PageCursor position{INT64_MIN, INT64_MAX - static_cast<std::int64_t>(live.type)};
+    if (!isInRange(span) || !canBeOnPage(position)) return;
+    keep({.position = position, .ticks = {{.type = live.type, .end = EpisodeEnd::InProgress, .span = span,
+        .lastTickId = history_.lastTickId}, gaps_}});
 }
 
 void EpisodeFinder::keepUnended(const EpisodeEvent& started, const std::optional<EpisodeEvent>& next) {
     const std::int64_t start = started.anomaly.occurredUtcMilliseconds;
+    const PageCursor position{start, started.anomaly.id};
+    if (start >= range_.toUtcMilliseconds || !canBeOnPage(position)) return;
     TimeSpan span{start, INT64_MAX};
     // After the clock was set back, a later event says nothing about when this one's generation ended.
     std::int64_t nextOccurred = INT64_MAX;
@@ -434,8 +458,7 @@ void EpisodeFinder::keepUnended(const EpisodeEvent& started, const std::optional
         // A gap starts at the last tick before it.
         if (!gaps_.hasSuspension(start, gap->fromUtcMilliseconds + 1)) generationEnd = gap->fromUtcMilliseconds;
     }
-    if (start >= range_.toUtcMilliseconds) return;
-    keepIfAfterCursor({.position = {start, started.anomaly.id},
+    keep({.position = position,
         .ticks = {{.type = started.anomaly.type, .end = EpisodeEnd::NotObserved, .span = span, .started = started, .next = next,
             .lastTickId = next ? next->tickId : history_.lastTickId,
             .lastTickUtcMilliseconds = next ? std::optional(next->anomaly.observedUtcMilliseconds) : history_.lastTickUtcMilliseconds,
@@ -443,15 +466,28 @@ void EpisodeFinder::keepUnended(const EpisodeEvent& started, const std::optional
         .generationEnd = generationEnd, .isOverlapUnsure = start < range_.fromUtcMilliseconds});
 }
 
-void EpisodeFinder::keep(FoundEpisode episode, const TimeSpan& span) {
-    const bool startsInRange = span.fromUtcMilliseconds >= range_.fromUtcMilliseconds;
-    if (span.fromUtcMilliseconds >= range_.toUtcMilliseconds) return;
-    if (!startsInRange && span.toUtcMilliseconds <= range_.fromUtcMilliseconds) return;
-    keepIfAfterCursor(std::move(episode));
+bool EpisodeFinder::canBeOnPage(const PageCursor& position) const {
+    return (!query_.after || orderOf(position) > orderOf(*query_.after)) && (!lastOnPage_ || orderOf(position) <= orderOf(*lastOnPage_));
 }
 
-void EpisodeFinder::keepIfAfterCursor(FoundEpisode episode) {
-    if (!query_.after || orderOf(episode.position) > orderOf(*query_.after)) found_.push_back(std::move(episode));
+bool EpisodeFinder::isInRange(const TimeSpan& span) const {
+    return span.fromUtcMilliseconds < range_.toUtcMilliseconds
+        && (span.fromUtcMilliseconds >= range_.fromUtcMilliseconds || span.toUtcMilliseconds > range_.fromUtcMilliseconds);
+}
+
+void EpisodeFinder::keep(FoundEpisode episode) {
+    if (episode.isOverlapUnsure) {
+        unsure_.push_back(std::move(episode));
+        return;
+    }
+    found_.push_back(std::move(episode));
+    const auto limit = static_cast<std::size_t>(std::max<std::int64_t>(query_.limit, 1));
+    // Not at every one past the limit, as finding the last one on the page looks at all.
+    if (found_.size() < 2 * limit) return;
+    const auto last = found_.begin() + static_cast<std::ptrdiff_t>(limit) - 1;
+    std::ranges::nth_element(found_, last, {}, positionOf);
+    lastOnPage_ = last->position;
+    found_.erase(std::next(last), found_.end());
 }
 
 std::vector<FoundEpisode> EpisodeFinder::finish(const LiveSightings& live) {
@@ -478,12 +514,16 @@ std::vector<FoundEpisode> EpisodeFinder::finish(const LiveSightings& live) {
         }
         // After the clock was set back, it goes on at times before its start.
         const TimeSpan span{std::min(start, history_.lastTickUtcMilliseconds.value_or(start)), INT64_MAX};
-        keep({.position = {start, started.anomaly.id}, .ticks = {{.type = type, .end = EpisodeEnd::InProgress,
+        const PageCursor position{start, started.anomaly.id};
+        if (!isInRange(span) || !canBeOnPage(position)) continue;
+        keep({.position = position, .ticks = {{.type = type, .end = EpisodeEnd::InProgress,
             .span = {start, INT64_MAX}, .started = started, .lastTickId = history_.lastTickId,
-            .lastTickUtcMilliseconds = history_.lastTickUtcMilliseconds}, gaps_}}, span);
+            .lastTickUtcMilliseconds = history_.lastTickUtcMilliseconds}, gaps_}});
     }
     open_.clear();
-    std::ranges::sort(found_, {}, [](const FoundEpisode& episode) { return orderOf(episode.position); });
+    std::ranges::move(unsure_, std::back_inserter(found_));
+    unsure_.clear();
+    std::ranges::sort(found_, {}, positionOf);
     return std::move(found_);
 }
 
@@ -502,7 +542,11 @@ void readEpisodeTicks(std::span<FoundEpisode* const> episodes, const TickSource&
         if (!episode->ticks.isComplete(*firstTickUtcMilliseconds)) incomplete.push_back(episode);
     }
     // The clock was set back during these.
-    if (!incomplete.empty()) incomplete = readAgainWithin(guessSpans(incomplete), incomplete, source, *firstTickUtcMilliseconds);
+    const std::vector<TimeSpan> guessed = guessSpans(incomplete);
+    // Of a long episode that is everything, which is read below.
+    if (!guessed.empty() && guessed.front().fromUtcMilliseconds > *firstTickUtcMilliseconds) {
+        incomplete = readAgainWithin(guessed, incomplete, source, *firstTickUtcMilliseconds);
+    }
     // The ticks still missing can be anywhere, or deleted.
     if (!incomplete.empty()) {
         static_cast<void>(readAgainWithin({{*firstTickUtcMilliseconds, INT64_MAX}}, incomplete, source, *firstTickUtcMilliseconds));

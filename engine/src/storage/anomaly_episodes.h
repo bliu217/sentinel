@@ -224,9 +224,12 @@ private:
     void keepUnstarted(const LiveEpisode& live);
     /** Keep an episode whose generation ended before its Stopped event, and before its type's next event, if any. */
     void keepUnended(const EpisodeEvent& started, const std::optional<EpisodeEvent>& next);
-    /** Keep `episode`, which held during `span`, if the query selects it. */
-    void keep(FoundEpisode episode, const TimeSpan& span);
-    void keepIfAfterCursor(FoundEpisode episode);
+    /** Whether an episode at `position` can be on the page. Asked first, as most of a long history is not. */
+    [[nodiscard]] bool canBeOnPage(const PageCursor& position) const;
+    /** Whether an episode that held during `span` overlaps the range. */
+    [[nodiscard]] bool isInRange(const TimeSpan& span) const;
+    /** Keep an episode that the query selects, unless only its ticks tell, and let go of those past the page. */
+    void keep(FoundEpisode episode);
 
     const EpisodeQuery& query_;
     TimeSpan range_;
@@ -236,7 +239,12 @@ private:
     std::map<detection::EventType, EpisodeEvent> open_;
     /** By type, when the latest event so far occurred. */
     std::map<detection::EventType, std::int64_t> latest_;
+    /** Those that overlap the range: the first ones so far, at least as many as the page takes. */
     std::vector<FoundEpisode> found_;
+    /** Those that only their ticks can tell of, which are few. */
+    std::vector<FoundEpisode> unsure_;
+    /** No episode after this one is on the page. */
+    std::optional<PageCursor> lastOnPage_;
 };
 
 /**
