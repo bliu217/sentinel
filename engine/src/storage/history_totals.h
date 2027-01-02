@@ -205,8 +205,7 @@ struct GroupTotal {
 private:
     [[nodiscard]] bool isNamedBy(std::int64_t privateBytes, const TickPosition& tick) const {
         if (!name || privateBytes > total.privateBytes.maximum) return true;
-        // The tick first: ticks are mostly added in order, so that is hardly ever true and costs least.
-        return tick < name->tick && privateBytes == total.privateBytes.maximum;
+        return privateBytes == total.privateBytes.maximum && tick < name->tick;
     }
 };
 
