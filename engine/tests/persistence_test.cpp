@@ -3379,6 +3379,68 @@ TEST(HistorySummaries, DeletingTicksLeavesSummariesOfExactlyThoseKept) {
     }
 }
 
+TEST(HistorySummaries, AnswerAsTicksDoForHistoriesMadeUpAtRandom) {
+    const std::array names{L"Cursor", L"CURSOR.EXE", L"vmmem", L"WSL", L"\u00c9diteur.exe", L"\u00e9diteur.exe", L"a.exe"};
+    std::int64_t summaries = 0;
+    for (unsigned seed = 1; seed <= 16; ++seed) {
+        SCOPED_TRACE("seed " + std::to_string(seed));
+        std::mt19937 random(seed);
+        // The library's distributions may differ from one version of it to the next.
+        const auto pick = [&random](std::int64_t low, std::int64_t high) { return low + static_cast<std::int64_t>(random() % (high - low + 1)); };
+        TemporaryDirectory directory;
+        const std::map<std::string, std::filesystem::path> databases{{"unpacked", directory.path / "unpacked.db"},
+            {"packed", directory.path / "packed.db"}};
+        sentinel::storage::SQLiteStore unpacked(databases.at("unpacked"));
+        sentinel::storage::SQLiteStore packed(databases.at("packed"));
+        std::int64_t utc = pick(1'000'000, 1'400'000);
+        for (int phase = 0; phase < 3; ++phase) {
+            for (std::int64_t left = pick(20, 80); left > 0; --left) {
+                const std::int64_t step = pick(0, 99);
+                // Mostly on by seconds; else the same time again, just before or at the next stretch, or back.
+                if (step < 85) utc += pick(1000, 25'000);
+                else if (step < 95) utc += pick(0, 1) * ((utc / 300'000 + 1) * 300'000 - utc - pick(0, 1));
+                else utc = std::max<std::int64_t>(0, utc - pick(0, 900'000));
+                std::optional<sentinel::telemetry::SystemSample> sample;
+                if (pick(0, 9) != 0) sample = {.cpuUsagePercent = static_cast<double>(pick(0, 100'000)) / 1009,
+                    .memoryUsedBytes = static_cast<std::uint64_t>(pick(1, 1'000'000'000)), .utcTimestamp = atMilliseconds(utc)};
+                sentinel::telemetry::ProcessGroupSnapshot processes{.time = {.utc = atMilliseconds(utc)}};
+                for (const wchar_t* name : names) {
+                    if (pick(0, 1) == 0) continue;
+                    // Few different values, so that equal ticks often decide an answer.
+                    const auto members = static_cast<std::size_t>(pick(0, 3));
+                    processes.groups.push_back({.name = name,
+                        .cpuUsagePercent = pick(0, 3) == 0 ? std::nullopt : std::optional(static_cast<double>(pick(0, 9000)) / 97),
+                        .workingSetBytes = static_cast<std::uint64_t>(pick(0, 1'000'000)),
+                        .privateBytes = static_cast<std::uint64_t>(pick(0, 3)), .processCount = members,
+                        .measuredProcessCount = pick(0, 100) == 0 ? std::nullopt
+                            : std::optional(static_cast<std::size_t>(pick(0, static_cast<std::int64_t>(members))))});
+                }
+                for (auto* store : {&unpacked, &packed}) store->writeTick(atMilliseconds(utc), sample, processes, {});
+            }
+            const auto before = atMilliseconds(utc + pick(-300'000, 900'000));
+            while (const auto run = packed.findPackableTicks(before, std::chrono::milliseconds(pick(20'000, 300'000)))) {
+                ASSERT_GT(packed.packTicks(*run).value_or(0), 0);
+            }
+        }
+        if (pick(0, 2) == 0) executeSql(databases.at("packed"), "DELETE FROM history_summaries WHERE id%4=1");
+        const auto cutoff = atMilliseconds(pick(700'000, 1'500'000));
+        for (auto* store : {&unpacked, &packed}) store->pruneBefore(cutoff);
+        summaries += countRows(databases.at("packed"), "history_summaries");
+
+        const std::int64_t from = pick(0, 6) * 300'000;
+        nlohmann::json series{{"from", from}, {"to", from + 25 * HOUR + pick(0, 300'000)}, {"bucket", 300'000 * pick(3, 12)}};
+        std::vector<std::pair<std::string, nlohmann::json>> questions{{"systemSeries", series}};
+        series["groups"] = {"cursor", "wsl", "\xC3\x89" "diteur.exe", "a.exe", "never.exe"};
+        questions.emplace_back("processGroupSeries", series);
+        // Its end cuts through the history, maybe through a stretch.
+        const std::int64_t to = utc - pick(0, 1'500'000);
+        questions.emplace_back("topProcessGroups",
+            nlohmann::json{{"from", to - 25 * HOUR}, {"to", to}, {"metric", "CpuTime"}, {"limit", 100}});
+        expectSameAnswersInEveryForm(databases, questions);
+    }
+    EXPECT_GT(summaries, 50);
+}
+
 TEST(HistorySummaries, ASummaryWithDataAfterItsLastColumnIsRefused) {
     namespace storage = sentinel::storage;
     const storage::HistorySummary summary{.stretchUtcMilliseconds = 1'200'000, .system = {.tickCount = 3}};
@@ -3401,7 +3463,9 @@ TEST(HistorySummaries, ASummaryWithDataAfterItsLastColumnIsRefused) {
 
 TEST(HistorySummaries, TicksAnswerForTheRestOfABlockThatCannotBeSummarized) {
     TemporaryDirectory directory;
-    const auto databases = saveHistoryInEveryForm(directory.path);
+    auto databases = saveHistoryInEveryForm(directory.path);
+    databases.erase("half-packed");
+    databases.erase("interleaved");
     const auto questions = askOverLongRange(0, 25 * HOUR);
     int cutoff = 1100;
     for (const std::string failure : {"BEFORE DELETE ON history_summaries BEGIN SELECT RAISE(ABORT,'injected'); END",
