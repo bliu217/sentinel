@@ -233,7 +233,8 @@ template<class Item, class CursorOf>
     return {{"type", episode.type}, {"startUtcMs", timeOf(episode.started)},
         {"startState", episode.started ? "Observed" : "NotSaved"}, {"endUtcMs", timeOf(episode.stopped)},
         {"endState", episode.end}, {"lastHeldUtcMs", detail::encodeOptional(episode.lastHeldUtcMilliseconds)},
-        {"peak", episode.peak ? Json{{"percent", episode.peak->percent}, {"utcMs", episode.peak->utcMilliseconds}} : Json(nullptr)},
+        {"peak", episode.peak ? Json{{"percent", episode.peak->percent}, {"utcMs", episode.peak->utcMilliseconds},
+            {"isPartial", episode.peak->isPartial}} : Json(nullptr)},
         {"startProcessContext", contextOf(episode.started)}, {"endProcessContext", contextOf(episode.stopped)}};
 }
 

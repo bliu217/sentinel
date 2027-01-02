@@ -27,7 +27,7 @@ namespace detail { struct HistoryInputs; }
  * - `episodes {from, to, types?, cursor?, limit?}`: whole anomaly episodes that overlap `[from, to)`, in
  *   pages as for `anomalies`, each with its start, null when no longer saved, its end, null when still in
  *   progress or not observed, which `endState` tells apart, the highest percentage of its saved ticks, null
- *   without any, and the process groups captured at either end. A sampling delay is a single moment.
+ *   without any and marked as partial when some were deleted, and the process groups captured at either end. A sampling delay is a single moment.
  * - `systemSeries {from, to, bucket}`: system CPU and memory minimum, average, and maximum per
  *   bucket of `bucket` milliseconds over `[from, to)`, at most 1,000 buckets, each with its tick
  *   count and the ticks one per `sampleInterval` would have given. A bucket without ticks has

@@ -233,7 +233,7 @@ delays as moments, pages that split ties, an episode in progress from the moment
 before the monitor has published that tick, and until its end is confirmed, an end that was not observed after an owner ended, a
 recovery, a recovery hidden in a suspension gap, also when usage then neither stays high nor low, and a failure that no other
 recovery attempt follows, episodes before, during and after which the clock was set back, answers while `Recovering` and `Failed`, a start deleted by
-retention, also of an episode still in progress, a peak that is absent once the ticks are gone, also when they were deleted to save
+retention, also of an episode still in progress, a peak that says when it is that of some of its ticks and is absent once all are gone, also when they were deleted to save
 space, without then reading all other ticks for it, equal answers from unpacked,
 half-packed and packed history with overlapping blocks, `Timeout` while unpacking, `Unreadable` for a damaged block it
 needs, ticks packed during the query, and an older database without gaps or captured groups.

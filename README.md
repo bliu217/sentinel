@@ -189,7 +189,7 @@ summarized, so a week or a month still has its CPU, memory, rankings and anomali
 - **Ranges longer and shorter than 24 hours** both use the summaries of deleted ticks, for buckets that hold whole
   5-minute stretches. `detailDeleted` in the answer [says where](#how-history-is-kept).
 - **An episode** whose ticks are gone keeps its start, end and captured process groups, and has no `peak`. When only some of
-  its ticks are gone, `peak` is that of the others.
+  its ticks are gone, `peak` is that of the others and says so with `isPartial`.
 - **`archive add`** still copies such an anomaly, with `system` null, as that was its tick's. It copies no sample of a deleted tick.
 - **Lowering the limit** does not hold up monitoring: the owner deletes a little after each save and between sampling
   passes, and the file stays larger until it is done.
@@ -440,8 +440,9 @@ following it returns every episode exactly once, whatever `limit` each page asks
   `NotObserved` when its monitoring generation ended first, because the owner recovered, stopped or was ended.
 - `lastHeldUtcMs`: when the end is not `Observed`, the last saved tick on which the episode is known to have held, or `null`
   when that is unknown. It is not the end. An episode without an observed end is in the ranges up to that tick.
-- `peak`: `{percent, utcMs}`, the highest CPU or memory percentage of its saved ticks and the first tick that had it, or
-  `null` when none of them is saved any more. Never zero for lack of data.
+- `peak`: `{percent, utcMs, isPartial}`, the highest CPU or memory percentage of its saved ticks and the first tick that had
+  it, or `null` when none of them is saved any more. Never zero for lack of data. `isPartial` is `true` when ticks that were,
+  or may have been, the episode's are deleted: its true peak may then have been higher, at another time.
 - `startProcessContext` and `endProcessContext`: the process groups captured with either event, as `processContext` in
   `anomalies`. `null` when there is no such event or process collection failed.
 

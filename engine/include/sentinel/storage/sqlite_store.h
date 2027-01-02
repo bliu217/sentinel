@@ -120,6 +120,8 @@ enum class EpisodeEnd {
 struct EpisodePeak {
     double percent{};
     std::int64_t utcMilliseconds{};
+    /** Some ticks of the episode were deleted, so it may have been higher. */
+    bool isPartial{};
 };
 
 /** One whole anomaly episode, or one sampling delay, which is a single moment: its `started` alone. */

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <iterator>
 #include <utility>
 
@@ -16,6 +17,9 @@ using detection::EventState;
 
 /** Longer than a tick is saved after its system sample was measured. When it takes longer still, only reading does too. */
 constexpr std::int64_t SAVE_DELAY_MILLISECONDS = 10'000;
+
+/** How far the start that an older version saved can be from when its sample was measured. Less than the time between two. */
+constexpr std::int64_t START_ROUNDING_MILLISECONDS = 100;
 
 [[nodiscard]] std::pair<std::int64_t, std::int64_t> orderOf(const PageCursor& position) {
     return {position.utcMilliseconds, position.id};
@@ -235,7 +239,9 @@ bool EpisodeTicks::begin(const EpisodeTick& tick) {
         const std::int64_t start = started.anomaly.occurredUtcMilliseconds;
         // Not the first one when retention has reached it.
         const auto first = std::ranges::find_if(state.held, [start](const Sample& sample) { return sample.measuredUtcMilliseconds >= start; });
-        state.isMissingTicks = first == state.held.end() || first->measuredUtcMilliseconds != start;
+        state.isMissingTicks = std::ranges::none_of(state.held, [start](const Sample& sample) {
+            return std::abs(sample.measuredUtcMilliseconds - start) <= START_ROUNDING_MILLISECONDS;
+        });
         state.held.erase(state.held.begin(), first);
     } else {
         state.held.clear();
@@ -334,7 +340,19 @@ bool EpisodeTicks::isComplete(std::int64_t firstTickUtcMilliseconds) const {
     if (bounds_.end == EpisodeEnd::Observed && bounds_.span.toUtcMilliseconds <= firstTickUtcMilliseconds) return true;
     if (!bounds_.started) return isAtLastTick() && state.firstUtcMilliseconds == firstTickUtcMilliseconds;
     if (bounds_.started->anomaly.occurredUtcMilliseconds < firstTickUtcMilliseconds) return true;
-    return state.hasBegun && !state.isMissingTicks && (isAtLastTick() || state.isOver || state.endsAtGap);
+    return hasEveryTick();
+}
+
+bool EpisodeTicks::hasEveryTick() const {
+    const Reading& state = reading_;
+    // An episode's start is saved with one of its own ticks, and deleted with that or later.
+    return bounds_.started && state.hasBegun && !state.isMissingTicks && (isAtLastTick() || state.isOver || state.endsAtGap);
+}
+
+std::optional<EpisodePeak> EpisodeTicks::peak() const {
+    std::optional<EpisodePeak> peak = reading_.found.peak;
+    if (peak) peak->isPartial = !hasEveryTick();
+    return peak;
 }
 
 std::optional<std::int64_t> EpisodeTicks::lastHeld() const {
