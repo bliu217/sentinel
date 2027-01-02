@@ -36,8 +36,8 @@ constexpr std::chrono::milliseconds PACKING_STEP_LIMIT{250};
 constexpr int PACKING_REST_FACTOR = 10;
 /** The longest wait between two attempts while every attempt fails. */
 constexpr std::chrono::minutes PACKING_RETRY_LIMIT{10};
-/** How often the same packing failure is reported. */
-constexpr std::chrono::hours PACKING_REPORT_INTERVAL{24};
+/** How often the same failure of maintenance that is tried again and again is reported. */
+constexpr std::chrono::hours REPEATED_FAILURE_INTERVAL{24};
 /**
  * The longest sampling waits for a resume after a suspend, in awake time. Windows suspends within
  * seconds of announcing it and announces the resume within seconds of waking, so reaching this
@@ -84,6 +84,7 @@ public:
     [[nodiscard]] bool packHistory(UtcClock::time_point now, const std::function<bool()>& shouldStop) override {
         return packer_.step(now, shouldStop);
     }
+    [[nodiscard]] std::optional<storage::MaintenanceFailure> takeSummaryFailure() override { return database_.takeSummaryFailure(); }
     void recordOwnerStart(UtcClock::time_point now) override { database_.recordOwnerStart(now); }
     void recordCleanStop(UtcClock::time_point now) override { database_.recordCleanStop(now); }
 private:
@@ -129,8 +130,8 @@ struct Monitor::Impl {
     SteadyClock::time_point nextPacking{};
     /** How many steps of packing failed since one did not. */
     int packingFailureCount{};
-    /** The packing failures reported in the last PACKING_REPORT_INTERVAL, and when. */
-    std::map<std::string, SteadyClock::time_point> reportedPackingFailures;
+    /** The operations and errors `reportUnlessRepeated` reported in the last REPEATED_FAILURE_INTERVAL, and when. */
+    std::map<std::pair<std::string, std::string>, SteadyClock::time_point> reportedFailures;
     /** Set while `run` runs, so that packing gives way to a stop. */
     std::stop_token stopRequest;
     std::uint64_t tickNumber{};
@@ -368,6 +369,7 @@ struct Monitor::Impl {
 
     [[nodiscard]] bool savePending() {
         const storage::WriteResult result = engine->save(*pending);
+        reportSummaryFailure();
         if (result.outcome != storage::CommitOutcome::Committed) {
             scheduleRecovery((result.outcome == storage::CommitOutcome::Unresolved ?
                 "Unresolved commit: " : "Uncommitted tick: ") + result.error, result.code);
@@ -457,6 +459,12 @@ struct Monitor::Impl {
     void applyRetention(SteadyClock::time_point now) {
         nextRetention = now + RETENTION_INTERVAL;
         engine->applyRetention(inputs.utcNow());
+        reportSummaryFailure();
+    }
+
+    /** Report that deleting ticks left some without a history summary. They still answer, so nothing else follows. */
+    void reportSummaryFailure() {
+        if (const auto failure = engine->takeSummaryFailure()) reportUnlessRepeated("summarizing", failure->error, failure->code);
     }
 
     /** Retention is maintenance: a failure is reported and retried later without recovery. */
@@ -490,21 +498,21 @@ struct Monitor::Impl {
             packingFailureCount = 0;
             rest = hasMore ? SteadyClock::duration(PACKING_INTERVAL) : PACKING_IDLE_INTERVAL;
         } catch (const storage::SQLiteError& error) {
-            reportPackingFailure(error.what(), error.code());
+            reportUnlessRepeated("packing", error.what(), error.code());
             rest = waitAfterPackingFailures(++packingFailureCount);
         } catch (const std::exception& error) {
-            reportPackingFailure(error.what(), std::nullopt);
+            reportUnlessRepeated("packing", error.what(), std::nullopt);
             rest = waitAfterPackingFailures(++packingFailureCount);
         }
         const SteadyClock::time_point finished = inputs.steadyNow();
         nextPacking = std::max(now + rest, finished + PACKING_REST_FACTOR * (finished - now));
     }
 
-    /** Report a packing failure, unless the same one was reported lately. */
-    void reportPackingFailure(const std::string& error, std::optional<int> code) {
+    /** Report that `operation`, which is tried again and again, failed, unless the same was reported lately. */
+    void reportUnlessRepeated(const std::string& operation, const std::string& error, std::optional<int> code) {
         const SteadyClock::time_point now = inputs.steadyNow();
-        std::erase_if(reportedPackingFailures, [now](const auto& item) { return now - item.second >= PACKING_REPORT_INTERVAL; });
-        if (reportedPackingFailures.try_emplace(error, now).second) report("persistence", "packing", error, code, true);
+        std::erase_if(reportedFailures, [now](const auto& item) { return now - item.second >= REPEATED_FAILURE_INTERVAL; });
+        if (reportedFailures.try_emplace({operation, error}, now).second) report("persistence", operation, error, code, true);
     }
 
     /** How long to wait before packing again after it failed `count` times in a row. */

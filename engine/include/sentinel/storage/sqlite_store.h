@@ -41,6 +41,12 @@ struct WriteResult {
     std::optional<int> maintenanceCode;
 };
 
+/** Why some maintenance could not be done, with the SQLite result code when SQLite refused it. */
+struct MaintenanceFailure {
+    std::string error;
+    std::optional<int> code;
+};
+
 /** SQLite's own `PRAGMA synchronous` levels. */
 enum class Synchronous { Off = 0, Normal = 1, Full = 2, Extra = 3 };
 
@@ -360,6 +366,9 @@ public:
      * could hold is before `cutoff`. Its description is saved twice, in its row and in an index; only
      * when both are damaged is its age unknown, and the block never deleted. Damage to one is repaired from
      * the other when it stands in the way of deleting.
+     *
+     * What is left of a block that is cut gets new history summaries. Failing to save these does not stop the
+     * deletion: `takeSummaryFailure` tells of it, and queries read the ticks instead.
      */
     void pruneBefore(std::chrono::system_clock::time_point cutoff);
     /**
@@ -380,9 +389,10 @@ public:
     [[nodiscard]] std::optional<TickRun> findPackableTicks(std::chrono::system_clock::time_point before,
         std::chrono::milliseconds length, const std::function<bool()>& shouldStop = {});
     /**
-     * Pack the ticks of `run` that still have rows into one losslessly compressed block (ADR 0009), and return
-     * how many they are, or nothing when they would need more space packed than the size cap leaves. Packed
-     * ticks keep their ids and anomalies and read back unchanged. Without success every tick stays as it was.
+     * Pack the ticks of `run` that still have rows into one losslessly compressed block (ADR 0009), save the
+     * history summary of each 5-minute stretch they are in, and return how many ticks they are, or nothing when
+     * they would need more space packed than the size cap leaves. Packed ticks keep their ids and anomalies and
+     * read back unchanged. Without success every tick stays as it was, and no summary is saved.
      *
      * Packing gives way: it throws `SQLITE_INTERRUPT` soon after `shouldStop` returns true, and
      * `SQLITE_BUSY` at once when another connection is writing. Only the commit that ends it is not cut
@@ -412,6 +422,11 @@ public:
         std::int64_t afterUtcMilliseconds = INT64_MIN,
         std::int64_t afterId = 0,
         std::int64_t limit = 256) const;
+    /**
+     * The last failure to keep history summaries up to date while ticks were deleted, by retention, for the size
+     * cap or to make room for a save, or nothing when there was none since the last call.
+     */
+    [[nodiscard]] std::optional<MaintenanceFailure> takeSummaryFailure() { return std::exchange(summaryFailure_, std::nullopt); }
     [[nodiscard]] const std::string& storeId() const noexcept { return storeId_; }
     /** Report how this owner connection journals and syncs its writes. */
     [[nodiscard]] JournalSettings journalSettings() const;
@@ -435,6 +450,7 @@ private:
     std::uint64_t maxBytes_{};
     std::string storeId_;
     std::function<void(WriteStage)> writeCheckpoint_;
+    std::optional<MaintenanceFailure> summaryFailure_;
     /** The time and id from which to look for ticks to pack: every earlier one is packed, or not to be found. */
     std::pair<std::int64_t, std::int64_t> packFrom_{INT64_MIN, INT64_MIN};
     /** How many pages the write-ahead log held after the last commit, or 0 once all of it was moved. */
@@ -461,6 +477,11 @@ public:
      * Whatever reads ticks reads them packed or not, each once even while ticks are being packed. It throws
      * `SQLiteError` when a block it needs is damaged or in a newer format, or when any block is damaged so
      * that the time of its ticks is unknown.
+     *
+     * Series and rankings over more than 24 hours use the history summaries saved with packed ticks instead of
+     * these ticks, where a whole block lies in the range, and a series only when its buckets line up with the
+     * summaries' 5-minute stretches. The answer is the same, except for how averages and sums are rounded.
+     * It then needs no block that a summary stands in for, so damage to such a block's ticks goes unnoticed.
      *
      * Only one thread at a time may use a reader.
      */
@@ -535,10 +556,11 @@ class HistoryPacker {
 public:
     explicit HistoryPacker(SQLiteStore& store) : store_(store) {}
     /**
-     * Pack at most one block of the ticks older than an hour at `now`, and give the space it freed back to
-     * the file. Soon after `shouldStop` returns true it gives up, to go on at the next call, and packs fewer
-     * ticks at a time until calls have been long enough for a while. Returns whether there may be more to do;
-     * otherwise a call is worth it once more ticks have aged or the write-ahead log has grown.
+     * Pack at most one block of the ticks older than an hour at `now`, all of one 5-minute stretch that a history
+     * summary covers, and give the space it freed back to the file. Soon after `shouldStop` returns true it gives
+     * up, to go on at the next call, and packs fewer ticks at a time until calls have been long enough for a while.
+     * Returns whether there may be more to do; otherwise a call is worth it once more ticks have aged or the
+     * write-ahead log has grown.
      *
      * Throws when packing fails or never gets done in the time given. Every tick is then still saved as it
      * was. The next calls go on with newer ticks. Ticks that failed are tried again after an hour, once there
