@@ -48,6 +48,8 @@ struct SavedHistory {
     std::vector<MonitoringGap> gaps;
     /** When the oldest tick was saved, by its time; absent without ticks. */
     std::optional<std::int64_t> firstTickUtcMilliseconds;
+    /** From when on history is saved: earlier than the oldest tick when ticks were deleted for space. Absent without history. */
+    std::optional<std::int64_t> firstUtcMilliseconds;
     /** The highest id a tick was given, and when that tick was saved unless it is packed or gone. */
     std::int64_t lastTickId{};
     std::optional<std::int64_t> lastTickUtcMilliseconds;

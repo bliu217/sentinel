@@ -18,6 +18,7 @@
 #include <optional>
 #include <random>
 #include <ranges>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -29,6 +30,10 @@ namespace sentinel::storage {
 namespace {
 
 using Clock = std::chrono::system_clock;
+
+class SizeCapTooSmall : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 class SqliteError : public SQLiteError {
 public:
@@ -339,16 +344,90 @@ void inTransaction(sqlite3* db, Work&& work) {
     }
 }
 
+/** Forward SQLite's progress callback to a stop condition; nonzero interrupts. */
+int checkStop(void* shouldStop) {
+    return (*static_cast<std::function<bool()>*>(shouldStop))() ? 1 : 0;
+}
+
+/** SQLite virtual machine steps between stop checks. */
+constexpr int STOP_CHECK_INSTRUCTIONS = 1000;
+
+/** While it exists, a connection does not wait for another one's lock. */
+class NoLockWait {
+public:
+    explicit NoLockWait(sqlite3* db) : db_(db) { sqlite3_busy_timeout(db_, 0); }
+    ~NoLockWait() { sqlite3_busy_timeout(db_, BUSY_TIMEOUT_MILLISECONDS); }
+    NoLockWait(const NoLockWait&) = delete;
+    NoLockWait& operator=(const NoLockWait&) = delete;
+
+private:
+    sqlite3* db_;
+};
+
+/** While it exists, SQLite gives up work on a connection with `SQLITE_INTERRUPT` once `shouldStop` returns true. */
+class StopCondition {
+public:
+    StopCondition(sqlite3* db, const std::function<bool()>& shouldStop) : db_(db), shouldStop_(shouldStop) {
+        if (shouldStop_) sqlite3_progress_handler(db_, STOP_CHECK_INSTRUCTIONS, checkStop, &shouldStop_);
+    }
+    ~StopCondition() { sqlite3_progress_handler(db_, 0, nullptr, nullptr); }
+    StopCondition(const StopCondition&) = delete;
+    StopCondition& operator=(const StopCondition&) = delete;
+
+    /** Give up here as SQLite does as it works. */
+    void check() const {
+        if (shouldStop_ && shouldStop_()) throw SQLiteError(SQLITE_INTERRUPT, "Packing history was stopped");
+    }
+
+private:
+    sqlite3* db_;
+    std::function<bool()> shouldStop_;
+};
+
+/** While it exists, a flag is not set. */
+class FlagCleared {
+public:
+    explicit FlagCleared(bool& flag) : flag_(flag) { flag_ = false; }
+    ~FlagCleared() { flag_ = true; }
+    FlagCleared(const FlagCleared&) = delete;
+    FlagCleared& operator=(const FlagCleared&) = delete;
+
+private:
+    bool& flag_;
+};
+
+/** Why ticks are deleted, which decides what of them stays. */
+enum class DeletionReason {
+    /** They are older than history is kept: their anomalies and summaries go too. */
+    Age,
+    /** To save space: their anomalies stay, and so do summaries of them. */
+    Space,
+};
+
 /**
- * Delete the ticks up to and including position `last`, packed or not, and their anomalies. A block
+ * Delete the ticks up to and including position `last`, packed or not. A block
  * that holds later ticks too is replaced by one without the deleted ticks. A block that cannot be
  * read goes once `last` is past every tick it could hold. The caller runs this in a transaction.
- * Returns why history summaries could not be kept up to date, if so; none that is wrong is ever used.
+ * Returns why history summaries could not be kept up to date, if so; none that is wrong is ever used. When
+ * ticks were deleted for space, some of them then have no summary.
  */
-[[nodiscard]] std::optional<MaintenanceFailure> deleteTicksThrough(sqlite3* db, TickPosition last);
+[[nodiscard]] std::optional<MaintenanceFailure> deleteTicksThrough(sqlite3* db, TickPosition last, DeletionReason reason);
+
+/** Delete the summaries without ticks whose whole stretch is before `cutoffUtcMilliseconds`. Returns why it failed, if so. */
+[[nodiscard]] std::optional<MaintenanceFailure> deleteTicklessSummariesBefore(sqlite3* db, std::int64_t cutoffUtcMilliseconds);
+
+/** Delete a few of the oldest summaries without ticks. Returns whether there were any. */
+[[nodiscard]] bool deleteOldestTicklessSummaries(sqlite3* db);
+
+/** Delete a few of the oldest anomalies whose tick is gone. Returns whether there were any. */
+[[nodiscard]] bool deleteOldestTicklessAnomalies(sqlite3* db);
 
 /** How many ticks the size cap deletes at a time. */
 constexpr std::int64_t DELETED_AT_ONCE = 256;
+/** How many summaries, or anomalies, it deletes at a time once no more ticks can go. */
+constexpr std::int64_t KEPT_ROWS_DELETED_AT_ONCE = 16;
+/** A database no more than this over its cap is shrunk in one go, which takes a few deletions. */
+constexpr std::uint64_t NEAR_CAP_BYTES = 128 * 1024;
 
 /**
  * The position through which to delete the oldest `count` ticks, packed or not, or as many as there
@@ -537,7 +616,7 @@ WriteResult SQLiteStore::saveTick(const std::string& identity, Clock::time_point
                     break;
                 } catch (const SqliteError& error) {
                     // A full database makes room by removing the oldest ticks, then tries again.
-                    if (error.code() != SQLITE_FULL || !deleteOldest()) throw;
+                    if (error.code() != SQLITE_FULL || deleteOldest(SpaceFor::Save) != SpaceMade::Some) throw;
                 }
             }
             result.outcome = CommitOutcome::Committed;
@@ -563,7 +642,7 @@ WriteResult SQLiteStore::saveTick(const std::string& identity, Clock::time_point
     if (result.outcome != CommitOutcome::Committed) return result;
     try {
         if (writeCheckpoint_) writeCheckpoint_(WriteStage::Maintenance);
-        enforceCap();
+        shrinkBriefly();
     } catch (const std::exception& error) {
         result.maintenanceError = error.what();
         if (const auto* sqliteError = dynamic_cast<const SQLiteError*>(&error)) {
@@ -668,32 +747,56 @@ void SQLiteStore::forgetGapsBefore(std::int64_t cutoffUtcMilliseconds) {
 void SQLiteStore::pruneBefore(Clock::time_point cutoff) {
     std::optional<MaintenanceFailure> summaryFailure;
     inTransaction(db_, [&] {
-        summaryFailure = deleteTicksThrough(db_, {millis(cutoff) - 1, INT64_MAX});
+        summaryFailure = deleteTicksThrough(db_, {millis(cutoff) - 1, INT64_MAX}, DeletionReason::Age);
         // What no longer has a tick goes by its own time.
         deleteTicklessAnomaliesBefore(db_, millis(cutoff));
+        const auto failureToDelete = deleteTicklessSummariesBefore(db_, millis(cutoff));
+        if (!summaryFailure) summaryFailure = failureToDelete;
         forgetGapsBefore(millis(cutoff));
     });
-    if (summaryFailure) summaryFailure_ = std::move(summaryFailure);
+    noteSummaryFailure(std::move(summaryFailure));
     execute(db_, "PRAGMA incremental_vacuum;");
 }
 
-bool SQLiteStore::deleteOldest() {
+void SQLiteStore::noteSummaryFailure(std::optional<MaintenanceFailure> failure) {
+    if (!failure) return;
+    summaryFailure_ = std::move(failure);
+    hasMissedSummaries_ = true;
+}
+
+SQLiteStore::SpaceMade SQLiteStore::deleteOldest(SpaceFor purpose, const std::function<bool()>& shouldStop) {
+    /** Thrown to keep ticks that could not be summarized. */
+    struct NotSummarized {};
     bool isDeleted = false;
     std::optional<MaintenanceFailure> summaryFailure;
-    inTransaction(db_, [&] {
-        const std::optional<TickPosition> last = findLastOfOldest(db_, DELETED_AT_ONCE);
-        if (!last) return;
-        summaryFailure = deleteTicksThrough(db_, *last);
-        // Anomalies whose tick is already gone stay until retention: the oldest tick kept says
-        // nothing about their age limit. Gaps go with the ticks around them.
-        if (const auto oldestKept = findFirstTickTime(db_)) forgetGapsBefore(*oldestKept);
-        isDeleted = true;
-    });
-    if (summaryFailure) summaryFailure_ = std::move(summaryFailure);
+    std::optional<NoLockWait> noLockWait;
+    std::optional<FlagCleared> quickCommit;
+    if (shouldStop) {
+        noLockWait.emplace(db_);
+        quickCommit.emplace(canCommitEmptyLog_);
+    }
+    try {
+        inTransaction(db_, [&] {
+            const StopCondition stop(db_, shouldStop);
+            if (const std::optional<TickPosition> last = findLastOfOldest(db_, DELETED_AT_ONCE)) {
+                summaryFailure = deleteTicksThrough(db_, *last, DeletionReason::Space);
+                // Only a save may cost ticks that leave nothing behind.
+                if (summaryFailure && purpose == SpaceFor::Limit) throw NotSummarized{};
+                isDeleted = true;
+            } else {
+                // Gaps always stay: all there ever are take hardly any space.
+                isDeleted = deleteOldestTicklessSummaries(db_) || deleteOldestTicklessAnomalies(db_);
+            }
+        });
+    } catch (const NotSummarized&) {
+    }
+    const bool isRefused = summaryFailure && !isDeleted;
+    noteSummaryFailure(std::move(summaryFailure));
+    if (!isDeleted) return isRefused ? SpaceMade::NotYet : SpaceMade::None;
     // Deleting from blocks may have passed the cap for a moment. Left in the file, the space it freed
     // would still count as used, and `enforceCap` would delete more than it needs to.
-    if (isDeleted) execute(db_, "PRAGMA incremental_vacuum;");
-    return isDeleted;
+    execute(db_, "PRAGMA incremental_vacuum;");
+    return SpaceMade::Some;
 }
 
 std::uint64_t SQLiteStore::allocatedBytes() const {
@@ -702,16 +805,31 @@ std::uint64_t SQLiteStore::allocatedBytes() const {
     return static_cast<std::uint64_t>(pages * pageSize);
 }
 
+bool SQLiteStore::isOverCap() const { return maxBytes_ != 0 && allocatedBytes() > maxBytes_; }
+
 void SQLiteStore::enforceCap() {
-    while (maxBytes_ != 0 && allocatedBytes() > maxBytes_) {
-        if (!deleteOldest()) throw std::runtime_error("SQLite size cap cannot hold the latest tick");
+    while (shrinkOnce()) {}
+}
+
+void SQLiteStore::shrinkBriefly() {
+    const bool isNearCap = allocatedBytes() <= maxBytes_ + NEAR_CAP_BYTES;
+    while (shrinkOnce() && isNearCap) {}
+}
+
+bool SQLiteStore::shrinkOnce(const std::function<bool()>& shouldStop) {
+    if (maxBytes_ == 0) return false;
+    bool canGoOn = false;
+    if (isOverCap()) {
+        const SpaceMade made = deleteOldest(SpaceFor::Limit, shouldStop);
+        if (made == SpaceMade::None) throw SizeCapTooSmall("SQLite size cap cannot hold the latest tick");
+        canGoOn = made == SpaceMade::Some && isOverCap();
     }
-    if (maxBytes_ != 0) {
-        const std::uint64_t pages = maxBytes_ /
-            static_cast<std::uint64_t>(scalar(db_, "PRAGMA page_size;"));
-        const std::string cap = "PRAGMA max_page_count=" + std::to_string(pages) + ";";
-        execute(db_, cap.c_str());
-    }
+    const std::uint64_t pages = maxBytes_ /
+        static_cast<std::uint64_t>(scalar(db_, "PRAGMA page_size;"));
+    // While the database is larger, SQLite takes that size instead, so it never grows.
+    const std::string cap = "PRAGMA max_page_count=" + std::to_string(pages) + ";";
+    execute(db_, cap.c_str());
+    return canGoOn;
 }
 
 JournalSettings SQLiteStore::journalSettings() const {
@@ -993,12 +1111,60 @@ struct TakenTick {
 /** Takes in one summary in place of the ticks it was made from. */
 using SummarySink = std::function<void(const HistorySummary&)>;
 
+/** An EncodedSummary's columns, in the order `readEncodedSummary` reads them. */
+#define SUMMARY_COLUMNS "stretch_utc_ms,tick_count,format_version,checksum,data"
+
+[[nodiscard]] EncodedSummary readEncodedSummary(const Statement& summaries) {
+    sqlite3_stmt* const row = summaries.get();
+    EncodedSummary summary{.stretchUtcMilliseconds = sqlite3_column_int64(row, 0), .tickCount = sqlite3_column_int64(row, 1),
+        .formatVersion = sqlite3_column_int64(row, 2), .checksum = sqlite3_column_int64(row, 3)};
+    const auto* data = static_cast<const std::byte*>(sqlite3_column_blob(row, 4));
+    summary.data.assign(data, data + sqlite3_column_bytes(row, 4));
+    return summary;
+}
+
+/** Add what of a stretch is in `[from, to)` to `spans`, which are in order and before it. */
+void addStretch(std::vector<HistorySpan>& spans, std::int64_t stretchUtcMilliseconds, std::int64_t fromUtcMilliseconds,
+    std::int64_t toUtcMilliseconds) {
+    const HistorySpan span{fromMillis(std::max(stretchUtcMilliseconds, fromUtcMilliseconds)),
+        fromMillis(std::min(stretchUtcMilliseconds + SUMMARY_STRETCH.count(), toUtcMilliseconds))};
+    if (!spans.empty() && spans.back().end >= span.start) spans.back().end = span.end;
+    else spans.push_back(span);
+}
+
+/**
+ * Read the summaries of ticks deleted for space whose stretches overlap `[from, to)`, and return these stretches within
+ * the range, those that follow each other as one. Gives `add` each summary whose whole stretch is in the range; of a
+ * stretch that an end of the range cuts through, nothing tells which ticks were in it. Throws when one is damaged,
+ * as nothing else has its answer.
+ */
+[[nodiscard]] std::vector<HistorySpan> readTicklessSummaries(sqlite3* db, std::int64_t fromUtcMilliseconds,
+    std::int64_t toUtcMilliseconds, SummaryExtent extent, const std::function<bool()>* shouldStop, const SummarySink& add) {
+    std::vector<HistorySpan> spans;
+    // An empty range overlaps nothing.
+    if (fromUtcMilliseconds >= toUtcMilliseconds) return spans;
+    const auto summaries = prepareIfTableExists(db, "history_summaries", "SELECT " SUMMARY_COLUMNS " FROM history_summaries "
+        "WHERE stretch_utc_ms>?1 AND stretch_utc_ms<?2 AND +block_id IS NULL ORDER BY stretch_utc_ms");
+    if (!summaries) return spans;
+    const std::int64_t length = SUMMARY_STRETCH.count();
+    summaries->bind(1, fromUtcMilliseconds - length);
+    summaries->bind(2, toUtcMilliseconds);
+    while (summaries->stepRow()) {
+        throwIfStopped(shouldStop);
+        const EncodedSummary encoded = readEncodedSummary(*summaries);
+        const std::int64_t start = encoded.stretchUtcMilliseconds;
+        addStretch(spans, start, fromUtcMilliseconds, toUtcMilliseconds);
+        if (start >= fromUtcMilliseconds && start + length <= toUtcMilliseconds) add(decodeSummary(encoded, extent));
+    }
+    return spans;
+}
+
 /** Reads the summaries saved with blocks; a database without any has none. */
 class SummaryReader {
 public:
     explicit SummaryReader(sqlite3* db)
         : summaries_(prepareIfTableExists(db, "history_summaries",
-              "SELECT stretch_utc_ms,tick_count,format_version,checksum,data FROM history_summaries "
+              "SELECT " SUMMARY_COLUMNS " FROM history_summaries "
               "WHERE block_id=?1 AND block_checksum=?2 ORDER BY stretch_utc_ms")) {}
 
     /**
@@ -1030,14 +1196,7 @@ private:
         summaries_->reset();
         summaries_->bind(1, entry.id);
         summaries_->bind(2, entry.header.headerChecksum);
-        while (summaries_->stepRow()) {
-            sqlite3_stmt* const row = summaries_->get();
-            EncodedSummary& summary = output.emplace_back(EncodedSummary{.stretchUtcMilliseconds = sqlite3_column_int64(row, 0),
-                .tickCount = sqlite3_column_int64(row, 1), .formatVersion = sqlite3_column_int64(row, 2),
-                .checksum = sqlite3_column_int64(row, 3)});
-            const auto* data = static_cast<const std::byte*>(sqlite3_column_blob(row, 4));
-            summary.data.assign(data, data + sqlite3_column_bytes(row, 4));
-        }
+        while (summaries_->stepRow()) output.push_back(readEncodedSummary(*summaries_));
         return output;
     }
 
@@ -1331,14 +1490,20 @@ private:
     return " AND NOT EXISTS (SELECT 1 FROM process_samples p WHERE p.tick_id=ticks.id)";
 }
 
-/** Gather into one block the packable ticks saved in `[fromUtcMilliseconds, toUtcMilliseconds)`. */
-[[nodiscard]] TickBlock gatherTicks(sqlite3* db, std::int64_t fromUtcMilliseconds, std::int64_t toUtcMilliseconds) {
+/** An expression on `tick_blocks` that tells whether a block lacks summaries of some of its ticks. */
+[[nodiscard]] std::string unsummarizedCondition(sqlite3* db) {
+    if (!hasTable(db, "history_summaries")) return "1";
+    return "tick_count<>(SELECT coalesce(sum(s.tick_count),0) FROM history_summaries s "
+        "WHERE s.block_id=tick_blocks.id AND s.block_checksum=tick_blocks.header_checksum)";
+}
+
+/** Gather into one block the ticks that have rows and meet `condition`, in which ?1 is `first` and ?2 is `second`. */
+[[nodiscard]] TickBlock gatherTicks(sqlite3* db, const std::string& condition, std::int64_t first, std::int64_t second) {
     TickBlock block;
     std::unordered_map<std::string, std::uint32_t> names;
-    Statement ticks(db, ("SELECT " TICK_COLUMNS ",replay_identity FROM ticks WHERE utc_ms>=?1 AND utc_ms<?2" +
-        packableCondition(db) + " ORDER BY utc_ms,id").c_str());
-    ticks.bind(1, fromUtcMilliseconds);
-    ticks.bind(2, toUtcMilliseconds);
+    Statement ticks(db, ("SELECT " TICK_COLUMNS ",replay_identity FROM ticks WHERE " + condition + " ORDER BY utc_ms,id").c_str());
+    ticks.bind(1, first);
+    ticks.bind(2, second);
     Statement groups(db, "SELECT " PROCESS_GROUP_COLUMNS " FROM tick_process_groups WHERE tick_id=?1 ORDER BY group_order");
     while (ticks.stepRow()) {
         sqlite3_stmt* const row = ticks.get();
@@ -1387,13 +1552,17 @@ void createBlockTables(sqlite3* db) {
 void createSummaryTable(sqlite3* db) {
     // The checksum, of the block's header, tells a block's summaries from those left behind when it was cut, or
     // deleted and its id used again: an older version does not know this table, and deleting them can fail.
-    // Both may be null, so that a later version can keep a summary when its block goes. Every one now has both.
+    // Both are null in the summary of ticks that were deleted for space, which are in no block. A stretch has one at
+    // most, unless one is damaged.
     execute(db, "CREATE TABLE IF NOT EXISTS history_summaries ("
         "id INTEGER PRIMARY KEY, stretch_utc_ms INTEGER NOT NULL, tick_count INTEGER NOT NULL,"
         "block_id INTEGER, block_checksum INTEGER, format_version INTEGER NOT NULL, checksum INTEGER NOT NULL,"
         "data BLOB NOT NULL);"
-        "CREATE INDEX IF NOT EXISTS history_summaries_block ON history_summaries(block_id);");
+        "CREATE INDEX IF NOT EXISTS history_summaries_block ON history_summaries(block_id);"
+        // Finds those without ticks by time.
+        "CREATE INDEX IF NOT EXISTS history_summaries_stretch ON history_summaries(stretch_utc_ms,block_id);");
 }
+
 
 /** Bind `header` to the first five parameters, in the order of TICK_BLOCK_HEADER_COLUMNS. */
 void bindHeader(Statement& statement, const TickBlockHeader& header) {
@@ -1420,15 +1589,17 @@ std::int64_t insertTickBlock(sqlite3* db, const EncodedTickBlock& block, std::op
     return encoded;
 }
 
-/** Save `summaries` as those of the block `entry` describes. */
-void insertSummaries(sqlite3* db, const TickBlockEntry& entry, const std::vector<EncodedSummary>& summaries) {
+/** Save `summaries` as those of the block `entry` describes, or as those of ticks that are gone. */
+void insertSummaries(sqlite3* db, const std::optional<TickBlockEntry>& entry, const std::vector<EncodedSummary>& summaries) {
     Statement insert(db, "INSERT INTO history_summaries(stretch_utc_ms,tick_count,block_id,block_checksum,"
         "format_version,checksum,data) VALUES(?1,?2,?3,?4,?5,?6,?7)");
     for (const EncodedSummary& summary : summaries) {
         insert.bind(1, summary.stretchUtcMilliseconds);
         insert.bind(2, summary.tickCount);
-        insert.bind(3, entry.id);
-        insert.bind(4, entry.header.headerChecksum);
+        if (entry) {
+            insert.bind(3, entry->id);
+            insert.bind(4, entry->header.headerChecksum);
+        }
         insert.bind(5, summary.formatVersion);
         insert.bind(6, summary.checksum);
         insert.bind(7, std::span(summary.data));
@@ -1451,11 +1622,38 @@ template<class Work>
     } catch (const std::exception& error) {
         if (sqlite3_get_autocommit(db) != 0) throw;
         const auto* sqliteError = dynamic_cast<const SQLiteError*>(&error);
+        // Told to stop, which is no failure.
+        if (sqliteError != nullptr && sqliteError->code() == SQLITE_INTERRUPT) throw;
         failure = MaintenanceFailure{error.what(), sqliteError ? std::optional(sqliteError->code()) : std::nullopt};
         execute(db, "ROLLBACK TO summaries");
     }
     execute(db, "RELEASE summaries");
     return failure;
+}
+
+/** Save `summary`, of ticks that are about to go or gone, together with what is kept of its stretch already. */
+void keepSummary(sqlite3* db, HistorySummary summary) {
+    std::vector<std::int64_t> merged;
+    {
+        Statement kept(db, "SELECT " SUMMARY_COLUMNS ",id FROM history_summaries WHERE stretch_utc_ms=?1 AND +block_id IS NULL");
+        kept.bind(1, summary.stretchUtcMilliseconds);
+        while (kept.stepRow()) {
+            try {
+                addToSummary(summary, decodeSummary(readEncodedSummary(kept), SummaryExtent::ProcessGroups));
+                merged.push_back(sqlite3_column_int64(kept.get(), 5));
+            } catch (const SQLiteError& error) {
+                // One that cannot be read stays as it is.
+                if (error.code() == SQLITE_NOMEM) throw;
+            }
+        }
+    }
+    Statement remove(db, "DELETE FROM history_summaries WHERE id=?1");
+    for (const std::int64_t id : merged) {
+        remove.reset();
+        remove.bind(1, id);
+        remove.stepDone();
+    }
+    insertSummaries(db, std::nullopt, {encodeSummary(summary)});
 }
 
 [[nodiscard]] TickPosition positionOf(const PackedTick& tick) { return {tick.utcMilliseconds, tick.id}; }
@@ -1607,10 +1805,79 @@ void repairBlockIndex(sqlite3* db) {
     }
 }
 
-std::optional<MaintenanceFailure> deleteTicksThrough(sqlite3* db, TickPosition last) {
+/** What is to stay of ticks that are deleted for space. */
+struct KeptSummaries {
+    std::vector<HistorySummary> summaries;
+    /** The blocks that go whole and whose own summaries stay as they are. */
+    std::vector<std::int64_t> blockIds;
+};
+
+/** Work out the summaries of the ticks up to and including `last`. A block that cannot be read has none but its own. */
+[[nodiscard]] KeptSummaries summarizeTicksThrough(sqlite3* db, TickPosition last) {
+    KeptSummaries kept;
+    const auto keepThoseOf = [&kept](const TickBlock& ticks) {
+        std::ranges::move(summarizeHistory(ticks), std::back_inserter(kept.summaries));
+    };
+    keepThoseOf(gatherTicks(db, "(utc_ms,id)<=(?1,?2)", last.first, last.second));
+    TickBlockReader blocks(db);
+    SummaryReader saved(db);
+    /** The stretches of the summaries of `blockIds`. */
+    std::set<std::int64_t> stretches;
+    const auto isStretchKept = [db, &stretches](const HistorySummary& summary) {
+        if (stretches.contains(summary.stretchUtcMilliseconds)) return true;
+        Statement others(db, "SELECT 1 FROM history_summaries WHERE stretch_utc_ms=?1 AND +block_id IS NULL");
+        others.bind(1, summary.stretchUtcMilliseconds);
+        return others.stepRow();
+    };
+    for (const TickBlockEntry& entry : blocks.findDated()) {
+        if (entry.header.firstUtcMilliseconds > last.first) break;
+        std::optional<TickBlock> block;
+        if (lastPossiblePosition(entry.header) > last) {
+            block = blocks.readIfReadable(entry);
+            if (!block) continue;
+            if (positionOf(block->ticks.back()) > last) {
+                std::erase_if(block->ticks, [last](const PackedTick& tick) { return positionOf(tick) > last; });
+                keepThoseOf(*block);
+                continue;
+            }
+        }
+        std::vector<HistorySummary> own = saved.readInPlaceOf(entry, INT64_MIN, INT64_MAX, SummaryExtent::ProcessGroups);
+        if (own.empty()) {
+            if (!block) block = blocks.readIfReadable(entry);
+            if (block) keepThoseOf(*block);
+        } else if (std::ranges::any_of(own, isStretchKept)) {
+            std::ranges::move(own, std::back_inserter(kept.summaries));
+        } else {
+            kept.blockIds.push_back(entry.id);
+            for (const HistorySummary& summary : own) stretches.insert(summary.stretchUtcMilliseconds);
+        }
+    }
+    return kept;
+}
+
+std::optional<MaintenanceFailure> deleteTicksThrough(sqlite3* db, TickPosition last, DeletionReason reason) {
+    const bool isForSpace = reason == DeletionReason::Space;
+    // Summaries of what goes can take more space than it gave back, if it was little.
+    const SizeLimitLift lift(db);
+    KeptSummaries kept;
+    std::optional<MaintenanceFailure> failureToKeep;
+    if (isForSpace) {
+        createBlockTables(db);
+        failureToKeep = tryOnSummaries(db, [&] {
+            createSummaryTable(db);
+            kept = summarizeTicksThrough(db, last);
+        });
+    }
+    const auto keepSummaries = [&] {
+        const auto failure = tryOnSummaries(db, [&] {
+            for (HistorySummary& summary : kept.summaries) keepSummary(db, std::move(summary));
+        });
+        if (!failureToKeep) failureToKeep = failure;
+    };
     // An anomaly outlives its tick's row, so it is deleted by its tick's id; its captured process
     // groups follow it by foreign key.
     for (const char* target : {"anomalies WHERE tick_id", "ticks WHERE id"}) {
+        if (isForSpace && std::string_view(target).starts_with("anomalies")) continue;
         Statement remove(db, (std::string("DELETE FROM ") + target +
             " IN (SELECT id FROM ticks WHERE (utc_ms,id)<=(?1,?2))").c_str());
         remove.bind(1, last.first);
@@ -1625,8 +1892,10 @@ std::optional<MaintenanceFailure> deleteTicksThrough(sqlite3* db, TickPosition l
     };
     /** The blocks that may hold ticks to delete. */
     std::vector<TickBlockEntry> expiring = findExpiring();
-    if (expiring.empty()) return std::nullopt;
-    const SizeLimitLift lift(db);
+    if (expiring.empty()) {
+        keepSummaries();
+        return failureToKeep;
+    }
     createBlockTables(db);
     // SQLite deletes no block that its index describes differently, as it can after damage to either.
     if (!isIndexCurrent(db, expiring)) {
@@ -1659,14 +1928,14 @@ std::optional<MaintenanceFailure> deleteTicksThrough(sqlite3* db, TickPosition l
         if (block) {
             for (const PackedTick& tick : block->ticks) {
                 if (positionOf(tick) > last) break;
-                deleteWhere("anomalies WHERE tick_id=?1", tick.id);
+                if (!isForSpace) deleteWhere("anomalies WHERE tick_id=?1", tick.id);
                 deleteWhere("packed_anomaly_ticks WHERE tick_id=?1", tick.id);
             }
             removeTicksThrough(*block, last);
             EncodedTickBlock encoded = encodeTickBlock(*block);
             rests.push_back({entry.id, std::move(*block), std::move(encoded)});
         } else {
-            deleteWhere("anomalies WHERE tick_id IN (SELECT tick_id FROM packed_anomaly_ticks WHERE block_id=?1)", entry.id);
+            if (!isForSpace) deleteWhere("anomalies WHERE tick_id IN (SELECT tick_id FROM packed_anomaly_ticks WHERE block_id=?1)", entry.id);
             deleteWhere("packed_anomaly_ticks WHERE block_id=?1", entry.id);
         }
         deleteWhere("tick_blocks WHERE id=?1", entry.id);
@@ -1674,25 +1943,82 @@ std::optional<MaintenanceFailure> deleteTicksThrough(sqlite3* db, TickPosition l
     }
     const auto failureToDelete = tryOnSummaries(db, [&] {
         createSummaryTable(db);
+        Statement detach(db, "UPDATE history_summaries SET block_id=NULL,block_checksum=NULL "
+            "WHERE block_id=?1 AND block_checksum=?2");
+        for (const TickBlockEntry& entry : expiring) {
+            if (std::ranges::find(kept.blockIds, entry.id) == kept.blockIds.end()) continue;
+            detach.reset();
+            detach.bind(1, entry.id);
+            detach.bind(2, entry.header.headerChecksum);
+            detach.stepDone();
+        }
         for (const std::int64_t id : deletedIds) deleteWhere("history_summaries WHERE block_id=?1", id);
     });
     // Saved last, into the space just freed. Updating the blocks instead would need space for both.
     for (const RestOfBlock& rest : rests) insertTickBlock(db, rest.encoded, rest.id);
     const auto failureToSave = tryOnSummaries(db, [&] {
-        for (const RestOfBlock& rest : rests) insertSummaries(db, {rest.id, rest.encoded.header}, encodeSummaries(rest.ticks));
+        for (const RestOfBlock& rest : rests) insertSummaries(db, TickBlockEntry{rest.id, rest.encoded.header}, encodeSummaries(rest.ticks));
     });
-    return failureToDelete ? failureToDelete : failureToSave;
+    keepSummaries();
+    for (const auto& failure : {failureToKeep, failureToDelete, failureToSave}) {
+        if (failure) return failure;
+    }
+    return std::nullopt;
+}
+
+/** A condition on `anomalies` that selects those whose tick is gone, packed or not. */
+[[nodiscard]] std::string ticklessCondition(sqlite3* db) {
+    std::string condition = "NOT EXISTS (SELECT 1 FROM ticks t WHERE t.id=anomalies.tick_id)";
+    if (hasTable(db, "packed_anomaly_ticks")) {
+        condition += " AND NOT EXISTS (SELECT 1 FROM packed_anomaly_ticks p WHERE p.tick_id=anomalies.tick_id)";
+    }
+    return condition;
 }
 
 void deleteTicklessAnomaliesBefore(sqlite3* db, std::int64_t cutoffUtcMilliseconds) {
-    std::string sql = "DELETE FROM anomalies WHERE observed_utc_ms<?1 "
-        "AND NOT EXISTS (SELECT 1 FROM ticks t WHERE t.id=anomalies.tick_id)";
-    if (hasTable(db, "packed_anomaly_ticks")) {
-        sql += " AND NOT EXISTS (SELECT 1 FROM packed_anomaly_ticks p WHERE p.tick_id=anomalies.tick_id)";
-    }
-    Statement remove(db, sql.c_str());
+    Statement remove(db, ("DELETE FROM anomalies WHERE observed_utc_ms<?1 AND " + ticklessCondition(db)).c_str());
     remove.bind(1, cutoffUtcMilliseconds);
     remove.stepDone();
+}
+
+bool deleteOldestTicklessAnomalies(sqlite3* db) {
+    Statement remove(db, ("DELETE FROM anomalies WHERE id IN (SELECT id FROM anomalies WHERE " + ticklessCondition(db) +
+        " ORDER BY observed_utc_ms,id LIMIT ?1)").c_str());
+    remove.bind(1, KEPT_ROWS_DELETED_AT_ONCE);
+    remove.stepDone();
+    return sqlite3_changes(db) != 0;
+}
+
+/**
+ * Selects summaries that no block has: those of ticks deleted for space, and those an older version left behind
+ * when it cut or deleted their block.
+ */
+constexpr const char* TICKLESS_SUMMARY = "(+block_id IS NULL OR NOT EXISTS (SELECT 1 FROM tick_blocks b "
+    "WHERE b.id=block_id AND b.header_checksum=block_checksum))";
+
+std::optional<MaintenanceFailure> deleteTicklessSummariesBefore(sqlite3* db, std::int64_t cutoffUtcMilliseconds) {
+    return tryOnSummaries(db, [&] {
+        if (!hasTable(db, "history_summaries")) return;
+        // For the index that an older version did not make.
+        const SizeLimitLift lift(db);
+        createBlockTables(db);
+        createSummaryTable(db);
+        Statement remove(db, (std::string("DELETE FROM history_summaries WHERE stretch_utc_ms<=?1 AND ") + TICKLESS_SUMMARY).c_str());
+        remove.bind(1, cutoffUtcMilliseconds - SUMMARY_STRETCH.count());
+        remove.stepDone();
+    });
+}
+
+bool deleteOldestTicklessSummaries(sqlite3* db) {
+    if (!hasTable(db, "history_summaries")) return false;
+    const SizeLimitLift lift(db);
+    createBlockTables(db);
+    createSummaryTable(db);
+    Statement remove(db, (std::string("DELETE FROM history_summaries WHERE id IN (SELECT id FROM history_summaries WHERE ") +
+        TICKLESS_SUMMARY + " ORDER BY stretch_utc_ms LIMIT ?1)").c_str());
+    remove.bind(1, KEPT_ROWS_DELETED_AT_ONCE);
+    remove.stepDone();
+    return sqlite3_changes(db) != 0;
 }
 
 /** Text compared as `compareOrdinalIgnoringCase` does. SQLite's own NOCASE folds only ASCII letters. */
@@ -1747,13 +2073,6 @@ int collateOrdinalIgnoringCase(void*, int leftBytes, const void* left, int right
     return output;
 }
 
-/** Forward SQLite's progress callback to the reader's stop condition; nonzero interrupts. */
-int checkStop(void* shouldStop) {
-    return (*static_cast<std::function<bool()>*>(shouldStop))() ? 1 : 0;
-}
-
-/** SQLite virtual machine steps between stop checks. */
-constexpr int STOP_CHECK_INSTRUCTIONS = 1000;
 /** How long a stoppable reader sleeps between attempts to take a lock another connection holds. */
 constexpr int LOCK_RETRY_MILLISECONDS = 5;
 
@@ -1764,41 +2083,10 @@ int retryUnlessStopped(void* shouldStop, int) {
     return 1;
 }
 
-/** While it exists, a connection does not wait for another one's lock. */
-class NoLockWait {
-public:
-    explicit NoLockWait(sqlite3* db) : db_(db) { sqlite3_busy_timeout(db_, 0); }
-    ~NoLockWait() { sqlite3_busy_timeout(db_, BUSY_TIMEOUT_MILLISECONDS); }
-    NoLockWait(const NoLockWait&) = delete;
-    NoLockWait& operator=(const NoLockWait&) = delete;
-
-private:
-    sqlite3* db_;
-};
-
-/** While it exists, SQLite gives up work on a connection with `SQLITE_INTERRUPT` once `shouldStop` returns true. */
-class StopCondition {
-public:
-    StopCondition(sqlite3* db, const std::function<bool()>& shouldStop) : db_(db), shouldStop_(shouldStop) {
-        if (shouldStop_) sqlite3_progress_handler(db_, STOP_CHECK_INSTRUCTIONS, checkStop, &shouldStop_);
-    }
-    ~StopCondition() { sqlite3_progress_handler(db_, 0, nullptr, nullptr); }
-    StopCondition(const StopCondition&) = delete;
-    StopCondition& operator=(const StopCondition&) = delete;
-
-    /** Give up here as SQLite does as it works. */
-    void check() const {
-        if (shouldStop_ && shouldStop_()) throw SQLiteError(SQLITE_INTERRUPT, "Packing history was stopped");
-    }
-
-private:
-    sqlite3* db_;
-    std::function<bool()> shouldStop_;
-};
-
 /** Swap the packable ticks of `run` for one block, and return how many they are. */
 [[nodiscard]] std::int64_t packRun(sqlite3* db, const TickRun& run, const StopCondition& stop) {
-    const TickBlock block = gatherTicks(db, run.firstUtcMilliseconds, run.endUtcMilliseconds);
+    const TickBlock block = gatherTicks(db, "utc_ms>=?1 AND utc_ms<?2" + packableCondition(db),
+        run.firstUtcMilliseconds, run.endUtcMilliseconds);
     if (block.ticks.empty()) return 0;
     stop.check();
     const EncodedTickBlock encoded = encodeTickBlock(block);
@@ -1817,7 +2105,7 @@ private:
     createBlockTables(db);
     createSummaryTable(db);
     const std::int64_t blockId = insertTickBlock(db, encoded);
-    insertSummaries(db, {blockId, encoded.header}, summaries);
+    insertSummaries(db, TickBlockEntry{blockId, encoded.header}, summaries);
     Statement note(db, "INSERT INTO packed_anomaly_ticks(tick_id,block_id) "
         "SELECT DISTINCT tick_id,?2 FROM anomalies WHERE tick_id=?1");
     for (const PackedTick& tick : block.ticks) {
@@ -1834,18 +2122,6 @@ private:
 /** Thrown to roll back a block that takes the database past its size cap. */
 struct NoRoomForBlock {};
 
-/** While it exists, a flag is not set. */
-class FlagCleared {
-public:
-    explicit FlagCleared(bool& flag) : flag_(flag) { flag_ = false; }
-    ~FlagCleared() { flag_ = true; }
-    FlagCleared(const FlagCleared&) = delete;
-    FlagCleared& operator=(const FlagCleared&) = delete;
-
-private:
-    bool& flag_;
-};
-
 /** The write-ahead log pages at which a save empties the log, as SQLite does by default: about 4 MiB. */
 constexpr int LOG_PAGE_LIMIT = 1000;
 /** The write-ahead log pages from which packing empties the log: few, as on a slow disk that takes long. */
@@ -1857,6 +2133,8 @@ constexpr std::int64_t INCREMENTAL_AUTO_VACUUM = 2;
 constexpr std::chrono::hours RECENT_HISTORY{1};
 /** How long ticks that could not be packed are left before they are tried again. */
 constexpr std::chrono::hours PASSED_OVER_INTERVAL{1};
+/** How often blocks left without summaries after a failure are looked for again. */
+constexpr std::chrono::hours MISSED_SUMMARIES_INTERVAL{1};
 /** Packing that is cut short this many times in a row has failed. */
 constexpr int CUT_SHORT_LIMIT = 10;
 /** The most times a run is halved: to about 9 seconds. Shorter blocks would save little space. */
@@ -1910,6 +2188,65 @@ std::optional<std::int64_t> SQLiteStore::packTicks(const TickRun& run, const std
     return packed;
 }
 
+bool SQLiteStore::findUnsummarizedBlock(const std::function<bool()>& shouldStop) {
+    if (!hasTable(db_, "tick_blocks")) return false;
+    const StopCondition stop(db_, shouldStop);
+    Statement blocks(db_, ("SELECT first_utc_ms,id," + unsummarizedCondition(db_) + " FROM tick_blocks INDEXED BY tick_blocks_header "
+        "WHERE (first_utc_ms,id)>=(?1,?2) ORDER BY first_utc_ms,id").c_str());
+    blocks.bind(1, summarizeFrom_.first);
+    blocks.bind(2, summarizeFrom_.second);
+    while (blocks.stepRow()) {
+        summarizeFrom_ = {sqlite3_column_int64(blocks.get(), 0), sqlite3_column_int64(blocks.get(), 1)};
+        if (sqlite3_column_int(blocks.get(), 2) != 0) return true;
+    }
+    // Every new block gets its summaries when it is made.
+    summarizeFrom_ = {INT64_MAX, INT64_MAX};
+    return false;
+}
+
+bool SQLiteStore::summarizeBlock(const std::function<bool()>& shouldStop) {
+    const NoLockWait noLockWait(db_);
+    const FlagCleared quickCommit(canCommitEmptyLog_);
+    const SizeLimitLift lift(db_);
+    try {
+        inTransaction(db_, [&] {
+            const StopCondition stop(db_, shouldStop);
+            TickBlockReader blocks(db_);
+            const TickBlockEntry entry{summarizeFrom_.second, blocks.readRowHeader(summarizeFrom_.second)};
+            const std::optional<TickBlock> block = blocks.readIfReadable(entry);
+            // Nothing can be made of one that cannot be read.
+            if (!block) return;
+            stop.check();
+            const std::vector<EncodedSummary> summaries = encodeSummaries(*block);
+            createSummaryTable(db_);
+            Statement remove(db_, "DELETE FROM history_summaries WHERE block_id=?1");
+            remove.bind(1, entry.id);
+            remove.stepDone();
+            insertSummaries(db_, entry, summaries);
+            stop.check();
+            if (scalar(db_, "PRAGMA page_count") > lift.pages()) throw NoRoomForBlock{};
+        });
+    } catch (const NoRoomForBlock&) {
+        return false;
+    }
+    leaveUnsummarized();
+    return true;
+}
+
+void SQLiteStore::leaveUnsummarized(std::optional<MaintenanceFailure> failure) {
+    ++summarizeFrom_.second;
+    noteSummaryFailure(std::move(failure));
+}
+
+bool SQLiteStore::makeRoom(const std::function<bool()>& shouldStop) { return deleteOldest(SpaceFor::Limit, shouldStop) == SpaceMade::Some; }
+
+bool SQLiteStore::hasMissedSummaries() const noexcept { return hasMissedSummaries_; }
+
+void SQLiteStore::findMissedSummaries() {
+    summarizeFrom_ = {INT64_MIN, INT64_MIN};
+    hasMissedSummaries_ = false;
+}
+
 void SQLiteStore::leaveUnpacked(const TickRun& run) {
     packFrom_ = std::max(packFrom_, std::pair{run.endUtcMilliseconds, INT64_MIN});
 }
@@ -1951,6 +2288,7 @@ bool HistoryPacker::step(Clock::time_point now, const std::function<bool()>& sho
         // keeps the log long, nothing is packed, which would make it longer still.
         if (isCleanupDue_ || store_.isLogLong() || halvings_ != 0) return true;
     }
+    if (store_.isOverCap() && shrink(shouldStop)) return true;
     std::optional<TickRun> run;
     try {
         run = findRun(now, shouldStop);
@@ -1959,7 +2297,7 @@ bool HistoryPacker::step(Clock::time_point now, const std::function<bool()>& sho
         if (error.code() == SQLITE_INTERRUPT) return true;
         throw;
     }
-    if (!run) return false;
+    if (!run) return summarizeNext(now, shouldStop);
     try {
         if (!store_.packTicks(*run, shouldStop)) {
             // A few ticks on their own can take more space packed, which a database at its cap does not have.
@@ -1994,6 +2332,56 @@ bool HistoryPacker::step(Clock::time_point now, const std::function<bool()>& sho
             packedInTimeCount_ = 0;
             --halvings_;
         }
+    }
+    return true;
+}
+
+bool HistoryPacker::shrink(const std::function<bool()>& shouldStop) {
+    bool hasShrunk = false;
+    try {
+        while (store_.shrinkOnce(shouldStop)) {
+            hasShrunk = true;
+            if (shouldStop && shouldStop()) break;
+        }
+    } catch (const SizeCapTooSmall&) {
+        // Saving reports it. Packing may still make room.
+    } catch (const SQLiteError& error) {
+        // Saves go on making room, however little time there is between them.
+        if (error.code() != SQLITE_INTERRUPT) throw;
+        hasShrunk = true;
+    }
+    return hasShrunk;
+}
+
+bool HistoryPacker::summarizeNext(Clock::time_point now, const std::function<bool()>& shouldStop) {
+    const auto leaveFailed = [this](const std::exception& error, std::optional<int> code) {
+        summaryCutShortCount_ = 0;
+        store_.leaveUnsummarized(MaintenanceFailure{error.what(), code});
+    };
+    try {
+        if (!store_.findUnsummarizedBlock(shouldStop)) {
+            // A clock that moved backwards says nothing about how long ago it was.
+            if (!summarizedAt_ || now < *summarizedAt_) summarizedAt_ = now;
+            if (now - *summarizedAt_ >= MISSED_SUMMARIES_INTERVAL) {
+                summarizedAt_ = now;
+                if (store_.hasMissedSummaries()) {
+                    store_.findMissedSummaries();
+                    return true;
+                }
+            }
+            return false;
+        }
+        // Without room the oldest history makes some, as for a tick. The block may be in it.
+        if (!store_.summarizeBlock(shouldStop) && !store_.makeRoom(shouldStop)) store_.leaveUnsummarized();
+        summaryCutShortCount_ = 0;
+    } catch (const SQLiteError& error) {
+        // Another connection's lock says nothing about this block.
+        if (error.code() == SQLITE_BUSY) throw;
+        // The next step tries again.
+        if (error.code() == SQLITE_INTERRUPT && ++summaryCutShortCount_ < CUT_SHORT_LIMIT) return true;
+        leaveFailed(error, error.code());
+    } catch (const std::exception& error) {
+        leaveFailed(error, std::nullopt);
     }
     return true;
 }
@@ -2113,6 +2501,23 @@ std::vector<StoredAnomaly> SQLiteReader::readAnomalies(const AnomalyQuery& query
     return readStoredAnomalies(db_, query);
 }
 
+std::vector<StoredAnomaly> SQLiteReader::readTicklessAnomalies(Clock::time_point from, Clock::time_point to,
+    std::int64_t afterId, std::int64_t limit) const {
+    std::vector<StoredAnomaly> output;
+    Statement anomalies(db_, ("SELECT id,event_type,state,value,occurred_utc_ms,observed_utc_ms FROM anomalies "
+        "WHERE observed_utc_ms>=?1 AND observed_utc_ms<?2 AND id>?3 AND " + ticklessCondition(db_) + " ORDER BY id LIMIT ?4").c_str());
+    anomalies.bind(1, millis(from));
+    anomalies.bind(2, millis(to));
+    anomalies.bind(3, afterId);
+    anomalies.bind(4, limit);
+    AnomalyContextReader context(db_);
+    while (anomalies.stepRow()) {
+        output.push_back(readAnomalyRow(anomalies));
+        context.read(output.back());
+    }
+    return output;
+}
+
 // The bucket rule lives here and in the constants and functions just below: bucket `n` starts
 // `n * bucket` after `from`, so a tick at `utc` falls in bucket `(utc - from) / bucket`, and the last
 // bucket ends at `to`. Arithmetic is in milliseconds, where any span between two representable times fits.
@@ -2146,6 +2551,15 @@ constexpr const char* BUCKET_OF_TICK = "(t.utc_ms-:from)/:bucket";
     return static_cast<std::size_t>((utcMilliseconds - millis(query.from)) / query.bucket.count());
 }
 
+/**
+ * The index of the bucket of `query` that every tick of a stretch in its range falls in, or nothing when a
+ * bucket's edge cuts through the stretch.
+ */
+[[nodiscard]] std::optional<std::size_t> findBucketOfStretch(const BucketedRangeQuery& query, std::int64_t stretchUtcMilliseconds) {
+    const std::size_t bucket = findBucket(query, stretchUtcMilliseconds);
+    return bucket == findBucket(query, stretchUtcMilliseconds + SUMMARY_STRETCH.count() - 1) ? std::optional(bucket) : std::nullopt;
+}
+
 /** Bind `query`'s range and bucket length to `:from`, `:to`, and `:bucket`. */
 void bindBuckets(Statement& statement, const BucketedRangeQuery& query) {
     statement.bind(":from", millis(query.from));
@@ -2155,6 +2569,8 @@ void bindBuckets(Statement& statement, const BucketedRangeQuery& query) {
 
 /** Only longer ranges are answered from history summaries. */
 constexpr std::chrono::hours LONGEST_RANGE_OF_TICKS{24};
+/** Ticks are packed and summarized soon after they are an hour old. Those this much older than the latest wait for it. */
+constexpr std::chrono::milliseconds SUMMARIZING_DELAY = RECENT_HISTORY + std::chrono::minutes(15);
 
 [[nodiscard]] bool isLongRange(Clock::time_point from, Clock::time_point to) { return to - from > LONGEST_RANGE_OF_TICKS; }
 
@@ -2237,15 +2653,16 @@ using SummarizedGroupSink = std::function<void(const Value&, const SummarizedGro
  * Read every process group saved on the ticks in `[from, to)`, packed or not, tick by tick in order of
  * time, then id. Calls `find(canonicalName)` once per saved name for its group's `Value`, then
  * `add(value, group)` with a GroupRow or a PackedGroup. Every value lasts until the read ends.
- * With `addSummary`, gives it the groups of summaries first, in place of the ticks that these can stand in for.
+ * Gives `addSummary` the groups of summaries first: those of ticks that were deleted for space and, when `canUseSummaries`,
+ * those that can stand in for ticks. Returns where ticks were deleted for space, as `readTicklessSummaries` does.
  * A database older than saved process groups never saved any.
  */
 template<class Value, class Find, class Add>
-void readSavedGroups(sqlite3* db, std::int64_t fromUtcMilliseconds, std::int64_t toUtcMilliseconds,
+[[nodiscard]] std::vector<HistorySpan> readSavedGroups(sqlite3* db, std::int64_t fromUtcMilliseconds, std::int64_t toUtcMilliseconds,
     const std::function<bool()>* shouldStop, const Find& find, const Add& add,
-    const SummarizedGroupSink<Value>& addSummary) {
+    const SummarizedGroupSink<Value>& addSummary, bool canUseSummaries) {
     const ReadSnapshot snapshot(db);
-    if (!hasTable(db, "tick_process_groups")) return;
+    if (!hasTable(db, "tick_process_groups")) return {};
     Statement rows(db, groupRowsSql(db).c_str());
     rows.bind(":from", fromUtcMilliseconds);
     rows.bind(":to", toUtcMilliseconds);
@@ -2255,9 +2672,11 @@ void readSavedGroups(sqlite3* db, std::int64_t fromUtcMilliseconds, std::int64_t
             addSummary(values.findValue(group.presence.first->name, find), group, summary.stretchUtcMilliseconds);
         }
     };
+    std::vector<HistorySpan> deleted = readTicklessSummaries(db, fromUtcMilliseconds, toUtcMilliseconds,
+        SummaryExtent::ProcessGroups, shouldStop, addGroups);
     PackedTickReader packedTicks(db, {.fromUtcMilliseconds = fromUtcMilliseconds, .toUtcMilliseconds = toUtcMilliseconds,
         .extent = TickBlockExtent::ProcessGroups, .isReadToEnd = true}, shouldStop,
-        addSummary ? SummarySink(addGroups) : SummarySink());
+        canUseSummaries ? SummarySink(addGroups) : SummarySink());
     // Per block, then per name of the block. Null until a tick in the range has the name: others may not.
     std::vector<std::vector<const Value*>> packedValues;
     const auto addPackedBefore = [&](TickPosition position) {
@@ -2279,6 +2698,7 @@ void readSavedGroups(sqlite3* db, std::int64_t fromUtcMilliseconds, std::int64_t
         add(values.findValue(group.name(), find), group);
     }
     addPackedBefore(END_OF_HISTORY);
+    return deleted;
 }
 
 /** A process group saved in the range of a series. */
@@ -2314,15 +2734,13 @@ ProcessGroupSeriesResult SQLiteReader::readProcessGroupSeries(const BucketedRang
             static_cast<std::size_t>(query.bucketCount())).first);
     }
     ByProcessGroup<SavedGroup> saved;
-    SummarizedGroupSink<Spelling<SavedGroup>> addSummary;
-    if (canUseSummaries(query)) {
-        addSummary = [&query](const Spelling<SavedGroup>& spelling, const SummarizedGroup& group, std::int64_t stretchUtcMilliseconds) {
-            spelling.group->presence.add(group.presence);
-            if (spelling.group->requestedTotals == nullptr) return;
-            spelling.group->requestedTotals->at(findBucket(query, stretchUtcMilliseconds)).add(group.values.total);
-        };
-    }
-    readSavedGroups<Spelling<SavedGroup>>(db_, millis(query.from), millis(query.to), shouldStop_.get(),
+    const auto addSummary = [&query](const Spelling<SavedGroup>& spelling, const SummarizedGroup& group, std::int64_t stretchUtcMilliseconds) {
+        spelling.group->presence.add(group.presence);
+        if (spelling.group->requestedTotals == nullptr) return;
+        const auto bucket = findBucketOfStretch(query, stretchUtcMilliseconds);
+        if (bucket) spelling.group->requestedTotals->at(*bucket).add(group.values.total);
+    };
+    result.detailDeleted = readSavedGroups<Spelling<SavedGroup>>(db_, millis(query.from), millis(query.to), shouldStop_.get(),
         [&](const std::wstring& name) {
             const auto requested = totals.find(name);
             return Spelling<SavedGroup>{text::toUtf8(name),
@@ -2334,7 +2752,7 @@ ProcessGroupSeriesResult SQLiteReader::readProcessGroupSeries(const BucketedRang
             if (spelling.group->requestedTotals == nullptr) return;
             spelling.group->requestedTotals->at(findBucket(query, tick.first)).add(group.saved(), tick);
         },
-        addSummary);
+        addSummary, canUseSummaries(query));
     for (std::size_t index = 0; index < result.series.size(); ++index) {
         const auto& [name, bucketTotals] = *requestedGroups[index];
         std::vector<ProcessGroupBucket>& buckets = result.series[index].buckets;
@@ -2350,22 +2768,18 @@ ProcessGroupSeriesResult SQLiteReader::readProcessGroupSeries(const BucketedRang
     return result;
 }
 
-std::vector<RankedProcessGroup> SQLiteReader::readTopProcessGroups(const ProcessGroupRankingQuery& query) const {
-    std::vector<RankedProcessGroup> ranked;
-    if (query.limit < 1) return ranked;
+ProcessGroupRanking SQLiteReader::readTopProcessGroups(const ProcessGroupRankingQuery& query) const {
+    ProcessGroupRanking result;
+    std::vector<RankedProcessGroup>& ranked = result.groups;
+    if (query.limit < 1) return result;
     ByProcessGroup<GroupTotal> totals;
-    SummarizedGroupSink<Spelling<GroupTotal>> addSummary;
-    if (isLongRange(query.from, query.to)) {
-        addSummary = [](const Spelling<GroupTotal>& spelling, const SummarizedGroup& group, std::int64_t) {
-            spelling.group->add(group.values);
-        };
-    }
-    readSavedGroups<Spelling<GroupTotal>>(db_, millis(query.from), millis(query.to), shouldStop_.get(),
+    result.detailDeleted = readSavedGroups<Spelling<GroupTotal>>(db_, millis(query.from), millis(query.to), shouldStop_.get(),
         [&totals](const std::wstring& name) { return Spelling<GroupTotal>{text::toUtf8(name), &totals[name]}; },
         [](const Spelling<GroupTotal>& spelling, const auto& group) {
             spelling.group->add(spelling.name, group.tick(), group.saved());
         },
-        addSummary);
+        [](const Spelling<GroupTotal>& spelling, const SummarizedGroup& group, std::int64_t) { spelling.group->add(group.values); },
+        isLongRange(query.from, query.to));
     for (const auto& [firstName, group] : totals) {
         ranked.push_back({text::fromUtf8(group.name->name), group.total.summarize(), group.total.cpuPercentSum()});
     }
@@ -2379,7 +2793,7 @@ std::vector<RankedProcessGroup> SQLiteReader::readTopProcessGroups(const Process
     // number, so a group that never had a measured member ranks after every group that did.
     std::ranges::stable_sort(ranked, std::ranges::greater{}, rankedValue);
     if (std::cmp_greater(ranked.size(), query.limit)) ranked.resize(static_cast<std::size_t>(query.limit));
-    return ranked;
+    return result;
 }
 
 namespace {
@@ -2439,8 +2853,20 @@ void readEpisodeEvents(sqlite3* db, const EpisodeQuery& query, EpisodeFinder& fi
     return output;
 }
 
+/** As `SavedHistory::firstUtcMilliseconds`, given when the oldest tick was saved. */
+[[nodiscard]] std::optional<std::int64_t> findFirstSavedTime(sqlite3* db, std::optional<std::int64_t> firstTickUtcMilliseconds) {
+    if (!hasTable(db, "history_summaries")) return firstTickUtcMilliseconds;
+    const auto firstKept = readTime(db, "SELECT min(stretch_utc_ms) FROM history_summaries WHERE +block_id IS NULL");
+    if (!firstKept) return firstTickUtcMilliseconds;
+    // A summary does not tell when in its stretch the first tick was. Age deletes ticks and gaps to the same time.
+    const std::int64_t first = std::max(*firstKept, readMetadataInteger(db, GAPS_RECORDED_SINCE).value_or(*firstKept));
+    return std::min(first, firstTickUtcMilliseconds.value_or(first));
+}
+
 [[nodiscard]] SavedHistory readSavedHistory(sqlite3* db) {
-    return {.gaps = readAllGaps(db), .firstTickUtcMilliseconds = findFirstTickTime(db), .lastTickId = readLastId(db, "ticks"),
+    const std::optional<std::int64_t> firstTick = findFirstTickTime(db);
+    return {.gaps = readAllGaps(db), .firstTickUtcMilliseconds = firstTick, .firstUtcMilliseconds = findFirstSavedTime(db, firstTick),
+        .lastTickId = readLastId(db, "ticks"),
         .lastTickUtcMilliseconds = readTime(db, "SELECT utc_ms FROM ticks WHERE id=(SELECT seq FROM sqlite_sequence WHERE name='ticks')"),
         .eventsBeforeDeleted = findEventsBeforeDeleted(db)};
 }
@@ -2560,13 +2986,53 @@ std::optional<Clock::time_point> SQLiteReader::gapsRecordedSince() const {
     return fromMillis(*recordedSince);
 }
 
-std::vector<SystemBucket> SQLiteReader::readSystemSeries(const BucketedRangeQuery& query) const {
-    std::vector<SystemBucket> output = layOutBuckets<SystemBucket>(query);
+std::vector<HistorySpan> SQLiteReader::readSpansBeingSummarized(Clock::time_point from, Clock::time_point to) const {
+    std::vector<HistorySpan> spans;
+    if (!isLongRange(from, to)) return spans;
+    const ReadSnapshot snapshot(db_);
+    std::set<std::int64_t> stretches;
+    const auto isWithin = [&](std::int64_t stretch) { return stretch + SUMMARY_STRETCH.count() > millis(from) && stretch < millis(to); };
+    if (hasTable(db_, "tick_blocks")) {
+        Statement blocks(db_, ("SELECT first_utc_ms FROM tick_blocks INDEXED BY tick_blocks_header "
+            "WHERE first_utc_ms>?1 AND first_utc_ms<?2 AND " + unsummarizedCondition(db_)).c_str());
+        blocks.bind(1, millis(from) - SUMMARY_STRETCH.count());
+        blocks.bind(2, millis(to));
+        while (blocks.stepRow()) stretches.insert(findStretchStart(sqlite3_column_int64(blocks.get(), 0)));
+    }
+    // Ticks from an old version that saved every process are never summarized unless they are deleted, and come before all others.
+    std::int64_t next = millis(from);
+    if (hasTable(db_, "process_samples")) {
+        next = std::max(next, scalar(db_, "SELECT coalesce((SELECT utc_ms+1 FROM ticks "
+            "WHERE id=(SELECT max(tick_id) FROM process_samples)),-9223372036854775808)"));
+    }
+    const std::int64_t end = std::min(millis(to), scalar(db_, "SELECT coalesce(max(utc_ms),0) FROM ticks") - SUMMARIZING_DELAY.count());
+    Statement ticks(db_, "SELECT min(utc_ms) FROM ticks WHERE utc_ms>=?1 AND utc_ms<?2");
+    for (;;) {
+        ticks.reset();
+        ticks.bind(1, next);
+        ticks.bind(2, end);
+        if (!ticks.stepRow()) break;
+        const auto found = ticks.readOptionalInteger(0);
+        if (!found) break;
+        const std::int64_t stretch = findStretchStart(*found);
+        stretches.insert(stretch);
+        next = stretch + SUMMARY_STRETCH.count();
+    }
+    for (const std::int64_t stretch : stretches | std::views::filter(isWithin)) addStretch(spans, stretch, millis(from), millis(to));
+    return spans;
+}
+
+SystemSeriesResult SQLiteReader::readSystemSeries(const BucketedRangeQuery& query) const {
+    SystemSeriesResult result{.buckets = layOutBuckets<SystemBucket>(query)};
+    std::vector<SystemBucket>& output = result.buckets;
     std::vector<SystemTotal> totals(output.size());
     const ReadSnapshot snapshot(db_);
     const auto addSummary = [&](const HistorySummary& summary) {
-        totals.at(findBucket(query, summary.stretchUtcMilliseconds)).add(summary.system);
+        const auto bucket = findBucketOfStretch(query, summary.stretchUtcMilliseconds);
+        if (bucket) totals.at(*bucket).add(summary.system);
     };
+    result.detailDeleted = readTicklessSummaries(db_, millis(query.from), millis(query.to), SummaryExtent::System,
+        shouldStop_.get(), addSummary);
     // First, so that helpers unpack while this thread reads the rows.
     PackedTickReader packedTicks(db_, {.fromUtcMilliseconds = millis(query.from), .toUtcMilliseconds = millis(query.to),
         .extent = TickBlockExtent::SystemSamples, .isReadToEnd = true}, shouldStop_.get(),
@@ -2597,12 +3063,12 @@ std::vector<SystemBucket> SQLiteReader::readSystemSeries(const BucketedRangeQuer
         bucket.memoryUsedBytes = total.memoryUsedBytes.summarize();
         return bucket;
     });
-    return output;
+    return result;
 }
 
 void RetentionManager::apply(Clock::time_point now) {
     store_.pruneBefore(now - retentionPeriod_);
-    store_.enforceCap();
+    store_.shrinkBriefly();
 }
 
 }  // namespace sentinel::storage

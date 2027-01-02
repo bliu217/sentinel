@@ -1145,6 +1145,55 @@ TEST_F(MonitoringTest, AFailureToSaveAHistorySummaryIsReportedAndLeavesMonitorin
     EXPECT_EQ(countTicksInRows(database, 300 * 1000), 150);
 }
 
+TEST_F(MonitoringTest, TheOwnerSummarizesHistoryOfAnOlderVersionAndReportsOnceWhenItCannot) {
+    const auto database = directory / "sentinel.db";
+    std::vector<SavedGroupTick> ticks;
+    for (int second = 0; second < 900; ++second) ticks.push_back({second * 1000, {{L"Cursor", 5, 1000, 500, 3, 2}}});
+    saveGroupTicks(database, ticks);
+    {
+        sentinel::storage::SQLiteStore store(database);
+        while (const auto run = store.findPackableTicks(std::chrono::system_clock::time_point{900s}, 300s)) {
+            ASSERT_EQ(store.packTicks(*run), 300);
+        }
+    }
+    executeSql(database, "DELETE FROM history_summaries");
+    const auto countSummarized = [&] { return readInteger(database, "SELECT coalesce(sum(tick_count),0) FROM history_summaries"); };
+    const auto startAt = [&](int second) {
+        now = std::chrono::steady_clock::time_point{std::chrono::seconds(second)};
+        auto runtime = inputs();
+        runtime.createEngine = [&] {
+            return std::make_unique<ControlledCollection>(detail::createWindowsEngine({}, database), pass);
+        };
+        return std::make_unique<Monitor>(sentinel::MonitoringConfig{}, directory / "diagnostics.log", std::move(runtime));
+    };
+    const auto runUntil = [&](Monitor& monitor, int second) {
+        for (; now < std::chrono::steady_clock::time_point{std::chrono::seconds(second)}; now += 980ms) {
+            monitor.poll();
+            now += 20ms;
+            monitor.poll();
+        }
+    };
+    refuseSummaries(database);
+    {
+        const auto monitor = startAt(2000);
+        runUntil(*monitor, 2010);
+        const MonitoringStatus status = monitor->read();
+        EXPECT_EQ(status.health.state, MonitoringState::Operating);
+        EXPECT_EQ(status.snapshot->sequence, 10u);
+        EXPECT_EQ(failuresOf(*monitor, "summarizing").size(), 1u);
+        EXPECT_EQ(failuresOf(*monitor, "packing").size(), 0u);
+        EXPECT_EQ(countSummarized(), 0);
+    }
+    executeSql(database, "DROP TRIGGER failure");
+    const auto monitor = startAt(2020);
+    runUntil(*monitor, 2022);
+    // One block between two passes at most.
+    EXPECT_EQ(countSummarized(), 600);
+    runUntil(*monitor, 2030);
+    EXPECT_EQ(countSummarized(), 900);
+    EXPECT_EQ(failuresOf(*monitor, "summarizing").size(), 0u);
+}
+
 TEST_F(MonitoringTest, AnOwnerStartsAlsoWhenTheRestOfABlockCannotBeSummarized) {
     const auto database = directory / "sentinel.db";
     std::vector<SavedGroupTick> ticks;
@@ -2551,7 +2600,8 @@ TEST_F(MonitoringTest, SystemSeriesQueryReturnsCpuAndMemoryMinimumAverageAndMaxi
              "memoryUsedBytes": {"min": 100, "avg": 200.0, "max": 300}},
             {"startUtcMs": 13000, "endUtcMs": 16000, "tickCount": 2, "expectedTickCount": 3,
              "cpuUsagePercent": {"min": 30.0, "avg": 40.0, "max": 50.0},
-             "memoryUsedBytes": {"min": 400, "avg": 600.0, "max": 800}}]})"));
+             "memoryUsedBytes": {"min": 400, "avg": 600.0, "max": 800}}],
+        "detailDeleted": [], "beingSummarized": []})"));
 }
 
 TEST_F(MonitoringTest, SystemSeriesQueryReportsPartialAndEmptyBucketsWithoutInterpolating) {
@@ -2712,7 +2762,8 @@ TEST_F(MonitoringTest, ProcessGroupSeriesReturnsPerBucketStatisticsAndLowestCove
                  "lowestCoverage": {"measuredProcessCount": 1, "processCount": 1}},
                 {"startUtcMs": 13000, "endUtcMs": 16000, "tickCount": 0, "expectedTickCount": 3,
                  "cpuUsagePercent": null, "workingSetBytes": null, "privateBytes": null,
-                 "lowestCoverage": null}]}]})"));
+                 "lowestCoverage": null}]}],
+        "detailDeleted": [], "beingSummarized": []})"));
 }
 
 TEST_F(MonitoringTest, ProcessGroupSeriesCountsPassesWithoutMeasuredMembersButLeavesThemOutOfCpu) {
@@ -3215,7 +3266,7 @@ TEST_F(MonitoringTest, ProcessGroupSeriesListsUnsavedGroupsAndTheSavedGroupNames
 
     // Every requested group was saved, one of them requested by an alias: none of the three fields.
     const nlohmann::json allSaved = readProcessGroupSeries(database, 5'000, {"chrome.exe", "cursor.exe"});
-    EXPECT_EQ(allSaved.size(), 2u) << allSaved;
+    for (const char* field : {"unsavedGroups", "savedGroupNames", "savedGroupCount"}) EXPECT_FALSE(allSaved.contains(field));
     EXPECT_TRUE(allSaved.contains("monitoringState"));
     EXPECT_EQ(allSaved.at("groups").size(), 2u);
 }

@@ -682,6 +682,28 @@ TEST_F(AnomalyEpisodesTest, ThePeakIsAbsentNotZeroOnceTheTicksAreGone) {
     EXPECT_EQ(episodesIn(119, 130).size(), 1u);
 }
 
+TEST_F(AnomalyEpisodesTest, EpisodesOutliveTicksDeletedForSpaceAndLoseOnlyTheirPeaks) {
+    passesAt(100, 110, 95);
+    passesAt(110, 680, 20);
+    passesAt(680, 690, 97);
+    passesAt(690, 700, 20);
+    SQLiteStore store(database);
+    ASSERT_TRUE(store.makeRoom());
+    ASSERT_GT(readInteger(database, "SELECT min(utc_ms) FROM ticks"), 200'000);
+    EXPECT_EQ(outline(episodesIn(0, 1'000)), json::parse(R"([[100000, 110000, "Observed", null, null],
+        [680000, 690000, "Observed", null, 97.0]])"));
+
+    store.pruneBefore(std::chrono::system_clock::time_point{105s});
+    // None of the ticks saved can be of the first one, so those of the time between the two are not read for it.
+    while (const auto run = store.findPackableTicks(std::chrono::system_clock::time_point{670s}, 5min)) ASSERT_TRUE(store.packTicks(*run));
+    ASSERT_EQ(readInteger(database, "SELECT count(*) FROM tick_blocks"), 1);
+    executeSql(database, "UPDATE tick_blocks SET data=zeroblob(length(data))");
+    EXPECT_EQ(outline(episodesIn(0, 1'000)), json::parse(R"([[null, 110000, "Observed", null, null],
+        [680000, 690000, "Observed", null, 97.0]])"));
+    EXPECT_EQ(episodesIn(105, 106).size(), 1u);
+    EXPECT_EQ(episodesIn(50, 105), json::array());
+}
+
 TEST_F(AnomalyEpisodesTest, TheSameHistoryAnswersTheSameHoweverMuchIsPacked) {
     passesAt(0, 30, 95); // Cut by retention below.
     passesAt(30, 40, 20);

@@ -192,7 +192,6 @@ void expectRefusedAsNewer(Open open) { expectRefusedAs("newer version of Sentine
 
 /** No query reaches a row whose owner is gone, so orphans are looked for in the tables themselves. */
 void expectNoOrphans(const std::filesystem::path& database) {
-    EXPECT_EQ(countRows(database, "anomalies WHERE tick_id NOT IN (SELECT id FROM ticks)"), 0);
     EXPECT_EQ(countRows(database, "anomaly_process_context WHERE anomaly_id NOT IN (SELECT id FROM anomalies)"), 0);
     EXPECT_EQ(countRows(database, "anomaly_process_groups WHERE anomaly_id NOT IN (SELECT id FROM anomalies)"), 0);
 }
@@ -585,7 +584,7 @@ TEST(SQLiteStore, RetentionThatRemovesEveryTickRemovesItsGapsAndTheNextGapStarts
     EXPECT_EQ(gaps[0].gap.cause, GapCause::OwnerInterrupted);
 }
 
-TEST(SQLiteStore, GapsRemovedByTheSizeCapGoWithTheirTicksAndRecordedSinceAdvances) {
+TEST(SQLiteStore, TheSizeCapDeletesTicksButNoGapAndLeavesRecordedSinceAsItWas) {
     TemporaryDirectory directory;
     const auto database = directory.path / "sentinel.db";
     using sentinel::storage::GapCause;
@@ -604,20 +603,14 @@ TEST(SQLiteStore, GapsRemovedByTheSizeCapGoWithTheirTicksAndRecordedSinceAdvance
     const sentinel::storage::SQLiteReader reader(database);
     const auto oldest = reader.readTicks(at(0), at(500), INT64_MIN, 0, 1);
     ASSERT_EQ(oldest.size(), 1u);
-    const auto kept = std::chrono::system_clock::time_point{std::chrono::milliseconds(oldest[0].utcMilliseconds)};
-    ASSERT_GT(kept, at(10)) << "The cap removed too few ticks to remove a gap";
-    ASSERT_LT(kept, at(390)) << "The cap removed every gap";
-    EXPECT_EQ(reader.gapsRecordedSince(), kept);
-    // Gaps that ended by the oldest kept tick are gone, and none starts before it.
+    ASSERT_GT(oldest[0].utcMilliseconds, 10'000) << "The cap removed no tick that ended a gap";
+    EXPECT_EQ(reader.gapsRecordedSince(), at(0));
     const auto gaps = reader.readGaps({at(0), at(500), std::nullopt, 100});
-    ASSERT_FALSE(gaps.empty());
-    for (const auto& gap : gaps) {
-        EXPECT_GT(gap.gap.end, kept);
-        EXPECT_GE(gap.gap.start, kept);
+    ASSERT_EQ(gaps.size(), 40u);
+    for (int index = 0; index < 40; ++index) {
+        EXPECT_EQ(gaps[static_cast<std::size_t>(index)].gap.start, at(index * 10 + 5));
+        EXPECT_EQ(gaps[static_cast<std::size_t>(index)].gap.end, at(index * 10 + 10));
     }
-    const auto oldestTen = std::chrono::duration_cast<std::chrono::seconds>(kept.time_since_epoch()).count() / 10 * 10;
-    EXPECT_EQ(gaps.front().gap.end, at(static_cast<int>(oldestTen) + 10));
-    EXPECT_EQ(gaps.back().gap.end, at(400));
 }
 
 TEST(SQLiteStore, ReplayingStableIdentityAfterReopenKeepsOneTickAndAnomaly) {
@@ -890,7 +883,7 @@ TEST(SQLiteReader, ReadsAnUnmigratedDatabaseWithoutChangingIt) {
         ASSERT_TRUE(series[0].buckets[0].statistics.cpuUsagePercent);
         EXPECT_EQ(series[0].buckets[0].statistics.cpuUsagePercent->average, 38.0);
         EXPECT_FALSE(series[0].buckets[0].statistics.lowestCoverage);
-        const auto top = reader.readTopProcessGroups({at(12), at(13), sentinel::storage::ProcessGroupMetric::Cpu, 5});
+        const auto top = reader.readTopProcessGroups({at(12), at(13), sentinel::storage::ProcessGroupMetric::Cpu, 5}).groups;
         ASSERT_EQ(top.size(), 1u);
         EXPECT_EQ(top[0].name, L"Cursor");
         EXPECT_EQ(top[0].statistics.tickCount, 1);
@@ -916,10 +909,11 @@ TEST(SQLiteReader, AnswersProcessGroupQueriesWithEmptyBucketsAndNoRankingFromADa
     sqlite3_close(db);
 
     const sentinel::storage::SQLiteReader reader(database);
-    const auto [series, unsavedGroups, savedGroups] =
+    const auto [series, unsavedGroups, savedGroups, detailDeleted] =
         reader.readProcessGroupSeries({at(12), at(15), std::chrono::seconds(2)}, {L"cursor", L"WSL"});
     EXPECT_EQ(unsavedGroups, (std::vector<std::wstring>{L"Cursor", L"WSL"}));
     EXPECT_TRUE(savedGroups.empty());
+    EXPECT_TRUE(detailDeleted.empty());
     ASSERT_EQ(series.size(), 2u);
     for (const auto& [name, buckets] : series) {
         ASSERT_EQ(buckets.size(), 2u);
@@ -935,7 +929,7 @@ TEST(SQLiteReader, AnswersProcessGroupQueriesWithEmptyBucketsAndNoRankingFromADa
             EXPECT_FALSE(bucket.statistics.lowestCoverage);
         }
     }
-    EXPECT_TRUE(reader.readTopProcessGroups({at(12), at(15), sentinel::storage::ProcessGroupMetric::Cpu, 5}).empty());
+    EXPECT_TRUE(reader.readTopProcessGroups({at(12), at(15), sentinel::storage::ProcessGroupMetric::Cpu, 5}).groups.empty());
 }
 
 TEST(SQLiteReader, ReadsTicksLeftInTheLogByAnInterruptedOwnerWithoutChangingFiles) {
@@ -1110,10 +1104,11 @@ TEST(SQLiteStore, RetentionDeletesAnomaliesWithTheirTicksAndLeavesNoOrphans) {
     EXPECT_EQ(kept[0]["context"]["groups"].size(), 2u);
     EXPECT_EQ(countRows(database, "anomaly_process_context"), 1);
     EXPECT_EQ(countRows(database, "anomaly_process_groups"), 2);
+    EXPECT_EQ(countRows(database, "anomalies WHERE tick_id NOT IN (SELECT id FROM ticks)"), 0);
     expectNoOrphans(database);
 }
 
-TEST(SQLiteStore, SizeCapDeletesAnomaliesWithTheirTicksAndLeavesNoOrphans) {
+TEST(SQLiteStore, WhenAnomaliesAloneReachTheSizeCapTheOldestGoAfterAllButTheLatestTickAndLeaveNoOrphans) {
     TemporaryDirectory directory;
     const auto database = directory.path / "sentinel.db";
     sentinel::storage::SQLiteStore store(database, 128 * 1024);
@@ -1121,14 +1116,16 @@ TEST(SQLiteStore, SizeCapDeletesAnomaliesWithTheirTicksAndLeavesNoOrphans) {
         store.writeTick(at(second), system(second), selectedProcessGroups(second), {attributedEvent(second, second)});
     }
     const std::int64_t ticks = countRows(database, "ticks");
-    ASSERT_LT(ticks, 400);
-    // One anomaly was saved per tick, so as many are left, and they are the newest.
+    ASSERT_LT(ticks, 100);
+    // One anomaly was saved per tick. Those left are the newest, and outnumber the ticks.
     const nlohmann::json kept = allAnomalies(database);
-    ASSERT_EQ(kept.size(), static_cast<std::size_t>(ticks));
-    EXPECT_EQ(kept.front()["observed"], (400 - ticks + 1) * 1000);
+    const auto count = static_cast<std::int64_t>(kept.size());
+    ASSERT_LT(count, 400);
+    EXPECT_GT(count, ticks + 100);
+    EXPECT_EQ(kept.front()["observed"], (400 - count + 1) * 1000);
     EXPECT_EQ(kept.back()["observed"], 400'000);
-    EXPECT_EQ(countRows(database, "anomaly_process_context"), ticks);
-    EXPECT_EQ(countRows(database, "anomaly_process_groups"), ticks * 2);
+    EXPECT_EQ(countRows(database, "anomaly_process_context"), count);
+    EXPECT_EQ(countRows(database, "anomaly_process_groups"), count * 2);
     expectNoOrphans(database);
 }
 
@@ -1174,6 +1171,7 @@ TEST(SQLiteStore, ExistingDatabaseConvertsWithEveryAnomalyIdAndCapturedGroupUnch
     // Captured groups still go with their anomaly.
     store.pruneBefore(at(20));
     EXPECT_EQ(allAnomalies(database).size(), 1u);
+    EXPECT_EQ(countRows(database, "anomalies WHERE tick_id NOT IN (SELECT id FROM ticks)"), 0);
     expectNoOrphans(database);
 }
 
@@ -2268,9 +2266,11 @@ TEST(PackedHistoryDeletion, TheSizeCapHoldsForADatabaseMostlyOfBlocksAndDeletesT
     // It makes room a little at a time, not a whole packed past at once.
     EXPECT_GT(countRows(database, "tick_blocks"), 3);
 
-    // What is left is what retention would have left at the oldest tick kept.
+    // The ticks left are those retention would have left at the oldest one. Nothing else is gone.
+    EXPECT_EQ(allAnomalies(database), allAnomalies(reference));
+    EXPECT_EQ(allGaps(database), allGaps(reference));
     uncapped.pruneBefore(atMilliseconds(kept.front().at("utc")));
-    EXPECT_EQ(allHistory(database), allHistory(reference));
+    EXPECT_EQ(kept, allTicks(reference));
 }
 
 TEST(PackedHistoryDeletion, ASaveThatFindsADatabaseFullOfBlocksDeletesTheOldestTicksAndSucceeds) {
@@ -2935,6 +2935,13 @@ TEST(ArchiveManager, AddsTheSameRecordsFromUnpackedHalfPackedAndPackedHistory) {
     return std::get<nlohmann::json>(*answer);
 }
 
+/** `answer` without the fields that tell how history is kept, rather than what it says. */
+[[nodiscard]] nlohmann::json withoutDetailFields(nlohmann::json answer) {
+    answer.erase("detailDeleted");
+    answer.erase("beingSummarized");
+    return answer;
+}
+
 /** Averages may differ by rounding alone: ticks are added up in another grouping. Everything else is equal. */
 void expectSameAnswer(const nlohmann::json& actual, const nlohmann::json& expected) {
     const nlohmann::json values = actual.flatten();
@@ -3030,11 +3037,11 @@ void saveQueriedTicks(sentinel::storage::SQLiteStore& store, int first, int last
 void expectSameAnswersInEveryForm(const std::map<std::string, std::filesystem::path>& databases,
     const std::vector<std::pair<std::string, nlohmann::json>>& questions) {
     for (const auto& [method, params] : questions) {
-        const nlohmann::json expected = askHistory(databases.at("unpacked"), method, params);
+        const nlohmann::json expected = withoutDetailFields(askHistory(databases.at("unpacked"), method, params));
         ASSERT_FALSE(expected.contains("error")) << method << params;
         for (const auto& [state, database] : databases) {
             SCOPED_TRACE(state + " " + method + " " + params.dump());
-            expectSameAnswer(askHistory(database, method, params), expected);
+            expectSameAnswer(withoutDetailFields(askHistory(database, method, params)), expected);
         }
     }
 }
@@ -3584,6 +3591,391 @@ TEST(HistorySummaries, TheOwnerSavesOnePerFiveMinutesWhateverTheSecondItsTicksBe
     EXPECT_EQ(countRows(database, "history_summaries WHERE tick_count=300 AND stretch_utc_ms IN (1200000,1500000,1800000,2100000)"), 4);
 }
 
+namespace {
+
+/** When the oldest tick still saved was saved. */
+[[nodiscard]] std::int64_t findOldestTick(const std::filesystem::path& database) {
+    return sentinel::storage::SQLiteReader(database).readTicks(at(0), at(1'000'000), INT64_MIN, 0, 1).at(0).utcMilliseconds;
+}
+
+/** Have the size limit delete the oldest ticks of `database` until none before `second` is left. */
+void deleteForSpaceUntil(const std::filesystem::path& database, int second) {
+    // Larger than the smallest cap there can be, whatever little the ticks take.
+    executeSql(database, "CREATE TABLE IF NOT EXISTS ballast AS SELECT zeroblob(200000) data");
+    while (findOldestTick(database) < second * 1000) {
+        const std::int64_t oldest = findOldestTick(database);
+        { const sentinel::storage::SQLiteStore trimmed(database); }
+        sentinel::storage::SQLiteStore store(database, checkpointedSize(database) - 4096);
+        store.enforceCap();
+        ASSERT_FALSE(store.takeSummaryFailure());
+        ASSERT_GT(findOldestTick(database), oldest);
+    }
+}
+
+}  // namespace
+
+TEST(KeptHistory, LongRangesAnswerTheSameAfterTheSizeLimitDeletedTicksAndSayWhereDetailIsGone) {
+    TemporaryDirectory directory;
+    const auto databases = saveHistoryInEveryForm(directory.path);
+    const auto reference = directory.path / "reference.db";
+    std::filesystem::copy_file(databases.at("unpacked"), reference);
+    const auto questions = askOverLongRange(0, 25 * HOUR);
+    for (const auto& [state, database] : databases) {
+        SCOPED_TRACE(state);
+        // Through what is the first block or the first rows, and into the last one.
+        for (const int second : {1100, 1600}) {
+            deleteForSpaceUntil(database, second);
+            for (const auto& [method, params] : questions) {
+                SCOPED_TRACE(std::to_string(second) + " " + method + " " + params.dump());
+                const nlohmann::json answer = askHistory(database, method, params);
+                expectSameAnswer(withoutDetailFields(answer), withoutDetailFields(askHistory(reference, method, params)));
+                // Nothing was recorded before the stretch that second 1000 is in.
+                ASSERT_EQ(answer.value("detailDeleted", nlohmann::json::array()).size(), 1u);
+                EXPECT_EQ(answer["detailDeleted"][0].at("startUtcMs"), 900'000);
+                EXPECT_EQ(answer["detailDeleted"][0].at("endUtcMs"), (findOldestTick(database) - 1) / 300'000 * 300'000 + 300'000);
+                EXPECT_EQ(askHistory(reference, method, params).value("detailDeleted", nlohmann::json()), nlohmann::json::array());
+            }
+        }
+        EXPECT_EQ(countRows(database, "tick_process_groups WHERE tick_id NOT IN (SELECT id FROM ticks)"), 0);
+    }
+}
+
+TEST(KeptHistory, GapsAndAnomaliesOutliveTicksDeletedForSpaceAndRecordedSinceStays) {
+    for (const bool isPacked : {false, true}) {
+        SCOPED_TRACE(isPacked);
+        TemporaryDirectory directory;
+        const auto database = directory.path / "sentinel.db";
+        nlohmann::json saved;
+        {
+            sentinel::storage::SQLiteStore store(database);
+            store.recordOwnerStart(at(900));
+            saveVariedTicks(store, 1000, 1700);
+            store.writeTick(at(1750), system(1750), selectedProcessGroups(1750), {attributedEvent(1750, 1740)},
+                sentinel::storage::MonitoringGap{at(1699), at(1750), sentinel::storage::GapCause::Recovery});
+            saveVariedTicks(store, 1800, 2200);
+            if (isPacked) packEverything(store, database);
+            saved = allHistory(database);
+        }
+        deleteForSpaceUntil(database, 1800);
+        EXPECT_EQ(allAnomalies(database, 1'000'000), saved.at("anomalies"));
+        EXPECT_EQ(allGaps(database), saved.at("gaps"));
+
+        // Retention deletes them by their own age, and what was captured with them.
+        sentinel::storage::SQLiteStore store(database);
+        store.pruneBefore(at(1740));
+        EXPECT_EQ(sentinel::storage::SQLiteReader(database).gapsRecordedSince(), at(1740));
+        const nlohmann::json left = allAnomalies(database, 1'000'000);
+        ASSERT_FALSE(left.empty());
+        for (const auto& anomaly : left) EXPECT_GE(anomaly.at("observed"), 1'740'000);
+        store.pruneBefore(at(10'000));
+        for (const char* table : {"ticks", "tick_blocks", "history_summaries", "monitoring_gaps", "anomalies",
+                "anomaly_process_context", "anomaly_process_groups", "tick_process_groups", "packed_anomaly_ticks"}) {
+            EXPECT_EQ(countRows(database, table), 0) << table;
+        }
+        EXPECT_EQ(sentinel::storage::SQLiteReader(database).gapsRecordedSince(), at(10'000));
+    }
+}
+
+namespace {
+
+/** A database in `directory` as a version without history summaries left it, 300 ticks to a block. */
+[[nodiscard]] std::filesystem::path savePackedWithoutSummaries(const std::filesystem::path& directory, int last = 2500) {
+    const auto database = directory / "sentinel.db";
+    {
+        sentinel::storage::SQLiteStore store(database);
+        saveVariedTicks(store, 1000, last);
+        packEverything(store, database);
+    }
+    executeSql(database, "DROP TABLE history_summaries");
+    return database;
+}
+
+/** What `beingSummarized` of a day-long `systemSeries` says of `database`. */
+[[nodiscard]] nlohmann::json beingSummarized(const std::filesystem::path& database) {
+    return askHistory(database, "systemSeries", {{"from", 0}, {"to", 25 * HOUR}, {"bucket", 300'000}})
+        .value("beingSummarized", nlohmann::json());
+}
+
+/** The ticks that the summaries of `database` hold. */
+[[nodiscard]] std::int64_t countSummarizedTicks(const std::filesystem::path& database) {
+    return readInteger(database, "SELECT coalesce(sum(tick_count),0) FROM history_summaries");
+}
+
+}  // namespace
+
+TEST(KeptHistory, HistoryOfAnOlderVersionIsSummarizedALittleAtATimeAndTheNextOwnerGoesOn) {
+    TemporaryDirectory directory;
+    const auto database = savePackedWithoutSummaries(directory.path);
+    const nlohmann::json ticks = allTicks(database);
+    const auto questions = askOverLongRange(0, 25 * HOUR);
+    std::vector<nlohmann::json> expected;
+    for (const auto& [method, params] : questions) expected.push_back(withoutDetailFields(askHistory(database, method, params)));
+    EXPECT_EQ(beingSummarized(database), nlohmann::json::parse(R"([{"startUtcMs": 900000, "endUtcMs": 2400000}])"));
+    {
+        sentinel::storage::SQLiteStore store(database);
+        sentinel::storage::HistoryPacker packer(store);
+        // Cut short at ever later points, as by sampling passes; whatever a step did not finish is undone.
+        const auto countTicksOf = [&](const char* filter) {
+            return readInteger(database, std::string("SELECT sum(tick_count) FROM tick_blocks WHERE ") + filter);
+        };
+        int interruptions = 0;
+        for (int checks = 1; countTicksOf("id<=2") != countSummarizedTicks(database); ++checks) {
+            ASSERT_LT(checks, 100);
+            const std::int64_t before = countSummarizedTicks(database);
+            EXPECT_TRUE(packer.step(at(1'000'000), stopAfter(checks)));
+            if (countSummarizedTicks(database) == before) ++interruptions;
+            EXPECT_EQ(countSummarizedTicks(database), countTicksOf("id IN (SELECT block_id FROM history_summaries)"));
+        }
+        EXPECT_GT(interruptions, 0);
+    }
+    EXPECT_EQ(beingSummarized(database), nlohmann::json::parse(R"([{"startUtcMs": 1500000, "endUtcMs": 2400000}])"));
+    sentinel::storage::SQLiteStore store(database);
+    sentinel::storage::HistoryPacker packer(store);
+    stepUntilDone(packer, at(1'000'000));
+    EXPECT_FALSE(store.takeSummaryFailure());
+    EXPECT_EQ(countSummarizedTicks(database), static_cast<std::int64_t>(ticks.size()));
+    EXPECT_EQ(beingSummarized(database), nlohmann::json::array());
+    EXPECT_EQ(allTicks(database), ticks);
+    // Only the summaries can answer now.
+    damageEveryBlock(database);
+    for (std::size_t index = 0; index < questions.size(); ++index) {
+        const auto& [method, params] = questions[index];
+        SCOPED_TRACE(method + " " + params.dump());
+        expectSameAnswer(withoutDetailFields(askHistory(database, method, params)), expected[index]);
+    }
+}
+
+TEST(KeptHistory, SummarizingOrDeletingForSpaceInterruptedAtAnyPointNeitherLosesNorDoublesATick) {
+    TemporaryDirectory directory;
+    for (const bool isDeleting : {false, true}) {
+        SCOPED_TRACE(isDeleting);
+        const auto folder = directory.path / (isDeleting ? "deleting" : "summarizing");
+        const auto database = savePackedWithoutSummaries(folder, 1290);
+        if (isDeleting) {
+            // The rows of the next ticks are in the stretch that the block's last ones are in.
+            sentinel::storage::SQLiteStore store(database);
+            sentinel::storage::HistoryPacker packer(store);
+            stepUntilDone(packer, at(1'000'000));
+            saveVariedTicks(store, 1290, 1295);
+        }
+        { const sentinel::storage::SQLiteStore trimmed(database); }
+        const nlohmann::json day{{"from", 0}, {"to", 25 * HOUR}};
+        std::vector<std::pair<std::string, nlohmann::json>> questions{{"systemSeries", day}, {"topProcessGroups", day}};
+        questions[0].second["bucket"] = HOUR;
+        questions[1].second.update({{"metric", "CpuTime"}, {"limit", 100}});
+        std::vector<nlohmann::json> expected;
+        for (const auto& [method, params] : questions) expected.push_back(withoutDetailFields(askHistory(database, method, params)));
+        const std::string original = contents(database);
+        const auto doWork = [&](sentinel::storage::SQLiteStore& store) {
+            sentinel::storage::HistoryPacker packer(store);
+            if (isDeleting) ASSERT_TRUE(store.makeRoom());
+            else static_cast<void>(packer.step(at(1'000'000)));
+        };
+        std::string log;
+        {
+            sentinel::storage::SQLiteStore store(database);
+            doWork(store);
+            ASSERT_EQ(contents(database), original);
+            log = contents(folder / "sentinel.db-wal");
+        }
+        std::set<std::string> states;
+        forEachInterruptedLog(log, [&](const std::string& written) {
+            const auto interrupted = directory.path / "interrupted";
+            std::filesystem::remove_all(interrupted);
+            std::filesystem::create_directories(interrupted);
+            const auto left = interrupted / "sentinel.db";
+            std::ofstream(left, std::ios::binary) << original;
+            std::ofstream(interrupted / "sentinel.db-wal", std::ios::binary) << written;
+            const auto expectAnswers = [&] {
+                for (std::size_t index = 0; index < questions.size(); ++index) {
+                    const auto& [method, params] = questions[index];
+                    SCOPED_TRACE(method + " " + params.dump());
+                    expectSameAnswer(withoutDetailFields(askHistory(left, method, params)), expected[index]);
+                }
+            };
+            expectAnswers();
+            states.insert(beingSummarized(left).dump() + std::to_string(allTicks(left).size()));
+            sentinel::storage::SQLiteStore restarted(left);
+            doWork(restarted);
+            expectAnswers();
+        });
+        EXPECT_EQ(states.size(), 2u);
+    }
+}
+
+TEST(KeptHistory, TheSizeLimitHoldsAndDeletesTicksBeforeSummariesAndTheOldestSummariesFirst) {
+    constexpr std::uintmax_t capBytes = 256 * 1024;
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database, capBytes);
+    store.recordOwnerStart(at(0));
+    const auto detailDeleted = [&] {
+        return askHistory(database, "systemSeries", {{"from", 0}, {"to", 1000 * HOUR}, {"bucket", 1000 * HOUR}}).at("detailDeleted");
+    };
+    bool hasDeletedSummaries = false;
+    // One tick in every 5 minutes, whose summary takes more space than the tick did.
+    for (int tick = 0; tick < 1000; ++tick) {
+        const int second = tick * 300 + 7;
+        saveNoisyTicks(store, second, second + 1);
+        ASSERT_LE(checkpointedSize(database), capBytes) << tick;
+        if (hasDeletedSummaries || readInteger(database, "SELECT coalesce(min(stretch_utc_ms),0) FROM history_summaries") == 0) continue;
+        EXPECT_EQ(countRows(database, "ticks"), 1);
+        hasDeletedSummaries = true;
+    }
+    ASSERT_TRUE(hasDeletedSummaries);
+    ASSERT_EQ(detailDeleted().size(), 1u) << "Not the oldest went first";
+    // Every stretch from the oldest summary kept to the latest tick still has its answer.
+    EXPECT_EQ(detailDeleted()[0].at("endUtcMs"), findOldestTick(database) - 7'000);
+    const sentinel::storage::SQLiteReader reader(database);
+    EXPECT_EQ(reader.gapsRecordedSince(), at(0));
+    EXPECT_EQ(reader.readTicks(at(0), at(1'000'000), INT64_MIN, 0, 1000).back().utcMilliseconds, (999 * 300 + 7) * 1000LL);
+}
+
+TEST(KeptHistory, TicksThatCannotBeSummarizedStayUntilASaveNeedsTheirRoom) {
+    constexpr std::uintmax_t capBytes = 256 * 1024;
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    {
+        sentinel::storage::SQLiteStore store(database);
+        saveNoisyTicks(store, 1000, 2500);
+        packEverything(store, database);
+        saveNoisyTicks(store, 2500, 2600);
+    }
+    { const sentinel::storage::SQLiteStore trimmed(database); }
+    ASSERT_GT(checkpointedSize(database), capBytes);
+    executeSql(database, "CREATE TRIGGER failure BEFORE INSERT ON history_summaries BEGIN SELECT RAISE(ABORT,'no summary'); END;"
+        "CREATE TRIGGER failure2 BEFORE UPDATE ON history_summaries BEGIN SELECT RAISE(ABORT,'no summary'); END");
+    const nlohmann::json saved = allHistory(database);
+    sentinel::storage::SQLiteStore store(database, capBytes);
+    store.enforceCap();
+    ASSERT_TRUE(store.takeSummaryFailure());
+    EXPECT_EQ(allHistory(database), saved);
+    for (int second = 2600; allTicks(database).front() == saved.at("ticks").front(); ++second) {
+        ASSERT_LT(second, 3600);
+        saveNoisyTicks(store, second, second + 1);
+        EXPECT_EQ(store.readTicks(at(second), at(second + 1)).size(), 1u);
+    }
+    EXPECT_TRUE(store.takeSummaryFailure());
+
+    executeSql(database, "DROP TRIGGER failure; DROP TRIGGER failure2");
+    store.enforceCap();
+    EXPECT_FALSE(store.takeSummaryFailure());
+    EXPECT_LE(checkpointedSize(database), capBytes);
+}
+
+TEST(KeptHistory, ABlockThatCannotBeSummarizedIsPassedOverAndTriedAgainAfterAnHour) {
+    TemporaryDirectory directory;
+    const auto database = savePackedWithoutSummaries(directory.path);
+    sentinel::storage::SQLiteStore store(database);
+    sentinel::storage::HistoryPacker packer(store);
+    ASSERT_TRUE(packer.step(at(1'000'000)));
+    executeSql(database, "CREATE TRIGGER failure BEFORE INSERT ON history_summaries WHEN NEW.stretch_utc_ms=1500000 "
+        "BEGIN SELECT RAISE(ABORT,'no summary'); END");
+    stepUntilDone(packer, at(1'000'000));
+    const auto failure = store.takeSummaryFailure();
+    ASSERT_TRUE(failure);
+    EXPECT_NE(failure->error.find("no summary"), std::string::npos) << failure->error;
+    const auto waiting = beingSummarized(database);
+    ASSERT_EQ(waiting.size(), 1u);
+    EXPECT_LE(waiting[0].at("endUtcMs").get<std::int64_t>() - waiting[0].at("startUtcMs").get<std::int64_t>(), 600'000);
+
+    executeSql(database, "DROP TRIGGER failure");
+    EXPECT_FALSE(packer.step(at(1'000'000) + 59min));
+    EXPECT_EQ(beingSummarized(database), waiting);
+    stepUntilDone(packer, at(1'000'000) + 1h);
+    EXPECT_EQ(beingSummarized(database), nlohmann::json::array());
+    EXPECT_FALSE(store.takeSummaryFailure());
+}
+
+TEST(KeptHistory, UnpackedHistoryOfAnOlderVersionIsSaidToWaitForItsSummariesAlsoWhenAQueryTimesOut) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    saveVariedTicks(store, 1000, 1400);
+    saveVariedTicks(store, 2000, 2010);
+    saveVariedTicks(store, 20'000, 20'010);
+    EXPECT_EQ(beingSummarized(database),
+        nlohmann::json::parse(R"([{"startUtcMs": 900000, "endUtcMs": 1500000}, {"startUtcMs": 1800000, "endUtcMs": 2100000}])"));
+    // Ticks answer up to a day, which none of this delays.
+    EXPECT_EQ(askHistory(database, "systemSeries", {{"from", 0}, {"to", 24 * HOUR}, {"bucket", HOUR}}).at("beingSummarized"), nlohmann::json::array());
+
+    const auto askUntilLate = [&](int readings) {
+        auto clock = std::make_shared<int>(0);
+        const sentinel::monitoring::HistoryQueries history(database, [] { return sentinel::monitoring::MonitoringState::Operating; }, 1s,
+            {.steadyNow = [clock, readings] { return std::chrono::steady_clock::time_point{std::chrono::seconds(++*clock > readings ? 100 : 0)}; },
+             .timeLimit = 1s});
+        const auto answer = history.answer("systemSeries", {{"from", 0}, {"to", 25 * HOUR}, {"bucket", HOUR}});
+        const auto* error = std::get_if<sentinel::monitoring::ProtocolError>(&*answer);
+        return error == nullptr ? std::string() : error->message;
+    };
+    std::set<std::string> messages;
+    for (int readings = 1;; ++readings) {
+        const std::string message = askUntilLate(readings);
+        if (message.empty()) break;
+        ASSERT_LT(readings, 10'000);
+        messages.insert(message);
+    }
+    EXPECT_TRUE(messages.contains("The history query exceeded its time limit; older history in its range is still being "
+        "summarized, and it will be faster after that"));
+
+    sentinel::storage::HistoryPacker packer(store);
+    stepUntilDone(packer, at(20'010));
+    EXPECT_EQ(beingSummarized(database), nlohmann::json::array());
+}
+
+TEST(KeptHistory, ALoweredSizeLimitIsReachedALittleAtATimeAndGivesWayToSampling) {
+    constexpr std::uintmax_t capBytes = 512 * 1024;
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    {
+        sentinel::storage::SQLiteStore store(database);
+        saveNoisyTicks(store, 1000, 6000);
+    }
+    sentinel::storage::SQLiteStore store(database, capBytes);
+    const std::int64_t saved = countRows(database, "ticks");
+    sentinel::storage::RetentionManager retention(store, std::chrono::days(30));
+    retention.apply(at(6000));
+    EXPECT_EQ(countRows(database, "ticks"), saved - 256);
+    saveNoisyTicks(store, 6000, 6001);
+    EXPECT_EQ(countRows(database, "ticks"), saved + 1 - 2 * 256);
+    sentinel::storage::HistoryPacker packer(store);
+    EXPECT_TRUE(packer.step(at(6001), stopAfter(1)));
+    EXPECT_EQ(countRows(database, "ticks"), saved + 1 - 2 * 256);
+    const std::uintmax_t size = checkpointedSize(database);
+    ASSERT_GT(size, capBytes);
+    while (store.isOverCap()) ASSERT_TRUE(packer.step(at(6001), stopAfter(200)) || !store.isOverCap());
+    EXPECT_LE(checkpointedSize(database), capBytes);
+    EXPECT_EQ(askHistory(database, "topProcessGroups", {{"from", 0}, {"to", 25 * HOUR}, {"metric", "Cpu"}, {"limit", 1}})
+        .at("groups")[0].at("tickCount"), 5001);
+}
+
+TEST(KeptHistory, AnOwnerThatStartsAfterItsOlderTicksWereDeletedRecordsTheGapSinceTheLatest) {
+    using sentinel::storage::GapCause;
+    for (const bool isPacked : {false, true}) {
+        SCOPED_TRACE(isPacked);
+        TemporaryDirectory directory;
+        const auto database = directory.path / "sentinel.db";
+        {
+            sentinel::storage::SQLiteStore store(database);
+            store.recordOwnerStart(at(900));
+            saveVariedTicks(store, 1000, 1700);
+            if (isPacked) packEverything(store, database);
+            while (store.makeRoom()) {}
+            // That goes on to delete the summaries, too.
+            EXPECT_EQ(countRows(database, "history_summaries WHERE block_id IS NULL"), 0);
+        }
+        const nlohmann::json ticks = allTicks(database);
+        ASSERT_EQ(ticks.size(), 1u);
+        sentinel::storage::SQLiteStore store(database);
+        store.recordOwnerStart(at(5000));
+        const auto gaps = sentinel::storage::SQLiteReader(database).readGaps({at(0), at(10'000), std::nullopt, 10});
+        ASSERT_EQ(gaps.size(), 1u);
+        EXPECT_EQ(gaps[0].gap.start, atMilliseconds(ticks[0].at("utc")));
+        EXPECT_EQ(gaps[0].gap.end, at(5000));
+        EXPECT_EQ(gaps[0].gap.cause, GapCause::OwnerInterrupted);
+    }
+}
+
 TEST(ArchiveManager, WritesFilteredJsonlAndDeduplicatesRepeatedAdds) {
     TemporaryDirectory directory;
     sentinel::storage::SQLiteStore store(directory.path / "sentinel.db");
@@ -3616,6 +4008,48 @@ TEST(ArchiveManager, WritesFilteredJsonlAndDeduplicatesRepeatedAdds) {
     const auto manifest = nlohmann::json::parse(std::ifstream(project / "manifest.json"));
     EXPECT_EQ(manifest["contains"], nlohmann::json::array({"cpu_anomaly"}));
     EXPECT_EQ(manifest["files"]["samples"], "samples.jsonl");
+}
+
+TEST(ArchiveManager, AddsAnomaliesWhoseTicksWereDeletedForSpaceOnceAndTheTicksThatAreLeft) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    saveVariedTicks(store, 1000, 1400);
+    sentinel::storage::ArchiveManager archive(directory.path / "archive");
+    const sentinel::storage::ArchiveSelection selection{.from = at(1040), .to = at(1390), .includeSamples = true};
+    const auto add = [&](const std::string& project) {
+        archive.createProject(project, project);
+        for (int repetition = 0; repetition < 2; ++repetition) {
+            archive.addToProject(project, selection, sentinel::storage::SQLiteReader(database));
+        }
+        return directory.path / "archive" / project;
+    };
+    const auto before = add("before");
+    ASSERT_TRUE(store.makeRoom());
+    ASSERT_GT(findOldestTick(database), 1'100'000);
+    const auto after = add("after");
+
+    // Without its tick an anomaly has no system sample, but still has what it captured itself.
+    std::map<std::string, nlohmann::json> expected;
+    for (const nlohmann::json& anomaly : lines(before / "anomalies.jsonl")) expected[anomaly.at("record_id")] = anomaly;
+    ASSERT_GE(expected.size(), 12u);
+    const auto anomalies = lines(after / "anomalies.jsonl");
+    EXPECT_EQ(anomalies.size(), expected.size());
+    int withoutSystem = 0;
+    for (nlohmann::json anomaly : anomalies) {
+        nlohmann::json& original = expected.at(anomaly.at("record_id"));
+        if (anomaly.at("system").is_null() && !original.at("system").is_null()) {
+            ++withoutSystem;
+            anomaly["system"] = original.at("system");
+        }
+        EXPECT_EQ(anomaly, original);
+    }
+    EXPECT_GT(withoutSystem, 0);
+    const auto samples = lines(after / "samples.jsonl");
+    const auto samplesBefore = lines(before / "samples.jsonl");
+    ASSERT_FALSE(samples.empty());
+    ASSERT_LT(samples.size(), samplesBefore.size());
+    EXPECT_TRUE(std::equal(samples.rbegin(), samples.rend(), samplesBefore.rbegin()));
 }
 
 TEST(ArchiveManager, ExportsStoredAnomalyContextRatherThanTickContext) {

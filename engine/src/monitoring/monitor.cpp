@@ -495,6 +495,7 @@ struct Monitor::Impl {
             const bool hasMore = engine->packHistory(inputs.utcNow(), [this, deadline] {
                 return stopRequest.stop_requested() || inputs.steadyNow() >= deadline || hasPowerNotificationSinceApplied();
             });
+            reportSummaryFailure();
             packingFailureCount = 0;
             rest = hasMore ? SteadyClock::duration(PACKING_INTERVAL) : PACKING_IDLE_INTERVAL;
         } catch (const storage::SQLiteError& error) {

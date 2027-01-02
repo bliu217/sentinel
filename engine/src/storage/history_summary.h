@@ -46,6 +46,9 @@ struct HistorySummary {
 /** Summarize the ticks of `block`, one summary per stretch that has any, in order of time. */
 [[nodiscard]] std::vector<HistorySummary> summarizeHistory(const TickBlock& block);
 
+/** Add the statistics of other ticks of the same stretch to `summary`. */
+void addToSummary(HistorySummary& summary, const HistorySummary& other);
+
 /** A summary as it is saved. */
 struct EncodedSummary {
     std::int64_t stretchUtcMilliseconds{};
