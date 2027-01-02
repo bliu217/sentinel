@@ -3703,6 +3703,40 @@ namespace {
 
 }  // namespace
 
+TEST(KeptHistory, TimeNeverRecordedIsNotMarkedAsDeletedDetailAndADamagedSummaryIsNotReadAsNone) {
+    TemporaryDirectory directory;
+    const auto database = directory.path / "sentinel.db";
+    sentinel::storage::SQLiteStore store(database);
+    saveVariedTicks(store, 1000, 1010);
+    saveVariedTicks(store, 2000, 2010);
+    saveVariedTicks(store, 3000, 3300);
+    ASSERT_TRUE(store.makeRoom());
+    const nlohmann::json expected = nlohmann::json::parse(R"([{"startUtcMs": 900000, "endUtcMs": 1200000},
+        {"startUtcMs": 1800000, "endUtcMs": 2100000}, {"startUtcMs": 3000000, "endUtcMs": 3300000}])");
+    const nlohmann::json series{{"bucket", 300'000}, {"groups", {"Cursor"}}};
+    const nlohmann::json ranking{{"metric", "Cpu"}, {"limit", 5}};
+    const auto ask = [&](const char* method, nlohmann::json params, std::int64_t from, std::int64_t to) {
+        params.update({{"from", from}, {"to", to}});
+        return askHistory(database, method, params);
+    };
+    for (const auto& [method, params] : {std::pair{"processGroupSeries", series}, std::pair{"topProcessGroups", ranking},
+            std::pair{"systemSeries", nlohmann::json{{"bucket", 300'000}}}}) {
+        SCOPED_TRACE(method);
+        EXPECT_EQ(ask(method, params, 0, 9'000'000).at("detailDeleted"), expected);
+        // Cut off at the ends of the range.
+        EXPECT_EQ(ask(method, params, 1'000'000, 1'850'000).at("detailDeleted"),
+            nlohmann::json::parse(R"([{"startUtcMs": 1000000, "endUtcMs": 1200000}, {"startUtcMs": 1800000, "endUtcMs": 1850000}])"));
+        EXPECT_EQ(ask(method, params, 1'200'000, 1'800'000).at("detailDeleted"), nlohmann::json::array());
+    }
+    // Ten ticks a stretch before the last, and some of the last.
+    EXPECT_EQ(ask("systemSeries", {{"bucket", 3'000'000}}, 0, 3'000'000).at("buckets")[0].at("tickCount"), 20);
+    EXPECT_EQ(ask("systemSeries", {{"bucket", 300'000}}, 3'000'000, 3'300'000).at("buckets")[0].at("tickCount"), 300);
+
+    executeSql(database, "UPDATE history_summaries SET data=x'' WHERE stretch_utc_ms=900000");
+    EXPECT_EQ(ask("topProcessGroups", ranking, 0, 9'000'000).at("reason"), "Unreadable");
+    EXPECT_FALSE(ask("topProcessGroups", ranking, 1'200'000, 9'000'000).contains("error"));
+}
+
 TEST(KeptHistory, HistoryOfAnOlderVersionIsSummarizedALittleAtATimeAndTheNextOwnerGoesOn) {
     TemporaryDirectory directory;
     const auto database = savePackedWithoutSummaries(directory.path);
