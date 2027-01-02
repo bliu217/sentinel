@@ -180,8 +180,8 @@ While the owner runs, it packs ticks older than an hour into losslessly compress
 is lost: history queries, the MCP tools and `archive add` give the same answers from packed ticks, and anomalies keep the
 process groups captured with them. [ADR 0009](docs/adr/0009-lossless-compression-of-older-history.md) gives the reasons.
 
-- **How much fits:** a packed tick takes about 130 bytes instead of about 1.4 KB, so 30 days of continuous recording
-  take roughly 350 MB. The default 2 GiB cap leaves ample room for them; unpacked, it held about 17 days.
+- **How much fits:** a packed tick takes about 130 bytes instead of about 1.4 KB, and its share of a
+  [history summary](#history-summaries) about 20 more, so 30 days of continuous recording take roughly 400 MB. The default 2 GiB cap leaves ample room for them; unpacked, it held about 17 days.
 - **History from before the upgrade** is packed too, oldest first, at about one block a second. For 30 days that comes to about
   two and a half hours, calculated from the number of blocks and the rate observed over the first half, not measured to the
   end, so rare worst cases over the full conversion were not observed at real pace. An owner that stops partway goes on at
