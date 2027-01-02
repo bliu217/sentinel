@@ -6,6 +6,8 @@
 #include "sentinel/storage/sqlite_store.h"
 #include "sentinel/telemetry/process_aggregator.h"
 #include "sentinel/text_encoding.h"
+#include "storage/history_summary.h"
+#include "storage/packed_data.h"
 #include "storage/tick_block.h"
 
 #include <nlohmann/json.hpp>
@@ -3375,6 +3377,26 @@ TEST(HistorySummaries, DeletingTicksLeavesSummariesOfExactlyThoseKept) {
         damageEveryBlock(database);
         EXPECT_FALSE(askHistory(database, questions.front().first, questions.front().second).contains("error"));
     }
+}
+
+TEST(HistorySummaries, ASummaryWithDataAfterItsLastColumnIsRefused) {
+    namespace storage = sentinel::storage;
+    const storage::HistorySummary summary{.stretchUtcMilliseconds = 1'200'000, .system = {.tickCount = 3}};
+    /** `summary` as saved, with `extra` after its data and a checksum that matches. */
+    const auto encodeWith = [&summary](const std::vector<std::byte>& extra) {
+        storage::EncodedSummary encoded = storage::encodeSummary(summary);
+        std::vector<std::byte> bytes = storage::decompress(encoded.data);
+        bytes.insert(bytes.end(), extra.begin(), extra.end());
+        encoded.data = storage::compress(bytes);
+        storage::Checksum checksum;
+        for (const std::int64_t value : {encoded.stretchUtcMilliseconds, encoded.tickCount, encoded.formatVersion,
+                storage::checksumOf(std::span<const std::byte>(encoded.data))}) checksum.add(value);
+        encoded.checksum = checksum.value();
+        return encoded;
+    };
+    EXPECT_EQ(storage::decodeSummary(encodeWith({}), storage::SummaryExtent::ProcessGroups).system.tickCount, 3);
+    EXPECT_THROW(static_cast<void>(storage::decodeSummary(encodeWith({std::byte{0}}), storage::SummaryExtent::ProcessGroups)),
+        storage::SQLiteError);
 }
 
 TEST(HistorySummaries, TicksAnswerForTheRestOfABlockThatCannotBeSummarized) {

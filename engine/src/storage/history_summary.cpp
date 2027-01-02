@@ -237,7 +237,10 @@ HistorySummary decodeSummary(const EncodedSummary& encoded, SummaryExtent extent
         std::vector<GroupReferences> indexes;
         References references;
         transferSummary(reader, summary, indexes, references, extent);
-        if (extent == SummaryExtent::ProcessGroups) resolveReferences(summary, indexes, references);
+        if (extent == SummaryExtent::ProcessGroups) {
+            if (!reader.isAtEnd()) throw std::runtime_error("data after the last column");
+            resolveReferences(summary, indexes, references);
+        }
         return summary;
     } catch (const std::bad_alloc&) {
         throw SQLiteError(SQLITE_NOMEM, "Not enough memory to read a history summary");
