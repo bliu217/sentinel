@@ -487,8 +487,8 @@ public:
         std::int64_t afterId = 0,
         std::int64_t limit = 256) const;
     /**
-     * The last failure to keep history summaries up to date while ticks were deleted, by retention, for the size
-     * cap or to make room for a save, or nothing when there was none since the last call.
+     * The last failure to keep history summaries up to date, while ticks were deleted by retention, for the size
+     * cap or to make room for a save, or as given to `leaveUnsummarized`, or nothing when there was none since the last call.
      */
     [[nodiscard]] std::optional<MaintenanceFailure> takeSummaryFailure() { return std::exchange(summaryFailure_, std::nullopt); }
     [[nodiscard]] const std::string& storeId() const noexcept { return storeId_; }

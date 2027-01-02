@@ -51,7 +51,7 @@ System and process samples include a UTC timestamp for persistence while keeping
 
 ## Persistence
 
-The monitor writes each available system sample, the selected process groups, and every anomaly event with its captured process-group context to SQLite in one transaction per tick. Selection keeps the top 10 by CPU, the top 10 by working set, and any tracked process groups, with duplicates stored once. New ticks do not store per-PID process rows. Events keep both the original episode timestamp and the later observation timestamp. The owner's database uses write-ahead logging with normal synchronisation: readers never block its saves, and a power loss can lose roughly the last second of telemetry but cannot corrupt history. Anomalies are stored apart from their tick's row, so removing only that row keeps them until retention expires them; retention and the size cap delete ticks together with their anomalies. Existing databases convert on the owner's next start. Stored event types and states have fixed integer values. The database records its format version, and Sentinel refuses to open one written in a newer format than it understands.
+The monitor writes each available system sample, the selected process groups, and every anomaly event with its captured process-group context to SQLite in one transaction per tick. Selection keeps the top 10 by CPU, the top 10 by working set, and any tracked process groups, with duplicates stored once. New ticks do not store per-PID process rows. Events keep both the original episode timestamp and the later observation timestamp. The owner's database uses write-ahead logging with normal synchronisation: readers never block its saves, and a power loss can lose roughly the last second of telemetry but cannot corrupt history. Anomalies are stored apart from their tick's row, so removing only that row keeps them until retention expires them: after 30 days an anomaly goes with its tick, while the size cap takes the tick alone. Existing databases convert on the owner's next start. Stored event types and states have fixed integer values. The database records its format version, and Sentinel refuses to open one written in a newer format than it understands.
 
 The database also records **monitoring gaps**: intervals in which the owner saved no ticks, with their cause, so missing ticks are explained rather than silent:
 
@@ -172,7 +172,29 @@ build-release\sentinel.exe archive create cursor-investigation --name "Cursor la
 build-release\sentinel.exe archive add cursor-investigation --from 2026-09-24T18:00:00Z --to 2026-09-24T19:00:00Z --app cursor.exe --events cpu,memory,collection-lag --include-samples
 ```
 
-Sentinel stores runtime data under `%LOCALAPPDATA%\Sentinel\`, using Windows known folders rather than an environment variable lookup. `sentinel.db` holds system samples, selected process groups, and anomaly events, with [older ticks packed](#older-history), `settings.json` holds the saved [settings](#settings), and `diagnostics.log` holds monitoring diagnostics. Existing per-PID rows from older versions remain readable. Records older than 30 days are removed at startup and then hourly while the owner runs; a 2 GiB default database cap may remove older records sooner. Monitoring gaps go with the ticks around them: a gap that ended before the oldest kept record is removed, one spanning it keeps only its later part, and `recordedSince` advances to that point. The cap covers `sentinel.db` itself; its write-ahead log, `sentinel.db-wal`, is kept to about 4 MiB beyond it. A retention failure while operating is reported as a diagnostic and retried an hour later without interrupting monitoring. The database size limit can be changed in the [settings](#settings), or with `--max-db-size-mib` for one monitoring run. Persistence failures pause collection and trigger up to three engine recovery attempts after 1, 2, and 4 seconds. The budget replenishes after 60 seconds of successful persistence. Exhaustion leaves the owner reachable in `Failed` until it is stopped, with `sentinel stop`, or Ctrl+C for a foreground owner, and started again.
+Sentinel stores runtime data under `%LOCALAPPDATA%\Sentinel\`, using Windows known folders rather than an environment variable lookup. `sentinel.db` holds system samples, selected process groups, and anomaly events, with [older ticks packed](#older-history), `settings.json` holds the saved [settings](#settings), and `diagnostics.log` holds monitoring diagnostics. Existing per-PID rows from older versions remain readable. Records older than 30 days are removed at startup and then hourly while the owner runs. A gap that ended before that time is removed, one spanning it keeps only its later part, and `recordedSince` advances to it. A 2 GiB default database cap may remove single ticks sooner, but [not what is kept for 30 days](#what-is-kept-for-30-days). The cap covers `sentinel.db` itself; its write-ahead log, `sentinel.db-wal`, is kept to about 4 MiB beyond it. A retention failure while operating is reported as a diagnostic and retried an hour later without interrupting monitoring. The database size limit can be changed in the [settings](#settings), or with `--max-db-size-mib` for one monitoring run. Persistence failures pause collection and trigger up to three engine recovery attempts after 1, 2, and 4 seconds. The budget replenishes after 60 seconds of successful persistence. Exhaustion leaves the owner reachable in `Failed` until it is stopped, with `sentinel stop`, or Ctrl+C for a foreground owner, and started again.
+
+### What is kept for 30 days
+
+| Kept for 30 days | Deleted sooner when `sentinel.db` reaches its size limit |
+| --- | --- |
+| Monitoring gaps, and since when they are recorded | Never |
+| Anomalies, with the process groups captured with them | Only when nothing else is left to delete but the latest tick |
+| [History summaries](#history-summaries): statistics of each 5 minutes | Once only the latest tick is left, oldest first |
+| Ticks: the system and the process groups, once per sampling pass | First, oldest first. The latest one always stays |
+
+Everything kept counts towards the limit, and the limit holds. Before ticks are deleted to save space, they are
+summarized, so a week or a month still has its CPU, memory, rankings and anomalies, and only its detail is gone:
+
+- **Ranges longer and shorter than 24 hours** both use the summaries of deleted ticks, for buckets that hold whole
+  5-minute stretches. `detailDeleted` in the answer [says where](#how-history-is-kept).
+- **An episode** whose ticks are gone keeps its start, end and captured process groups, and has no `peak`. When only some of
+  its ticks are gone, `peak` is that of the others.
+- **`archive add`** still copies such an anomaly, with `system` null, as that was its tick's. It copies no sample of a deleted tick.
+- **Lowering the limit** does not hold up monitoring: the owner deletes a little after each save and between sampling
+  passes, and the file stays larger until it is done.
+- **Ticks that cannot be summarized** because of a failure are not deleted, and the file stays a little over the limit, unless a save
+  finds the database full. Saving comes first. A `summarizing` failure is then reported, the same one at most once a day.
 
 ### Older history
 
@@ -203,18 +225,25 @@ process groups captured with them. [ADR 0009](docs/adr/0009-lossless-compression
 #### History summaries
 
 With each block, the owner saves the statistics of its ticks, a history summary of the system and of every process
-group in each 5 minutes: counts, sums, minimums, maximums and lowest member coverage. `systemSeries`,
+group in each 5 minutes: counts, sums, minimums, maximums and lowest member coverage. It outlives the ticks when these are
+deleted to save space. `systemSeries`,
 `processGroupSeries` and `topProcessGroups` use summaries for ranges longer than 24 hours, so 7 and 30 days stay well
 within the 2-second time limit. The answers are the same as from the ticks, except that averages and sums can differ by
 rounding.
 
 - **Ticks are still read** where a summary does not fit: the ends of a range, the most recent hour, ticks that could not be
-  packed, and history packed by a version without summaries.
+  packed, and history that is not summarized yet.
+- **History packed by a version without summaries** is summarized by the owner by itself, oldest first, one block between two
+  sampling passes, after all older ticks are packed. It gives way as packing does, and goes on at the next start.
+  At about one block a second, 30 days take about two and a half hours. That is calculated from the number of blocks and
+  the rate observed over two minutes, not measured to the end. Until it is done, `beingSummarized`
+  [says where](#how-history-is-kept) answers still come from ticks.
 - **A series uses summaries only when its buckets line up with them:** `from` and `bucket` must be multiples of 5 minutes
   (300,000 ms). Otherwise it reads ticks, which takes longer and can run past the time limit over 30 days.
 - **Saving them** is part of packing, so a block and its summaries are saved or fail together, and a failure is reported as
-  described above. Deleting old ticks can cut a block, whose rest is then summarized again. If that fails, the ticks are
+  described above. Deleting old ticks can cut a block, whose rest is then summarized again. If that fails after 30 days, the ticks are
   still deleted, queries read the rest from its ticks, and a `summarizing` failure is reported, the same one at most once a day.
+  The owner tries again after an hour.
 
 `archive create` makes a permanent project folder under the Windows Documents known folder at `Sentinel\investigations\`. `archive add` copies records from the half-open UTC range `[from, to)` into `anomalies.jsonl` and, when requested, `samples.jsonl`. Repeating the same selection does not duplicate records. Application names match case-insensitively. An anomaly record contains its captured process groups, while a sample record contains the selected process groups for that tick. An application filter selects matching groups; known executable names such as `cursor.exe` also match their group names. System samples remain in the chosen range. The manifest records project metadata, contents, and committed file lengths so an interrupted append can be repaired on the next add. `archive add` opens the database read-only, without migrating, vacuuming, or writing it, so it works with or without a running owner and never delays the owner's saves. It may leave SQLite's empty `sentinel.db-wal` and `sentinel.db-shm` side files, which the next owner reuses. If an older version of Sentinel was interrupted mid-save, `archive add` asks you to start Sentinel once so the owner can roll that save back. Archives are not pruned with SQLite. Automatic archive rules and generated project READMEs are future work.
 
@@ -314,8 +343,8 @@ answers `UnknownMethod`. `sentinel stop` is its client. The MCP adapter and the 
 
 The owner keeps two settings in `%LOCALAPPDATA%\Sentinel\settings.json`, which only it writes:
 
-- **Database size limit:** how large `sentinel.db` may grow before the oldest history goes. A change applies
-  when the owner next starts.
+- **Database size limit:** how large `sentinel.db` may grow before the oldest ticks go, and only then
+  [what is otherwise kept for 30 days](#what-is-kept-for-30-days). A change applies when the owner next starts.
 - **Tracked process groups:** up to 20 process groups that every tick saves while they are running, however
   quiet they are. A change applies from the next sampling pass, without a restart.
 
@@ -442,7 +471,7 @@ shorter. Over more than 24 hours, choose `from` and `bucket` as multiples of 5 m
 series is answered much faster, from [history summaries](#history-summaries). When `from` equals
 `to` the range is empty and `buckets` is `[]`. A request for more than 1,000 buckets is
 `InvalidParams`; choose a larger bucket. The result is
-`{monitoringState, buckets}`, and every bucket in the range is listed in time order
+`{monitoringState, buckets, detailDeleted, beingSummarized}`, and every bucket in the range is listed in time order
 with `startUtcMs`, `endUtcMs`, `tickCount`, `expectedTickCount`, `cpuUsagePercent`,
 and `memoryUsedBytes`. The last two are `{min, avg, max}` over the bucket's ticks
 that had a system sample, or `null` when none did, including a bucket with no ticks.
@@ -453,6 +482,19 @@ owner's current sampling interval. It is a guide, not a bound: a bucket whose ed
 fall between ticks can hold one tick more than expected, and the count is not
 reduced for parts of the range in the future or older than retention, which hold
 no ticks.
+
+<a id="how-history-is-kept"></a>`systemSeries`, `processGroupSeries` and `topProcessGroups` have two fields that tell a client why a part of the range looks
+different. Each is a list of `{startUtcMs, endUtcMs}` in order, within the range and otherwise in whole 5 minutes,
+and `[]` when there is none:
+
+- `detailDeleted`: time whose single ticks were [deleted to save space](#what-is-kept-for-30-days). It was recorded, and a summary of
+  each 5 minutes is left. A bucket includes those that lie wholly in it. One that an edge of a bucket or of the range cuts
+  through is in none, as nothing tells which side its ticks were on. So use buckets that are multiples
+  of 5 minutes and start at one. Time that was never recorded is not listed, nor is time whose summaries were deleted
+  too.
+- `beingSummarized`: older time that the owner has not summarized yet, as after an upgrade. Always `[]` for a range of up to 24
+  hours, which does not use summaries. The answer is right, but takes longer, and can run past the time limit. The `Timeout` error
+  then says in its `message` that history is still being summarized.
 
 A tick saves the process groups its sampling pass selected (the busiest by CPU and by
 memory, plus tracked process groups), so a group's statistics cover the ticks that saved it.
@@ -468,7 +510,7 @@ buckets as `systemSeries`:
 | `from`, `to`, `bucket` | Required, as for `systemSeries`. |
 | `groups` | Required. An array of 1 to 20 process group names. Names that mean one group, such as `cursor.exe` and `Cursor`, answer it once. |
 
-The result is `{monitoringState, groups}`, one `{name, buckets}` per requested group in
+The result is `{monitoringState, groups, detailDeleted, beingSummarized}`, the last two [as above](#how-history-is-kept), with one `{name, buckets}` per requested group in
 request order. Each bucket has `startUtcMs`, `endUtcMs`, `expectedTickCount` as in
 `systemSeries`, and:
 
@@ -507,8 +549,8 @@ or the database predates saved process groups, `savedGroupNames` is `[]` and
 | `metric` | Required. `Cpu` ranks by average CPU over the ticks on which a member was measured; `CpuTime` by the sum of the CPU percentages of those ticks; `Memory` by average working set. |
 | `limit` | Required. The most groups to return, from 1 to 100. |
 
-The result is `{monitoringState, expectedTickCount, groups}`, highest first, ties by
-name. `expectedTickCount` covers the whole range. Each group has `name` and the
+The result is `{monitoringState, expectedTickCount, groups, detailDeleted, beingSummarized}`, the last two
+[as above](#how-history-is-kept), with groups highest first, ties by name. `expectedTickCount` covers the whole range. Each group has `name` and the
 statistics of a `processGroupSeries` bucket over the whole range. A group that was
 never measured ranks last by `Cpu` and `CpuTime`. An average covers only the ticks that saved the
 group, so compare `tickCount` with `expectedTickCount`: a group saved on few ticks
@@ -537,6 +579,7 @@ and each has `startUtcMs`, `endUtcMs`, and `cause` (`Recovery`, `Suspension`,
 `OwnerStopped`, or `OwnerInterrupted`, described under Persistence). `recordedSince` is the UTC
 millisecond time gaps have been recorded since: no gap is recorded before it, so
 missing ticks earlier than it are unexplained rather than evidence of an idle machine.
+After 30 days it moves along with what is kept; deleting ticks to save space does not change it.
 It is `null` until an owner of this version has started on the database. `nextCursor`
 is `null` on the last page; following it returns every gap in the range exactly once,
 whatever `limit` each page asks for.
