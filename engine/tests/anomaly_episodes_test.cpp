@@ -28,6 +28,14 @@ using std::chrono::seconds;
 
 namespace {
 
+void executeSql(const std::filesystem::path& database, const char* sql) {
+    sqlite3* opened = nullptr;
+    const int result = sqlite3_open16(database.c_str(), &opened);
+    const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(opened, &sqlite3_close);
+    ASSERT_EQ(result, SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(opened, sql, nullptr, nullptr, nullptr), SQLITE_OK) << sqlite3_errmsg(opened);
+}
+
 /** The production engine, measuring what a test sets, whose saves a test can refuse. */
 struct TestEngine final : detail::MonitoringEngine {
     std::unique_ptr<detail::MonitoringEngine> production;
@@ -76,7 +84,7 @@ protected:
         Owner(AnomalyEpisodesTest& test, detail::RuntimeInputs runtime)
             : monitor(test.config, test.directory / "diagnostics.log", std::move(runtime)),
               history(test.database, [this] { return monitor.state(); }, 1s, test.historyInputs,
-                  [this] { return monitor.liveEpisodes(); }),
+                  [this] { return monitor.episodesInProgress(); }),
               endpoint([this] { return monitor.read(); }, test.channel,
                   [this](const std::string& method, const json& params) { return history.answer(method, params); }) {}
     };
@@ -116,12 +124,6 @@ protected:
     [[nodiscard]] std::chrono::system_clock::time_point utcNow() const {
         return std::chrono::system_clock::time_point{
             std::chrono::duration_cast<std::chrono::system_clock::duration>(now.time_since_epoch() + clockOffset)};
-    }
-    void executeSql(const char* sql) const {
-        sqlite3* opened = nullptr;
-        ASSERT_EQ(sqlite3_open16(database.c_str(), &opened), SQLITE_OK);
-        const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(opened, &sqlite3_close);
-        ASSERT_EQ(sqlite3_exec(opened, sql, nullptr, nullptr, nullptr), SQLITE_OK) << sqlite3_errmsg(opened);
     }
     /** Run the sampling pass of `second`, measuring these percentages. */
     void passAt(int second, double cpu, std::uint64_t memory = 50) {
@@ -306,7 +308,7 @@ void packBefore(SQLiteStore& store, seconds before) {
 
 /** Ask for episodes of a database without an owner of its own; an error answers only its kind and reason. */
 [[nodiscard]] json askDirectly(const std::filesystem::path& database, const json& params,
-    detail::HistoryInputs inputs = {.timeLimit = 1min}, std::function<LiveEpisodes()> readLive = {}) {
+    detail::HistoryInputs inputs = {.timeLimit = 1min}, std::function<EpisodesInProgress()> readLive = {}) {
     const HistoryQueries history(database, [] { return MonitoringState::Operating; }, 1s, std::move(inputs), std::move(readLive));
     const auto answer = history.answer("episodes", params).value();
     if (const auto* error = std::get_if<ProtocolError>(&answer)) return {{"kind", error->kind == ErrorKind::Unavailable},
@@ -319,7 +321,7 @@ class AnomalyEpisodeTicksTest : public AnomalyEpisodesTest {
 protected:
     /** The outline of the episodes between two seconds, which must be the same once every tick is packed. */
     [[nodiscard]] json outlineHoweverPacked(int from, int to) {
-        const auto live = owner ? owner->monitor.liveEpisodes() : LiveEpisodes{};
+        const auto live = owner ? owner->monitor.episodesInProgress() : EpisodesInProgress{};
         owner.reset();
         const auto packed = directory / "packed.db";
         std::filesystem::copy_file(database, packed, std::filesystem::copy_options::overwrite_existing);
@@ -639,7 +641,7 @@ TEST_F(AnomalyEpisodesTest, AnEndIsNeverJoinedToTheStartOfAnEarlierGeneration) {
     passesAt(140, 150, 99);
     passesAt(150, 155, 20);
     // The second generation's start is lost, which leaves its end after the first one's start.
-    executeSql("DELETE FROM anomalies WHERE occurred_utc_ms=140000");
+    executeSql(database, "DELETE FROM anomalies WHERE occurred_utc_ms=140000");
     EXPECT_EQ(outline(episodesIn(0, 1'000)), json::parse(R"([[null, 150000, "Observed", null, 99.0],
         [100000, null, "NotObserved", 109000, 95.0]])"));
 }
@@ -651,7 +653,7 @@ TEST_F(AnomalyEpisodesTest, ThePeakIsAbsentNotZeroOnceTheTicksAreGone) {
     startOwner();
     passesAt(140, 145, 20);
     passesAt(145, 150, 97);
-    executeSql("DELETE FROM ticks");
+    executeSql(database, "DELETE FROM ticks");
     // The gap after the second one still tells when it was last seen.
     EXPECT_EQ(outline(episodesIn(0, 1'000)), json::parse(R"([[100000, 110000, "Observed", null, null],
         [115000, null, "NotObserved", 119000, null], [145000, null, "InProgress", null, null]])"));
@@ -677,7 +679,7 @@ TEST_F(AnomalyEpisodesTest, TheSameHistoryAnswersTheSameHoweverMuchIsPacked) {
     passesAt(1100, 1110, 98, 50);
     passesAt(1110, 1500, 20, 50);
     passesAt(1500, 1600, 93, 50);
-    const LiveEpisodes live = owner->monitor.liveEpisodes();
+    const EpisodesInProgress live = owner->monitor.episodesInProgress();
     ASSERT_EQ(live.saved.size(), 1u);
     SQLiteStore(database).pruneBefore(std::chrono::system_clock::time_point{10s});
     owner.reset();
@@ -718,71 +720,66 @@ TEST_F(AnomalyEpisodesTest, TheSameHistoryAnswersTheSameHoweverMuchIsPacked) {
         [1000000, null, "InProgress", 1099000, 93.0], [1010000, 600000, "Observed", null, 92.0]])"));
 }
 
-/** An episode from second 0 on, with 3 ticks in every 5 minutes, all packed. */
-void savePackedEpisode(SQLiteStore& store, int blocks) {
-    for (int tick = 0; tick < 3 * blocks; ++tick) {
-        const std::chrono::system_clock::time_point utc{seconds(tick / 3 * 300 + tick % 3)};
+/** Asks about history saved without an owner. */
+class AnomalyEpisodesQueryTest : public testing::Test {
+protected:
+    const std::filesystem::path directory =
+        std::filesystem::temp_directory_path() / ("sentinel-episodes-" + std::to_string(GetCurrentProcessId()));
+    const std::filesystem::path database = directory / "sentinel.db";
+    std::optional<SQLiteStore> store;
+
+    void SetUp() override {
+        std::filesystem::create_directories(directory);
+        store.emplace(database);
+    }
+    void TearDown() override {
+        store.reset();
+        std::error_code ignored;
+        std::filesystem::remove_all(directory, ignored);
+    }
+    /** Save the tick of `second`. An episode of high CPU starts with that of second 0. */
+    void saveTick(int second, double cpu) {
+        const std::chrono::system_clock::time_point utc{seconds(second)};
         std::vector<sentinel::attribution::AnomalyEvent> events;
-        if (tick == 0) events.push_back({.detection = {.type = sentinel::detection::EventType::HighCpu,
-            .state = sentinel::detection::EventState::Started, .value = 95, .occurredAtUtc = utc}, .observedAt = {.utc = utc}});
-        store.writeTick(utc, sentinel::telemetry::SystemSample{.cpuUsagePercent = tick + 1 == 3 * blocks ? 99.0 : 95.0,
+        if (second == 0) events.push_back({.detection = {.type = sentinel::detection::EventType::HighCpu,
+            .state = sentinel::detection::EventState::Started, .value = cpu, .occurredAtUtc = utc}, .observedAt = {.utc = utc}});
+        store->writeTick(utc, sentinel::telemetry::SystemSample{.cpuUsagePercent = cpu,
             .memoryUsedBytes = 50, .memoryAvailableBytes = 50, .utcTimestamp = utc}, std::nullopt, events);
     }
-    packBefore(store, seconds(blocks * 300));
+};
+
+TEST_F(AnomalyEpisodesQueryTest, GivesUpAtItsTimeLimitWhileUnpacking) {
+    constexpr int BLOCKS = 200;
+    for (int second = 0; second < 300 * BLOCKS; second += 300) {
+        for (int tick = 0; tick < 3; ++tick) saveTick(second + tick, 95);
+    }
+    packBefore(*store, seconds(300 * BLOCKS));
+    // The query's clock advances by 25 ms each time the query looks at it, so 80 looks reach the limit.
+    std::int64_t readings = 0;
+    const json answer = askDirectly(database, {{"from", 0}, {"to", 1'000}}, {.steadyNow = [&] {
+        return std::chrono::steady_clock::time_point{25ms * readings++};
+    }});
+    EXPECT_EQ(answer, json({{"kind", true}, {"timeout", true}, {"unreadable", false}}));
+    EXPECT_LT(readings * 25ms, 2'200ms);
 }
 
-TEST(AnomalyEpisodesQuery, GivesUpAtItsTimeLimitWhileUnpacking) {
-    const auto path = std::filesystem::temp_directory_path() / ("sentinel-episodes-" + std::to_string(GetCurrentProcessId()));
-    std::filesystem::create_directories(path);
-    {
-        SQLiteStore store(path / "sentinel.db");
-        savePackedEpisode(store, 200);
-        // The query's clock advances by 25 ms each time the query looks at it, so 80 looks reach the limit.
-        std::int64_t readings = 0;
-        const json answer = askDirectly(path / "sentinel.db", {{"from", 0}, {"to", 1'000}}, {.steadyNow = [&] {
-            return std::chrono::steady_clock::time_point{25ms * readings++};
-        }});
-        EXPECT_EQ(answer, json({{"kind", true}, {"timeout", true}, {"unreadable", false}}));
-        EXPECT_LT(readings * 25ms, 2'200ms);
-    }
-    std::filesystem::remove_all(path);
-}
+TEST_F(AnomalyEpisodesQueryTest, ReadsEachTickWhileTicksArePackedAndRefusesDamagedOnesItNeeds) {
+    for (int second = 0; second < 3'000; ++second) saveTick(second, second == 1'000 ? 99 : 95);
+    int packedMeanwhile = 0;
+    const json everything{{"from", 0}, {"to", 1'000}};
+    const json answer = askDirectly(database, everything, {.steadyNow = [&] {
+        const auto run = store->findPackableTicks(std::chrono::system_clock::time_point{3'000s}, 5min);
+        if (run && store->packTicks(*run)) ++packedMeanwhile;
+        return std::chrono::steady_clock::time_point{};
+    }});
+    const json expected = json::parse(R"([[0, null, "NotObserved", 2999000, 99.0]])");
+    EXPECT_EQ(outline(answer.at("episodes")), expected);
+    EXPECT_GT(packedMeanwhile, 2);
+    EXPECT_EQ(outline(askDirectly(database, everything).at("episodes")), expected);
 
-TEST(AnomalyEpisodesQuery, ReadsEachTickWhileTicksArePackedAndRefusesDamagedOnesItNeeds) {
-    const auto path = std::filesystem::temp_directory_path() / ("sentinel-episodes-" + std::to_string(GetCurrentProcessId()));
-    std::filesystem::create_directories(path);
-    const auto database = path / "sentinel.db";
-    {
-        SQLiteStore store(database);
-        for (int second = 0; second < 3'000; ++second) {
-            const std::chrono::system_clock::time_point utc{seconds(second)};
-            std::vector<sentinel::attribution::AnomalyEvent> events;
-            if (second == 0) events.push_back({.detection = {.type = sentinel::detection::EventType::HighCpu,
-                .state = sentinel::detection::EventState::Started, .value = 95, .occurredAtUtc = utc}, .observedAt = {.utc = utc}});
-            store.writeTick(utc, sentinel::telemetry::SystemSample{.cpuUsagePercent = second == 1'000 ? 99.0 : 95.0,
-                .memoryUsedBytes = 50, .memoryAvailableBytes = 50, .utcTimestamp = utc}, std::nullopt, events);
-        }
-        int packedMeanwhile = 0;
-        const json everything{{"from", 0}, {"to", 1'000}};
-        const json answer = askDirectly(database, everything, {.steadyNow = [&] {
-            const auto run = store.findPackableTicks(std::chrono::system_clock::time_point{3'000s}, 5min);
-            if (run && store.packTicks(*run)) ++packedMeanwhile;
-            return std::chrono::steady_clock::time_point{};
-        }});
-        const json expected = json::parse(R"([[0, null, "NotObserved", 2999000, 99.0]])");
-        EXPECT_EQ(outline(answer.at("episodes")), expected);
-        EXPECT_GT(packedMeanwhile, 2);
-        EXPECT_EQ(outline(askDirectly(database, everything).at("episodes")), expected);
-
-        sqlite3* opened = nullptr;
-        ASSERT_EQ(sqlite3_open16(database.c_str(), &opened), SQLITE_OK);
-        EXPECT_EQ(sqlite3_exec(opened, "UPDATE tick_blocks SET data=zeroblob(length(data)) WHERE first_utc_ms=600000",
-            nullptr, nullptr, nullptr), SQLITE_OK);
-        sqlite3_close(opened);
-        EXPECT_EQ(askDirectly(database, everything), json({{"kind", true}, {"timeout", false}, {"unreadable", true}}));
-        EXPECT_EQ(askDirectly(database, {{"from", 0}, {"to", 1'000}, {"types", {"HighMemory"}}}).at("episodes"), json::array());
-    }
-    std::filesystem::remove_all(path);
+    executeSql(database, "UPDATE tick_blocks SET data=zeroblob(length(data)) WHERE first_utc_ms=600000");
+    EXPECT_EQ(askDirectly(database, everything), json({{"kind", true}, {"timeout", false}, {"unreadable", true}}));
+    EXPECT_EQ(askDirectly(database, {{"from", 0}, {"to", 1'000}, {"types", {"HighMemory"}}}).at("episodes"), json::array());
 }
 
 TEST_F(AnomalyEpisodesTest, ADatabaseOfAnOlderVersionIsAnsweredUnchanged) {
@@ -790,7 +787,7 @@ TEST_F(AnomalyEpisodesTest, ADatabaseOfAnOlderVersionIsAnsweredUnchanged) {
     passesAt(110, 120, 20);
     passesAt(120, 130, 97);
     owner.reset();
-    executeSql("DROP TABLE monitoring_gaps; DROP TABLE anomaly_process_groups; DROP TABLE anomaly_process_context");
+    executeSql(database, "DROP TABLE monitoring_gaps; DROP TABLE anomaly_process_groups; DROP TABLE anomaly_process_context");
     EXPECT_EQ(outline(askDirectly(database, {{"from", 0}, {"to", 1'000'000}}).at("episodes")), json::parse(
         R"([[100000, 110000, "Observed", null, 95.0], [120000, null, "NotObserved", 129000, 97.0]])"));
 }

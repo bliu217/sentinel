@@ -217,7 +217,8 @@ sampling passes keep saving through the production engine, and a database held u
 another connection's exclusive write lock answered `Timeout` within the query's limit
 rather than after SQLite's own lock wait. A client waits for an answer longer than that
 limit. `sentinel query anomalies --params ...` reads a real CLI owner's database
-filtered by type and group alias, and pages it with a `limit` of 5. A `limit` of 0, 201,
+filtered by type and group alias, and pages it with a `limit` of 5, and `sentinel query episodes --params ...`
+reads whole episodes of one type from the same database. A `limit` of 0, 201,
 a fraction, a string, or another non-integer is `InvalidParams` for both `anomalies` and
 `gaps`, while 1, 200, and `null` are accepted.
 
@@ -226,7 +227,8 @@ passes, detector, recovery and restarts saved the history: whole episodes with t
 every way a range can overlap them, episodes of one type kept apart and of two types overlapping, sampling
 delays as moments, pages that split ties, an episode in progress from the moment its start is committed, also
 before the monitor has published that tick, and until its end is confirmed, an end that was not observed after an owner ended, a
-recovery, and a recovery hidden in a suspension gap, answers while `Recovering` and `Failed`, a start deleted by
+recovery, a recovery hidden in a suspension gap, also when usage then neither stays high nor low, and a failure that no other
+recovery attempt follows, episodes before, during and after which the clock was set back, answers while `Recovering` and `Failed`, a start deleted by
 retention, also of an episode still in progress, a peak that is absent once the ticks are gone, equal answers from unpacked,
 half-packed and packed history with overlapping blocks, `Timeout` while unpacking, `Unreadable` for a damaged block it
 needs, ticks packed during the query, and an older database without gaps or captured groups.

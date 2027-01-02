@@ -618,7 +618,7 @@ MonitoringState Monitor::state() const {
     return impl_->status.health.state;
 }
 
-LiveEpisodes Monitor::liveEpisodes() const {
+EpisodesInProgress Monitor::episodesInProgress() const {
     const std::lock_guard lock(impl_->statusMutex);
     return {impl_->status.episodesInProgress, impl_->episodesBeingSaved};
 }

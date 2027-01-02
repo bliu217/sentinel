@@ -56,13 +56,13 @@ class HistoryQueries {
 public:
     /**
      * `sampleInterval` is the owner's time between sampling passes, which sets each bucket's expected ticks.
-     * `readLiveEpisodes` is the monitor's `liveEpisodes`; without it, `episodes` finds none in progress.
+     * `readEpisodesInProgress` is the monitor's `episodesInProgress`; without it, `episodes` finds none in progress.
      */
     HistoryQueries(std::filesystem::path database, std::function<MonitoringState()> readState,
-        std::chrono::milliseconds sampleInterval, std::function<LiveEpisodes()> readLiveEpisodes = {});
+        std::chrono::milliseconds sampleInterval, std::function<EpisodesInProgress()> readEpisodesInProgress = {});
     HistoryQueries(std::filesystem::path database, std::function<MonitoringState()> readState,
         std::chrono::milliseconds sampleInterval, detail::HistoryInputs inputs,
-        std::function<LiveEpisodes()> readLiveEpisodes = {});
+        std::function<EpisodesInProgress()> readEpisodesInProgress = {});
     ~HistoryQueries();
     HistoryQueries(const HistoryQueries&) = delete;
     HistoryQueries& operator=(const HistoryQueries&) = delete;

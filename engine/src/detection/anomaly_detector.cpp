@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <stdexcept>
 
 namespace sentinel::detection {
 namespace {
@@ -19,14 +20,24 @@ constexpr auto kSamplingDelayThreshold = std::chrono::milliseconds(1500);
     return 100.0 * static_cast<double>(sample.memoryUsedBytes) / totalBytes;
 }
 
+[[noreturn]] void refuseType() { throw std::invalid_argument("Only HighCpu and HighMemory are about a percentage"); }
+
 }  // namespace
 
-double measureUsagePercent(EventType type, const telemetry::SystemSample& sample) noexcept {
-    return type == EventType::HighMemory ? memoryUsagePercent(sample) : sample.cpuUsagePercent;
+double measureUsagePercent(EventType type, const telemetry::SystemSample& sample) {
+    switch (type) {
+    case EventType::HighCpu: return sample.cpuUsagePercent;
+    case EventType::HighMemory: return memoryUsagePercent(sample);
+    default: refuseType();
+    }
 }
 
-bool isHighUsage(EventType type, double percent) noexcept {
-    return percent >= (type == EventType::HighMemory ? kHighMemoryPercent : kHighCpuPercent);
+bool isHighUsage(EventType type, double percent) {
+    switch (type) {
+    case EventType::HighCpu: return percent >= kHighCpuPercent;
+    case EventType::HighMemory: return percent >= kHighMemoryPercent;
+    default: refuseType();
+    }
 }
 
 std::vector<DetectionEvent> AnomalyDetector::analyze(const telemetry::SystemSample& sample) {

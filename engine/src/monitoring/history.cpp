@@ -359,7 +359,7 @@ struct HistoryQueries::Impl {
     std::function<MonitoringState()> readState;
     std::chrono::milliseconds sampleInterval;
     detail::HistoryInputs inputs;
-    std::function<LiveEpisodes()> readLiveEpisodes;
+    std::function<EpisodesInProgress()> readEpisodesInProgress;
 
     [[nodiscard]] bool isPast(SteadyClock::time_point deadline) const { return inputs.steadyNow() >= deadline; }
 
@@ -390,9 +390,9 @@ struct HistoryQueries::Impl {
 
     [[nodiscard]] Json episodes(const Json& params, SteadyClock::time_point deadline) const {
         auto page = parseEpisodeQuery(params, inputs.pageSize);
-        if (readLiveEpisodes) {
+        if (readEpisodesInProgress) {
             page.query.readLive = [this] {
-                const LiveEpisodes live = readLiveEpisodes();
+                const EpisodesInProgress live = readEpisodesInProgress();
                 return storage::LiveEpisodes{toStorage(live.saved), toStorage(live.beingSaved)};
             };
         }
@@ -470,14 +470,14 @@ struct HistoryQueries::Impl {
 };
 
 HistoryQueries::HistoryQueries(std::filesystem::path database, std::function<MonitoringState()> readState,
-    std::chrono::milliseconds sampleInterval, std::function<LiveEpisodes()> readLiveEpisodes)
+    std::chrono::milliseconds sampleInterval, std::function<EpisodesInProgress()> readEpisodesInProgress)
     : HistoryQueries(std::move(database), std::move(readState), sampleInterval, detail::HistoryInputs{},
-          std::move(readLiveEpisodes)) {}
+          std::move(readEpisodesInProgress)) {}
 
 HistoryQueries::HistoryQueries(std::filesystem::path database, std::function<MonitoringState()> readState,
-    std::chrono::milliseconds sampleInterval, detail::HistoryInputs inputs, std::function<LiveEpisodes()> readLiveEpisodes)
+    std::chrono::milliseconds sampleInterval, detail::HistoryInputs inputs, std::function<EpisodesInProgress()> readEpisodesInProgress)
     : impl_(std::make_unique<Impl>(std::move(database), std::move(readState), sampleInterval, std::move(inputs),
-          std::move(readLiveEpisodes))) {
+          std::move(readEpisodesInProgress))) {
     if (!impl_->readState || !impl_->inputs.steadyNow || impl_->inputs.pageSize < 1
         || impl_->sampleInterval <= std::chrono::milliseconds::zero()) {
         throw std::invalid_argument("History queries require a state reader, a clock, a page size, and a sample interval");

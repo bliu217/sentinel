@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -15,6 +16,7 @@ using sentinel::telemetry::SystemSample;
 namespace {
 
 using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
 
 SystemSample sampleAt(
     std::chrono::milliseconds time,
@@ -39,6 +41,14 @@ std::vector<DetectionEvent> analyzeAt(
 }
 
 }  // namespace
+
+TEST(AnomalyDetector, OnlyEpisodesAreAboutAPercentage) {
+    using sentinel::detection::measureUsagePercent;
+    EXPECT_EQ(measureUsagePercent(EventType::HighCpu, sampleAt(0ms, 70, 20, 80)), 70);
+    EXPECT_EQ(measureUsagePercent(EventType::HighMemory, sampleAt(0ms, 70, 20, 80)), 20);
+    EXPECT_THROW(static_cast<void>(measureUsagePercent(EventType::SamplingDelay, sampleAt(0ms, 70, 20, 80))), std::invalid_argument);
+    EXPECT_THROW(static_cast<void>(sentinel::detection::isHighUsage(EventType::SamplingDelay, 95)), std::invalid_argument);
+}
 
 TEST(AnomalyDetector, CpuThresholdIsInclusiveAndUsesFirstConfirmationSample) {
     AnomalyDetector detector;

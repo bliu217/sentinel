@@ -37,7 +37,7 @@ void runOwner(std::optional<std::uint64_t> maxDatabaseSizeMiB, const std::wstrin
         [&monitor](const std::vector<std::wstring>& groups) { monitor.trackProcessGroups(groups); });
     // History is answered on its own read-only connections, never the monitor's (ADR 0003).
     const HistoryQueries history(paths::databasePath(), [&monitor] { return monitor.state(); }, config.sampleInterval,
-        [&monitor] { return monitor.liveEpisodes(); });
+        [&monitor] { return monitor.episodesInProgress(); });
     MonitoringOwner owner([&monitor] { return monitor.read(); }, std::move(claim),
         [&history, &settings](const std::string& method, const nlohmann::json& params) {
             std::optional<MethodAnswer> answer = history.answer(method, params);
