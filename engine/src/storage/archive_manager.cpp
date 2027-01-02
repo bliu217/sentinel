@@ -128,7 +128,8 @@ private:
         [&](const auto& group) { return matchesApp(group, selection); });
 }
 
-[[nodiscard]] Json anomalyJson(const StoredTick& tick, const StoredAnomaly& event,
+/** The record of `event`. `system` is the sample of its tick, if that is still saved and had one. */
+[[nodiscard]] Json anomalyJson(const std::optional<telemetry::SystemSample>& system, const StoredAnomaly& event,
     const ArchiveSelection& selection, const std::string& storeId) {
     return Json{{"record_id", storeId + ":anomaly:" + std::to_string(event.id) +
             applicationKey(selection)},
@@ -138,7 +139,7 @@ private:
         {"state", stateName(event.state)},
         {"severity", event.state == detection::EventState::Stopped ? "info" : "warning"},
         {"value", event.value},
-        {"system", systemJson(tick.system)},
+        {"system", systemJson(system)},
         {"process_sampled_at", event.processContext ?
             Json(isoTime(millis(event.processContext->sampledAt.utc))) : Json(nullptr)},
         {"processes", event.processContext ?
@@ -275,6 +276,13 @@ void ArchiveManager::addToProject(const std::string& slug, const ArchiveSelectio
         sampleOutput.open(samplesPath, std::ios::binary | std::ios::app);
         if (!sampleOutput) throw std::runtime_error("Cannot open sample archive");
     }
+    const auto addAnomaly = [&](const std::optional<telemetry::SystemSample>& system, const StoredAnomaly& event) {
+        if (!eventMatches(event, selection)) return;
+        appendLine(anomalyOutput, anomalyJson(system, event, selection, history.storeId()), anomalyIds);
+        const std::string type = eventName(event.type);
+        if (std::find(manifest["contains"].begin(), manifest["contains"].end(), type) ==
+            manifest["contains"].end()) manifest["contains"].push_back(type);
+    };
     std::int64_t cursorUtc = INT64_MIN;
     std::int64_t cursorId = 0;
     for (;;) {
@@ -284,16 +292,17 @@ void ArchiveManager::addToProject(const std::string& slug, const ArchiveSelectio
             if (selection.includeSamples) {
                 appendLine(sampleOutput, sampleJson(tick, selection, history.storeId()), sampleIds);
             }
-            for (const StoredAnomaly& event : tick.anomalies) {
-                if (!eventMatches(event, selection)) continue;
-                appendLine(anomalyOutput, anomalyJson(tick, event, selection, history.storeId()), anomalyIds);
-                const std::string type = eventName(event.type);
-                if (std::find(manifest["contains"].begin(), manifest["contains"].end(), type) ==
-                    manifest["contains"].end()) manifest["contains"].push_back(type);
-            }
+            for (const StoredAnomaly& event : tick.anomalies) addAnomaly(tick.system, event);
         }
         cursorUtc = page.back().utcMilliseconds;
         cursorId = page.back().id;
+    }
+    // Last, so that this has those whose tick was deleted to save space only meanwhile.
+    for (std::int64_t afterId = 0;;) {
+        const std::vector<StoredAnomaly> page = history.readTicklessAnomalies(selection.from, selection.to, afterId);
+        if (page.empty()) break;
+        for (const StoredAnomaly& event : page) addAnomaly(std::nullopt, event);
+        afterId = page.back().id;
     }
     anomalyOutput.flush();
     if (!anomalyOutput) throw std::runtime_error("Failed to flush anomaly archive");

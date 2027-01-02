@@ -207,6 +207,20 @@ std::vector<HistorySummary> summarizeHistory(const TickBlock& block) {
     return output;
 }
 
+void addToSummary(HistorySummary& summary, const HistorySummary& other) {
+    summary.system.add(other.system);
+    ByProcessGroup<SummarizedGroup> groups;
+    for (const HistorySummary* part : {&std::as_const(summary), &other}) {
+        for (const SummarizedGroup& group : part->groups) {
+            SummarizedGroup& total = groups[text::fromUtf8(group.presence.first->name)];
+            total.values.add(group.values);
+            total.presence.add(group.presence);
+        }
+    }
+    summary.groups.clear();
+    for (SummarizedGroup& group : groups | std::views::values) summary.groups.push_back(std::move(group));
+}
+
 EncodedSummary encodeSummary(const HistorySummary& summary) {
     HistorySummary source = summary;
     References references;

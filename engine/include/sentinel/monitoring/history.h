@@ -27,7 +27,7 @@ namespace detail { struct HistoryInputs; }
  * - `episodes {from, to, types?, cursor?, limit?}`: whole anomaly episodes that overlap `[from, to)`, in
  *   pages as for `anomalies`, each with its start, null when no longer saved, its end, null when still in
  *   progress or not observed, which `endState` tells apart, the highest percentage of its saved ticks, null
- *   without any, and the process groups captured at either end. A sampling delay is a single moment.
+ *   without any and marked as partial when some were deleted, and the process groups captured at either end. A sampling delay is a single moment.
  * - `systemSeries {from, to, bucket}`: system CPU and memory minimum, average, and maximum per
  *   bucket of `bucket` milliseconds over `[from, to)`, at most 1,000 buckets, each with its tick
  *   count and the ticks one per `sampleInterval` would have given. A bucket without ticks has
@@ -52,6 +52,11 @@ namespace detail { struct HistoryInputs; }
  * Series and rankings over more than 24 hours are answered from history summaries where they can stand in for
  * ticks, which makes them faster and changes nothing else. A series needs `from` and `bucket` to be multiples
  * of 5 minutes for that.
+ *
+ * They also have two lists of `{startUtcMs, endUtcMs}`: `detailDeleted`, recorded time whose ticks were deleted to
+ * save space, of which a summary of each 5 minutes is left until it must go too, and is in the bucket that holds all
+ * of them; and, for more than 24 hours, `beingSummarized`, older time in whole 5 minutes that takes longer to read until
+ * the owner has summarized it. A `Timeout` over such time says so in its message.
  *
  * Group names match case-insensitively and by known executable alias, history saved under any
  * name of a group is that group's, and answers use canonical names.

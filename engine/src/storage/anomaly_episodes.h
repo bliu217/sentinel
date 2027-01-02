@@ -48,6 +48,8 @@ struct SavedHistory {
     std::vector<MonitoringGap> gaps;
     /** When the oldest tick was saved, by its time; absent without ticks. */
     std::optional<std::int64_t> firstTickUtcMilliseconds;
+    /** From when on history is saved: earlier than the oldest tick when ticks were deleted for space. Absent without history. */
+    std::optional<std::int64_t> firstUtcMilliseconds;
     /** The highest id a tick was given, and when that tick was saved unless it is packed or gone. */
     std::int64_t lastTickId{};
     std::optional<std::int64_t> lastTickUtcMilliseconds;
@@ -115,7 +117,7 @@ public:
     [[nodiscard]] bool isComplete(std::int64_t firstTickUtcMilliseconds) const;
 
     [[nodiscard]] const EpisodeBounds& bounds() const noexcept { return bounds_; }
-    [[nodiscard]] const std::optional<EpisodePeak>& peak() const noexcept { return reading_.found.peak; }
+    [[nodiscard]] std::optional<EpisodePeak> peak() const;
     /** The last tick on which the episode is known to have held, when its end is not Observed. */
     [[nodiscard]] std::optional<std::int64_t> lastHeld() const;
     /** The id of the last of its ticks; null without any. */
@@ -175,6 +177,8 @@ private:
     /** Move a sample that is the episode's into `found`. */
     void take(const Sample& sample);
     [[nodiscard]] bool isAtLastTick() const { return reading_.lastId == bounds_.lastTickId; }
+    /** Whether the ticks added go from the episode's first to its last one, without any missing. */
+    [[nodiscard]] bool hasEveryTick() const;
 
     EpisodeBounds bounds_;
     const GenerationGaps* gaps_;

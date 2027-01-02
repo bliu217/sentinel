@@ -54,7 +54,7 @@ struct TestEngine final : detail::MonitoringEngine {
         return result;
     }
     void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
-    [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point, const std::function<bool()>&) override { return false; }
+    [[nodiscard]] bool maintainHistory(std::chrono::system_clock::time_point, const std::function<bool()>&) override { return false; }
     void recordOwnerStart(std::chrono::system_clock::time_point time) override { production->recordOwnerStart(time); }
     void recordCleanStop(std::chrono::system_clock::time_point time) override { production->recordCleanStop(time); }
 };
@@ -167,7 +167,7 @@ TEST_F(AnomalyEpisodesTest, AnEpisodeIsReturnedWholeWithItsPeakAndCapturedProces
             "startUtcMs": 105000, "startState": "Observed",
             "endUtcMs": 120000, "endState": "Observed",
             "lastHeldUtcMs": null,
-            "peak": {"percent": 99.5, "utcMs": 110000},
+            "peak": {"percent": 99.5, "utcMs": 110000, "isPartial": false},
             "startProcessContext": {"sampledUtcMs": 107000, "groups": [{"name": "Cursor", "cpuUsagePercent": 10.0,
                 "workingSetBytes": 1000, "privateBytes": 500, "processCount": 1, "measuredProcessCount": 1}]},
             "endProcessContext": {"sampledUtcMs": 122000, "groups": [{"name": "Cursor", "cpuUsagePercent": 10.0,
@@ -184,7 +184,7 @@ TEST_F(AnomalyEpisodesTest, AnEpisodeThatOverlapsTheRangeIsReturnedWholeWithTheP
     ASSERT_EQ(whole.size(), 1u);
     EXPECT_EQ(whole[0].at("startUtcMs"), 110'000);
     EXPECT_EQ(whole[0].at("endUtcMs"), 120'000);
-    EXPECT_EQ(whole[0].at("peak"), json({{"percent", 99.0}, {"utcMs", 110'000}}));
+    EXPECT_EQ(whole[0].at("peak"), json({{"percent", 99.0}, {"utcMs", 110'000}, {"isPartial", false}}));
 
     EXPECT_EQ(episodesIn(115, 1'000), whole) << "began before the range";
     EXPECT_EQ(episodesIn(0, 112), whole) << "ended after it";
@@ -210,7 +210,7 @@ TEST_F(AnomalyEpisodesTest, EpisodesOfTheSameTypeStayApartAndOfDifferentTypesMay
         EXPECT_EQ(episode.at("type"), type) << index;
         EXPECT_EQ(episode.at("startUtcMs"), start * 1'000) << index;
         EXPECT_EQ(episode.at("endUtcMs"), end * 1'000) << index;
-        EXPECT_EQ(episode.at("peak"), json({{"percent", peak}, {"utcMs", peakAt * 1'000}})) << index;
+        EXPECT_EQ(episode.at("peak"), json({{"percent", peak}, {"utcMs", peakAt * 1'000}, {"isPartial", false}})) << index;
     };
     expect(0, "HighCpu", 100, 103, 95, 100);
     expect(1, "HighCpu", 106, 110, 96, 106);
@@ -615,7 +615,7 @@ TEST_F(AnomalyEpisodePagesTest, AnEpisodeWhoseStartIsNoLongerSavedSaysSoAndGives
     EXPECT_FALSE(episodes[0].at("endProcessContext").is_null());
     episodes[0].erase("endProcessContext");
     EXPECT_EQ(episodes[0], json::parse(R"({"type": "HighCpu", "startUtcMs": null, "startState": "NotSaved",
-        "endUtcMs": 130000, "endState": "Observed", "lastHeldUtcMs": null, "peak": {"percent": 93.5, "utcMs": 120000},
+        "endUtcMs": 130000, "endState": "Observed", "lastHeldUtcMs": null, "peak": {"percent": 93.5, "utcMs": 120000, "isPartial": true},
         "startProcessContext": null})"));
     EXPECT_EQ(episodes[1].at("startUtcMs"), 140'000);
 
@@ -646,7 +646,7 @@ TEST_F(AnomalyEpisodePagesTest, EpisodesInProgressWhoseStartsAreNoLongerSavedAre
         EXPECT_EQ(episode.at("startState"), "NotSaved");
         EXPECT_EQ(episode.at("endState"), "InProgress");
         EXPECT_EQ(episode.at("lastHeldUtcMs"), 129'000);
-        EXPECT_EQ(episode.at("peak"), json({{"percent", episode.at("type") == "HighCpu" ? 95.0 : 93.0}, {"utcMs", 115'000}}));
+        EXPECT_EQ(episode.at("peak"), json({{"percent", episode.at("type") == "HighCpu" ? 95.0 : 93.0}, {"utcMs", 115'000}, {"isPartial", true}}));
     }
     EXPECT_EQ(readAllPages({{"from", 0}, {"to", 1'000'000}}, 1), episodes);
     EXPECT_EQ(answerTo({{"from", 0}, {"to", 1'000'000}, {"types", {"HighMemory"}}}).at("episodes").size(), 1u);
@@ -680,6 +680,59 @@ TEST_F(AnomalyEpisodesTest, ThePeakIsAbsentNotZeroOnceTheTicksAreGone) {
     EXPECT_EQ(outline(episodesIn(0, 1'000)), json::parse(R"([[100000, 110000, "Observed", null, null],
         [115000, null, "NotObserved", 119000, null], [145000, null, "InProgress", null, null]])"));
     EXPECT_EQ(episodesIn(119, 130).size(), 1u);
+}
+
+TEST_F(AnomalyEpisodesTest, EpisodesOutliveTicksDeletedForSpaceAndLoseOnlyTheirPeaks) {
+    passesAt(100, 110, 95);
+    passesAt(110, 680, 20);
+    passesAt(680, 690, 97);
+    passesAt(690, 700, 20);
+    SQLiteStore store(database);
+    ASSERT_TRUE(store.makeRoom());
+    ASSERT_GT(readInteger(database, "SELECT min(utc_ms) FROM ticks"), 200'000);
+    EXPECT_EQ(outline(episodesIn(0, 1'000)), json::parse(R"([[100000, 110000, "Observed", null, null],
+        [680000, 690000, "Observed", null, 97.0]])"));
+
+    store.pruneBefore(std::chrono::system_clock::time_point{105s});
+    // None of the ticks saved can be of the first one, so those of the time between the two are not read for it.
+    while (const auto run = store.findPackableTicks(std::chrono::system_clock::time_point{670s}, 5min)) ASSERT_TRUE(store.packTicks(*run));
+    ASSERT_EQ(readInteger(database, "SELECT count(*) FROM tick_blocks"), 1);
+    executeSql(database, "UPDATE tick_blocks SET data=zeroblob(length(data))");
+    EXPECT_EQ(outline(episodesIn(0, 1'000)), json::parse(R"([[null, 110000, "Observed", null, null],
+        [680000, 690000, "Observed", null, 97.0]])"));
+    EXPECT_EQ(episodesIn(105, 106).size(), 1u);
+    EXPECT_EQ(episodesIn(50, 105), json::array());
+}
+
+TEST_F(AnomalyEpisodesTest, APeakSaysWhenSomeOfItsEpisodesTicksWereDeletedForSpace) {
+    passesAt(100, 300, 20);
+    passAt(300, 99); // The true peak, of which no tick is left.
+    passesAt(301, 400, 91);
+    passesAt(400, 410, 20);
+    passesAt(410, 420, 95);
+    const auto peaks = [this] {
+        json found = json::array();
+        for (const json& episode : episodesIn(0, 1'000)) found.push_back(episode.at("peak"));
+        return found;
+    };
+    const json later{{"percent", 95.0}, {"utcMs", 410'000}, {"isPartial", false}};
+    EXPECT_EQ(peaks(), json({{{"percent", 99.0}, {"utcMs", 300'000}, {"isPartial", false}}, later}));
+    SQLiteStore store(database);
+    ASSERT_TRUE(store.makeRoom());
+    const auto oldest = readInteger(database, "SELECT min(utc_ms) FROM ticks");
+    ASSERT_GT(oldest, 303'000);
+    ASSERT_LT(oldest, 400'000);
+    EXPECT_EQ(peaks(), json({{{"percent", 91.0}, {"utcMs", oldest}, {"isPartial", true}}, later}));
+    packBefore(store, 100'000s);
+    EXPECT_EQ(peaks(), json({{{"percent", 91.0}, {"utcMs", oldest}, {"isPartial", true}}, later}));
+}
+
+TEST_F(AnomalyEpisodesTest, AWholePeakIsNotPartialWhenAnOlderVersionRoundedTheStart) {
+    passesAt(100, 110, 20);
+    passesAt(110, 120, 95);
+    passesAt(120, 125, 20);
+    executeSql(database, "UPDATE anomalies SET occurred_utc_ms=occurred_utc_ms+3");
+    EXPECT_EQ(episodesIn(0, 1'000).at(0).at("peak").at("isPartial"), false);
 }
 
 TEST_F(AnomalyEpisodesTest, TheSameHistoryAnswersTheSameHoweverMuchIsPacked) {

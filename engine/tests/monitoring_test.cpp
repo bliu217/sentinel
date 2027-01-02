@@ -117,8 +117,8 @@ struct ControlledCollection final : detail::MonitoringEngine {
     [[nodiscard]] std::optional<sentinel::storage::MaintenanceFailure> takeSummaryFailure() override {
         return production->takeSummaryFailure();
     }
-    [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
-        return production->packHistory(time, shouldStop);
+    [[nodiscard]] bool maintainHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
+        return production->maintainHistory(time, shouldStop);
     }
     void recordOwnerStart(std::chrono::system_clock::time_point time) override { production->recordOwnerStart(time); }
     void recordCleanStop(std::chrono::system_clock::time_point time) override { production->recordCleanStop(time); }
@@ -141,7 +141,7 @@ protected:
     std::vector<detail::PendingTick> saved;
     /** Delivers a power notification to the monitor, as Windows would on suspend or resume. */
     detail::PowerHandler notifyPower;
-    /** What the engine does when asked to pack history; nothing, and with nothing left to do, when absent. */
+    /** What the engine does when asked to maintain history; nothing, and with nothing left to do, when absent. */
     std::function<bool(std::chrono::system_clock::time_point, const std::function<bool()>&)> packing;
     struct Engine : detail::MonitoringEngine {
         MonitoringTest& test;
@@ -155,7 +155,7 @@ protected:
                 test.hasMaintenanceFailure ? "maintenance unavailable" : ""};
         }
         void applyRetention(std::chrono::system_clock::time_point) override {}
-        [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
+        [[nodiscard]] bool maintainHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
             return test.packing && test.packing(time, shouldStop);
         }
         void recordOwnerStart(std::chrono::system_clock::time_point) override {}
@@ -776,7 +776,7 @@ TEST_F(MonitoringTest, RealSqliteRecoveryReplaysOnceAndDoesNotInventAnEpisodeEnd
             return result;
         }
         void applyRetention(std::chrono::system_clock::time_point) override {}
-        [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point, const std::function<bool()>&) override { return false; }
+        [[nodiscard]] bool maintainHistory(std::chrono::system_clock::time_point, const std::function<bool()>&) override { return false; }
         void recordOwnerStart(std::chrono::system_clock::time_point time) override { store.recordOwnerStart(time); }
         void recordCleanStop(std::chrono::system_clock::time_point time) override { store.recordCleanStop(time); }
     };
@@ -1051,7 +1051,7 @@ TEST_F(MonitoringTest, APackingFailureIsReportedOnceADayAndRetriedWithoutInterru
     const auto reported = [&] {
         std::vector<Diagnostic> found;
         for (const Diagnostic& item : monitor.read().diagnostics) {
-            if (item.operation == "packing") found.push_back(item);
+            if (item.operation == "packing" || item.operation == "shrinking") found.push_back(item);
         }
         return found;
     };
@@ -1066,22 +1066,29 @@ TEST_F(MonitoringTest, APackingFailureIsReportedOnceADayAndRetriedWithoutInterru
     EXPECT_EQ(monitor.read().generation, 1u);
     EXPECT_EQ(monitor.read().snapshot->sequence, 3600u);
 
-    // Another failure is news; then packing works, and the first failure comes back.
-    attempt = []() -> bool { throw std::runtime_error("Cannot compress data"); };
+    // The same while deleting for space instead says that it was that.
+    attempt = []() -> bool { throw sentinel::storage::ShrinkFailure("disk I/O error", SQLITE_IOERR); };
     runUntil(4300);
     ASSERT_EQ(reported().size(), 2u);
+    EXPECT_EQ(reported().back().operation, "shrinking");
+    EXPECT_EQ(reported().back().code, SQLITE_IOERR);
+
+    // Another failure is news; then packing works, and the first failure comes back.
+    attempt = []() -> bool { throw std::runtime_error("Cannot compress data"); };
+    runUntil(5000);
+    ASSERT_EQ(reported().size(), 3u);
     EXPECT_FALSE(reported().back().code);
     attempt = [] { return true; };
-    runUntil(5000);
+    runUntil(5700);
     const std::size_t before = attempts.size();
-    runUntil(5010);
+    runUntil(5710);
     EXPECT_EQ(attempts.size(), before + 10);
     attempt = []() -> bool { throw sentinel::storage::SQLiteError(SQLITE_IOERR, "disk I/O error"); };
-    runUntil(6000);
-    EXPECT_EQ(reported().size(), 2u);
-    now += 24h;
-    runUntil(6000 + 24 * 3600 + 700);
+    runUntil(6700);
     EXPECT_EQ(reported().size(), 3u);
+    now += 24h;
+    runUntil(6700 + 24 * 3600 + 700);
+    EXPECT_EQ(reported().size(), 4u);
 }
 
 namespace {
@@ -1143,6 +1150,55 @@ TEST_F(MonitoringTest, AFailureToSaveAHistorySummaryIsReportedAndLeavesMonitorin
     EXPECT_EQ(status.health.lastFailure->operation, "packing");
     EXPECT_NE(status.health.lastFailure->message.find("no summary"), std::string::npos) << status.health.lastFailure->message;
     EXPECT_EQ(countTicksInRows(database, 300 * 1000), 150);
+}
+
+TEST_F(MonitoringTest, TheOwnerSummarizesHistoryOfAnOlderVersionAndReportsOnceWhenItCannot) {
+    const auto database = directory / "sentinel.db";
+    std::vector<SavedGroupTick> ticks;
+    for (int second = 0; second < 900; ++second) ticks.push_back({second * 1000, {{L"Cursor", 5, 1000, 500, 3, 2}}});
+    saveGroupTicks(database, ticks);
+    {
+        sentinel::storage::SQLiteStore store(database);
+        while (const auto run = store.findPackableTicks(std::chrono::system_clock::time_point{900s}, 300s)) {
+            ASSERT_EQ(store.packTicks(*run), 300);
+        }
+    }
+    executeSql(database, "DELETE FROM history_summaries");
+    const auto countSummarized = [&] { return readInteger(database, "SELECT coalesce(sum(tick_count),0) FROM history_summaries"); };
+    const auto startAt = [&](int second) {
+        now = std::chrono::steady_clock::time_point{std::chrono::seconds(second)};
+        auto runtime = inputs();
+        runtime.createEngine = [&] {
+            return std::make_unique<ControlledCollection>(detail::createWindowsEngine({}, database), pass);
+        };
+        return std::make_unique<Monitor>(sentinel::MonitoringConfig{}, directory / "diagnostics.log", std::move(runtime));
+    };
+    const auto runUntil = [&](Monitor& monitor, int second) {
+        for (; now < std::chrono::steady_clock::time_point{std::chrono::seconds(second)}; now += 980ms) {
+            monitor.poll();
+            now += 20ms;
+            monitor.poll();
+        }
+    };
+    refuseSummaries(database);
+    {
+        const auto monitor = startAt(2000);
+        runUntil(*monitor, 2010);
+        const MonitoringStatus status = monitor->read();
+        EXPECT_EQ(status.health.state, MonitoringState::Operating);
+        EXPECT_EQ(status.snapshot->sequence, 10u);
+        EXPECT_EQ(failuresOf(*monitor, "summarizing").size(), 1u);
+        EXPECT_EQ(failuresOf(*monitor, "packing").size(), 0u);
+        EXPECT_EQ(countSummarized(), 0);
+    }
+    executeSql(database, "DROP TRIGGER failure");
+    const auto monitor = startAt(2020);
+    runUntil(*monitor, 2022);
+    // One block between two passes at most.
+    EXPECT_EQ(countSummarized(), 600);
+    runUntil(*monitor, 2030);
+    EXPECT_EQ(countSummarized(), 900);
+    EXPECT_EQ(failuresOf(*monitor, "summarizing").size(), 0u);
 }
 
 TEST_F(MonitoringTest, AnOwnerStartsAlsoWhenTheRestOfABlockCannotBeSummarized) {
@@ -1388,7 +1444,7 @@ TEST_F(MonitoringTest, MaintenanceFailureExposesAvailableCodeWithoutLosingSavedT
             return store.saveTick(tick.identity, tick.utc, tick.system, tick.processes, tick.anomalies);
         }
         void applyRetention(std::chrono::system_clock::time_point) override {}
-        [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point, const std::function<bool()>&) override { return false; }
+        [[nodiscard]] bool maintainHistory(std::chrono::system_clock::time_point, const std::function<bool()>&) override { return false; }
         void recordOwnerStart(std::chrono::system_clock::time_point time) override { store.recordOwnerStart(time); }
         void recordCleanStop(std::chrono::system_clock::time_point time) override { store.recordCleanStop(time); }
     };
@@ -2551,7 +2607,8 @@ TEST_F(MonitoringTest, SystemSeriesQueryReturnsCpuAndMemoryMinimumAverageAndMaxi
              "memoryUsedBytes": {"min": 100, "avg": 200.0, "max": 300}},
             {"startUtcMs": 13000, "endUtcMs": 16000, "tickCount": 2, "expectedTickCount": 3,
              "cpuUsagePercent": {"min": 30.0, "avg": 40.0, "max": 50.0},
-             "memoryUsedBytes": {"min": 400, "avg": 600.0, "max": 800}}]})"));
+             "memoryUsedBytes": {"min": 400, "avg": 600.0, "max": 800}}],
+        "detailDeleted": [], "beingSummarized": []})"));
 }
 
 TEST_F(MonitoringTest, SystemSeriesQueryReportsPartialAndEmptyBucketsWithoutInterpolating) {
@@ -2712,7 +2769,8 @@ TEST_F(MonitoringTest, ProcessGroupSeriesReturnsPerBucketStatisticsAndLowestCove
                  "lowestCoverage": {"measuredProcessCount": 1, "processCount": 1}},
                 {"startUtcMs": 13000, "endUtcMs": 16000, "tickCount": 0, "expectedTickCount": 3,
                  "cpuUsagePercent": null, "workingSetBytes": null, "privateBytes": null,
-                 "lowestCoverage": null}]}]})"));
+                 "lowestCoverage": null}]}],
+        "detailDeleted": [], "beingSummarized": []})"));
 }
 
 TEST_F(MonitoringTest, ProcessGroupSeriesCountsPassesWithoutMeasuredMembersButLeavesThemOutOfCpu) {
@@ -3215,7 +3273,7 @@ TEST_F(MonitoringTest, ProcessGroupSeriesListsUnsavedGroupsAndTheSavedGroupNames
 
     // Every requested group was saved, one of them requested by an alias: none of the three fields.
     const nlohmann::json allSaved = readProcessGroupSeries(database, 5'000, {"chrome.exe", "cursor.exe"});
-    EXPECT_EQ(allSaved.size(), 2u) << allSaved;
+    for (const char* field : {"unsavedGroups", "savedGroupNames", "savedGroupCount"}) EXPECT_FALSE(allSaved.contains(field));
     EXPECT_TRUE(allSaved.contains("monitoringState"));
     EXPECT_EQ(allSaved.at("groups").size(), 2u);
 }
@@ -3542,8 +3600,8 @@ struct ProductionEngineWithFailingSaves final : detail::MonitoringEngine {
         return production->save(tick);
     }
     void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
-    [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
-        return production->packHistory(time, shouldStop);
+    [[nodiscard]] bool maintainHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
+        return production->maintainHistory(time, shouldStop);
     }
     void recordOwnerStart(std::chrono::system_clock::time_point time) override { production->recordOwnerStart(time); }
     void recordCleanStop(std::chrono::system_clock::time_point time) override { production->recordCleanStop(time); }

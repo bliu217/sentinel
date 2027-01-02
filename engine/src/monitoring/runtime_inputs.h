@@ -36,15 +36,17 @@ public:
     /** Remove saved history older than the retention period, measured back from `now`. */
     virtual void applyRetention(std::chrono::system_clock::time_point now) = 0;
     /**
-     * The last failure to keep history summaries up to date while `save` or `applyRetention` deleted ticks, or
-     * nothing when there was none since the last call.
+     * The last failure to keep history summaries up to date, while `save` or `applyRetention` deleted ticks or as
+     * `maintainHistory` made them, or nothing when there was none since the last call.
      */
     [[nodiscard]] virtual std::optional<storage::MaintenanceFailure> takeSummaryFailure() { return std::nullopt; }
     /**
-     * Pack a little of the history older than an hour at `now`, and give up soon after `shouldStop` returns
-     * true. Returns whether there may be more to do. Throws on a failure, which leaves all history as it was.
+     * Do a little of what keeps history small: delete the oldest when the database is over its size cap, pack history
+     * older than an hour at `now`, or summarize what an older version packed. Gives up soon after `shouldStop` returns
+     * true. Returns whether there may be more to do. Throws `ShrinkFailure` when deleting fails and another exception
+     * when packing does. What failed changed nothing, but something deleted before it in the same call stays deleted.
      */
-    [[nodiscard]] virtual bool packHistory(std::chrono::system_clock::time_point now,
+    [[nodiscard]] virtual bool maintainHistory(std::chrono::system_clock::time_point now,
         const std::function<bool()>& shouldStop) = 0;
     /** Record that this owner started at `now`, with the downtime since the last saved tick as a gap. */
     virtual void recordOwnerStart(std::chrono::system_clock::time_point now) = 0;

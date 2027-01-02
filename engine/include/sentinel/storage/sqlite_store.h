@@ -29,6 +29,15 @@ private:
     int code_;
 };
 
+/** Deleting history to fit the size cap failed, with the SQLite result code when SQLite refused it. */
+class ShrinkFailure : public std::runtime_error {
+public:
+    ShrinkFailure(const std::string& message, std::optional<int> code) : std::runtime_error(message), code_(code) {}
+    [[nodiscard]] std::optional<int> code() const noexcept { return code_; }
+private:
+    std::optional<int> code_;
+};
+
 enum class CommitOutcome { Committed, Uncommitted, Unresolved };
 enum class WriteStage { BeforeCommit, AfterCommit, Maintenance };
 
@@ -120,6 +129,8 @@ enum class EpisodeEnd {
 struct EpisodePeak {
     double percent{};
     std::int64_t utcMilliseconds{};
+    /** Some ticks of the episode were deleted, so it may have been higher. */
+    bool isPartial{};
 };
 
 /** One whole anomaly episode, or one sampling delay, which is a single moment: its `started` alone. */
@@ -223,6 +234,24 @@ struct ProcessGroupStatistics {
     std::optional<ProcessGroupCoverage> lowestCoverage;
 };
 
+/** The part `[start, end)` of history. */
+struct HistorySpan {
+    std::chrono::system_clock::time_point start;
+    std::chrono::system_clock::time_point end;
+};
+
+/** A system series over a range. */
+struct SystemSeriesResult {
+    std::vector<SystemBucket> buckets;
+    /**
+     * The parts of the range that were recorded and whose ticks were deleted to save space, in order. A summary is kept of
+     * each 5 minutes until it must go too, and is in the bucket that holds all of them: one that a bucket's edge, or an
+     * end of the range, cuts through is in none. Of time before gaps were recorded, only these summaries tell, in
+     * whole 5 minutes.
+     */
+    std::vector<HistorySpan> detailDeleted;
+};
+
 struct ProcessGroupBucket {
     std::chrono::system_clock::time_point start;
     std::chrono::system_clock::time_point end;
@@ -246,6 +275,8 @@ struct ProcessGroupSeriesResult {
      * ticks first, ties by name ignoring case.
      */
     std::vector<std::wstring> savedGroups;
+    /** As `SystemSeriesResult::detailDeleted`. */
+    std::vector<HistorySpan> detailDeleted;
 };
 
 /** What a ranking orders process groups by, highest first. */
@@ -276,6 +307,12 @@ struct RankedProcessGroup {
      * least one member was measured; absent when no tick measured one.
      */
     std::optional<double> cpuPercentSum;
+};
+
+struct ProcessGroupRanking {
+    std::vector<RankedProcessGroup> groups;
+    /** As `SystemSeriesResult::detailDeleted`, for a single bucket. */
+    std::vector<HistorySpan> detailDeleted;
 };
 
 /**
@@ -362,22 +399,37 @@ public:
      * whose tick is already gone, and the gaps that ended by then; a gap spanning the cutoff keeps only its
      * part from the cutoff on. Gaps are then recorded since no earlier than `cutoff`. A block that spans the
      * cutoff is packed again without the deleted ticks, which can take the database slightly past its cap
-     * until `enforceCap`. A block that cannot be read is deleted with its anomalies once every tick it
+     * until `shrinkOnce`. A block that cannot be read is deleted with its anomalies once every tick it
      * could hold is before `cutoff`. Its description is saved twice, in its row and in an index; only
      * when both are damaged is its age unknown, and the block never deleted. Damage to one is repaired from
      * the other when it stands in the way of deleting.
+     *
+     * History summaries whose ticks are gone are deleted once all of their 5 minutes are before `cutoff`.
      *
      * What is left of a block that is cut gets new history summaries. Failing to save these does not stop the
      * deletion: `takeSummaryFailure` tells of it, and queries read the ticks instead.
      */
     void pruneBefore(std::chrono::system_clock::time_point cutoff);
     /**
-     * Delete the oldest ticks, packed or not, with their anomalies, and the gaps before the oldest one
-     * kept, until the database fits its cap. Throws when it does not fit even with only the latest tick.
-     * Blocks that cannot be read go in their turn, as `pruneBefore` describes. Anomalies whose tick is
-     * already gone are left to retention.
+     * When the database is larger than its cap, delete a few of the oldest ticks, packed or not, and keep a history
+     * summary of them. Returns whether there is more to delete that can be deleted now. Their anomalies and every gap stay
+     * until `pruneBefore`. When only the latest tick is left, a few of the oldest summaries without ticks go instead,
+     * and after those the oldest anomalies without ticks. Throws when the database does not fit even then.
+     *
+     * Blocks that cannot be read go in their turn, as `pruneBefore` describes, and leave the summaries saved with them.
+     * Ticks that could be summarized but for a failure are not deleted: then this returns false before the database
+     * fits, and `takeSummaryFailure` tells why. The database still does not grow.
+     *
+     * With `shouldStop` it gives way as `packTicks` does.
      */
-    void enforceCap();
+    bool shrinkOnce(const std::function<bool()>& shouldStop = {});
+    /**
+     * `shrinkOnce` until the database fits its cap, but only one time when it is far over it, as when that was lowered.
+     * Saving a tick does this too, so neither holds up sampling.
+     */
+    void shrinkBriefly();
+    /** Whether the database is larger than its cap, as when the cap was lowered. */
+    [[nodiscard]] bool isOverCap() const;
     /**
      * The oldest run of ticks that can be packed, at most `length` long, or nothing when there is none.
      * `length` is at most 5 minutes. Only ticks whose 5 minutes ended by `before` count, so no tick from then
@@ -402,6 +454,28 @@ public:
     /** Have `findPackableTicks` go on after `run`, which `packTicks` can still pack. */
     void leaveUnpacked(const TickRun& run);
     /**
+     * Find the next block of packed ticks that lacks history summaries, as those an older version made do. Returns
+     * false when there is none left. Blocks with summaries are looked through only once.
+     */
+    [[nodiscard]] bool findUnsummarizedBlock(const std::function<bool()>& shouldStop = {});
+    /**
+     * Save the history summaries of the block found, and go on after it. Without any for a block that cannot be read.
+     * Returns false when they need more space than the size cap leaves. Gives way as `packTicks` does, and without
+     * success leaves everything as it was.
+     */
+    [[nodiscard]] bool summarizeBlock(const std::function<bool()>& shouldStop = {});
+    /** Have `findUnsummarizedBlock` go on after the block found, and `takeSummaryFailure` tell of `failure` if there is one. */
+    void passFoundBlock(std::optional<MaintenanceFailure> failure = std::nullopt);
+    /** Whether a failure left a block without history summaries that `findUnsummarizedBlock` does not find. */
+    [[nodiscard]] bool hasMissedSummaries() const noexcept;
+    /** Have `findUnsummarizedBlock` begin again with the oldest block. */
+    void findMissedSummaries();
+    /**
+     * Delete a little of the oldest history although the database fits its cap, as `shrinkOnce` describes. Returns
+     * whether it did. Gives way as `packTicks` does.
+     */
+    [[nodiscard]] bool makeRoom(const std::function<bool()>& shouldStop = {});
+    /**
      * Shrink the database file by the space that deleting and packing freed, page by page until `shouldStop`
      * returns true. Returns whether none is left that can be returned. Saving reuses what is.
      */
@@ -423,8 +497,8 @@ public:
         std::int64_t afterId = 0,
         std::int64_t limit = 256) const;
     /**
-     * The last failure to keep history summaries up to date while ticks were deleted, by retention, for the size
-     * cap or to make room for a save, or nothing when there was none since the last call.
+     * The last failure to keep history summaries up to date, while ticks were deleted by retention, for the size
+     * cap or to make room for a save, or as given to `passFoundBlock`, or nothing when there was none since the last call.
      */
     [[nodiscard]] std::optional<MaintenanceFailure> takeSummaryFailure() { return std::exchange(summaryFailure_, std::nullopt); }
     [[nodiscard]] const std::string& storeId() const noexcept { return storeId_; }
@@ -432,8 +506,18 @@ public:
     [[nodiscard]] JournalSettings journalSettings() const;
 
 private:
-    /** Delete some of the oldest ticks as `enforceCap` describes, or return false when only the latest is left. */
-    [[nodiscard]] bool deleteOldest();
+    enum class SpaceFor { Save, Limit };
+    enum class SpaceMade {
+        Some,
+        /** Nothing that may go is left. */
+        None,
+        /** What is next to go could not be summarized. */
+        NotYet,
+    };
+    /** Delete a little of the oldest history as `shrinkOnce` describes. For a save, also ticks that cannot be summarized. */
+    [[nodiscard]] SpaceMade deleteOldest(SpaceFor purpose, const std::function<bool()>& shouldStop = {});
+    /** Have `takeSummaryFailure` tell of `failure`, if there is one. */
+    void noteSummaryFailure(std::optional<MaintenanceFailure> failure);
     /** Forget gaps before `cutoffUtcMilliseconds` and advance the time gaps are recorded since to it. */
     void forgetGapsBefore(std::int64_t cutoffUtcMilliseconds);
     [[nodiscard]] std::uint64_t allocatedBytes() const;
@@ -451,6 +535,9 @@ private:
     std::string storeId_;
     std::function<void(WriteStage)> writeCheckpoint_;
     std::optional<MaintenanceFailure> summaryFailure_;
+    bool hasMissedSummaries_{};
+    /** The first tick's time and the id of the block `findUnsummarizedBlock` last looked at: the one found, if it found one. */
+    std::pair<std::int64_t, std::int64_t> lastSearchedBlock_{INT64_MIN, INT64_MIN};
     /** The time and id from which to look for ticks to pack: every earlier one is packed, or not to be found. */
     std::pair<std::int64_t, std::int64_t> packFrom_{INT64_MIN, INT64_MIN};
     /** How many pages the write-ahead log held after the last commit, or 0 once all of it was moved. */
@@ -502,12 +589,24 @@ public:
     /** One page of anomalies in occurrence order, each with its captured process groups. */
     [[nodiscard]] std::vector<StoredAnomaly> readAnomalies(const AnomalyQuery& query) const;
     /**
+     * One page of the anomalies observed in `[from, to)` whose tick was deleted to save space, which no tick read has,
+     * in order of their ids after `afterId`.
+     */
+    [[nodiscard]] std::vector<StoredAnomaly> readTicklessAnomalies(std::chrono::system_clock::time_point from,
+        std::chrono::system_clock::time_point to, std::int64_t afterId = 0, std::int64_t limit = 256) const;
+    /**
      * One page of whole episodes in order of their start, with their captured process groups and their peaks,
      * which are read from the ticks. An episode keeps its place in that order as it goes on and ends.
      */
     [[nodiscard]] std::vector<StoredEpisode> readEpisodes(const EpisodeQuery& query) const;
     /** Every bucket of the range in time order, those without ticks included; the caller bounds `bucketCount`. */
-    [[nodiscard]] std::vector<SystemBucket> readSystemSeries(const BucketedRangeQuery& query) const;
+    [[nodiscard]] SystemSeriesResult readSystemSeries(const BucketedRangeQuery& query) const;
+    /**
+     * The parts of `[from, to)` whose ticks still wait for a history summary, in whole 5 minutes, in order: reading a
+     * long range takes longer there. Always empty for a range of up to 24 hours, which no summary answers.
+     */
+    [[nodiscard]] std::vector<HistorySpan> readSpansBeingSummarized(std::chrono::system_clock::time_point from,
+        std::chrono::system_clock::time_point to) const;
     /**
      * The series of each of `groups`, in the order named and laid out as `readSystemSeries` lays them
      * out, from one read of the range however many groups are named. A group is any name of it,
@@ -520,7 +619,7 @@ public:
      * The highest-ranked process groups of the range, ties broken by name. Whatever was saved under
      * any name of one group ranks as that group.
      */
-    [[nodiscard]] std::vector<RankedProcessGroup> readTopProcessGroups(const ProcessGroupRankingQuery& query) const;
+    [[nodiscard]] ProcessGroupRanking readTopProcessGroups(const ProcessGroupRankingQuery& query) const;
     /**
      * One page of the gaps overlapping the query's range, ordered by start time. A stored cause
      * this version does not know throws `SQLiteError` rather than reading as a known one.
@@ -543,7 +642,7 @@ class RetentionManager {
 public:
     RetentionManager(SQLiteStore& store, std::chrono::days retentionPeriod)
         : store_(store), retentionPeriod_(retentionPeriod) {}
-    /** Delete ticks older than the retention period before `now`, then enforce the size cap. */
+    /** Delete history older than the retention period before `now`, then have the database fit its size cap or come closer to it. */
     void apply(std::chrono::system_clock::time_point now);
 
 private:
@@ -551,10 +650,13 @@ private:
     std::chrono::days retentionPeriod_;
 };
 
-/** Packs the ticks older than an hour, a little at a time, for the owner to call between sampling passes. */
-class HistoryPacker {
+/**
+ * Keeps history small, a little at a time, for the owner to call between sampling passes: shrinks a database that is
+ * larger than its cap, packs the ticks older than an hour, and summarizes the history that an older version packed.
+ */
+class HistoryMaintainer {
 public:
-    explicit HistoryPacker(SQLiteStore& store) : store_(store) {}
+    explicit HistoryMaintainer(SQLiteStore& store) : store_(store) {}
     /**
      * Pack at most one block of the ticks older than an hour at `now`, all of one 5-minute stretch that a history
      * summary covers, and give the space it freed back to the file. Soon after `shouldStop` returns true it gives
@@ -562,8 +664,12 @@ public:
      * Returns whether there may be more to do; otherwise a call is worth it once more ticks have aged or the
      * write-ahead log has grown.
      *
-     * Throws when packing fails or never gets done in the time given. Every tick is then still saved as it
-     * was. The next calls go on with newer ticks. Ticks that failed are tried again after an hour, once there
+     * Deletes the oldest history first, for as long as it may, when the database is larger than its cap. With nothing
+     * to pack, it summarizes one block that has no history summaries. That goes on where it was, also in another
+     * process. A failure is for `SQLiteStore::takeSummaryFailure` to tell, and the block is tried again after an hour.
+     *
+     * Throws `ShrinkFailure` when deleting fails; what it deleted before that stays deleted. Throws another exception when
+     * packing fails or never gets done in the time given. Every tick is then still saved as it was. The next calls go on with newer ticks. Ticks that failed are tried again after an hour, once there
      * are no newer ones to pack, so they never keep those waiting.
      */
     [[nodiscard]] bool step(std::chrono::system_clock::time_point now, const std::function<bool()>& shouldStop = {});
@@ -579,6 +685,14 @@ private:
     [[nodiscard]] std::optional<TickRun> findRun(std::chrono::system_clock::time_point now, const std::function<bool()>& shouldStop);
     /** Leave `run` unpacked until it is its turn again. */
     void passOver(const TickRun& run, std::chrono::system_clock::time_point now);
+    /** Finish what earlier steps or saves left to clean up. Returns whether that took this step. */
+    [[nodiscard]] bool cleanUpFirst(const std::function<bool()>& shouldStop);
+    /** Pack `run`, or pass it over when that fails. */
+    void pack(const TickRun& run, std::chrono::system_clock::time_point now, const std::function<bool()>& shouldStop);
+    /** Delete history while the database is over its cap. Returns whether it deleted any. */
+    [[nodiscard]] bool shrink(const std::function<bool()>& shouldStop);
+    /** Summarize one block that lacks it. Returns whether there may be more to do. */
+    [[nodiscard]] bool summarizeNext(std::chrono::system_clock::time_point now, const std::function<bool()>& shouldStop);
     /** Forget that the ticks of `run` were passed over. */
     void removePassedOver(const TickRun& run);
     /** Have the next runs be half as long, as a step took longer than it may. */
@@ -597,6 +711,10 @@ private:
     int packedInTimeCount_{};
     /** How many times in a row packing ran out of time. */
     int cutShortCount_{};
+    /** The same for summarizing a block. */
+    int summaryCutShortCount_{};
+    /** When blocks without summaries were last looked for from the oldest on, and none were left. */
+    std::optional<std::chrono::system_clock::time_point> summarizedAt_;
 };
 
 }  // namespace sentinel::storage

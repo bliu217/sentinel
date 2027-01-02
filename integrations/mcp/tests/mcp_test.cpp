@@ -85,8 +85,8 @@ struct ControlledCollection final : detail::MonitoringEngine {
     detail::SamplingPass collect() override { return pass; }
     sentinel::storage::WriteResult save(const detail::PendingTick& tick) override { return production->save(tick); }
     void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
-    [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
-        return production->packHistory(time, shouldStop);
+    [[nodiscard]] bool maintainHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
+        return production->maintainHistory(time, shouldStop);
     }
     void recordOwnerStart(std::chrono::system_clock::time_point time) override { production->recordOwnerStart(time); }
     void recordCleanStop(std::chrono::system_clock::time_point time) override { production->recordCleanStop(time); }
@@ -264,8 +264,8 @@ private:
             return production->save(tick);
         }
         void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
-        [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
-            return production->packHistory(time, shouldStop);
+        [[nodiscard]] bool maintainHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
+            return production->maintainHistory(time, shouldStop);
         }
         void recordOwnerStart(std::chrono::system_clock::time_point time) override { production->recordOwnerStart(time); }
         void recordCleanStop(std::chrono::system_clock::time_point time) override { production->recordCleanStop(time); }
@@ -421,7 +421,8 @@ TEST_F(McpServerTest, ToolsListHasTheReadOnlySeriesAndRankingToolsWithTheirEvide
     const json tools = request(2, "tools/list").at("result").at("tools");
     // What every series and ranking tool says about its statistics.
     const std::vector<const char*> everyTool{"null", "never interpolated", "`tickCount`", "`expectedTickCount`",
-        "RFC 3339"};
+        "RFC 3339", "`detailDeleted`", "deleted to save space", "not time Sentinel saved nothing",
+        "`beingSummarized`", "may time out"};
     // What both series tools say about their buckets.
     const std::vector<const char*> seriesTools{"start at `from`", "may be shorter", "`tickCount` 0",
         "null statistics", "`bucketSeconds`"};
@@ -805,7 +806,8 @@ TEST_F(McpServerTest, SystemSeriesReturnsBucketsOfBucketSecondsWithRfc3339EdgesA
         {"startUtc": "2026-12-09T10:00:05.000Z", "endUtc": "2026-12-09T10:00:10.000Z", "tickCount": 0,
          "expectedTickCount": 5, "cpuUsagePercent": null, "memoryUsedBytes": null},
         {"startUtc": "2026-12-09T10:00:10.000Z", "endUtc": "2026-12-09T10:00:12.000Z", "tickCount": 0,
-         "expectedTickCount": 2, "cpuUsagePercent": null, "memoryUsedBytes": null}]})"));
+         "expectedTickCount": 2, "cpuUsagePercent": null, "memoryUsedBytes": null}],
+        "detailDeleted": [], "beingSummarized": []})"));
 }
 
 TEST_F(McpServerTest, ProcessGroupSeriesAnswersAliasesUnderCanonicalNamesWithNullStatisticsWhereTheGroupWasNotSaved) {
@@ -829,7 +831,8 @@ TEST_F(McpServerTest, ProcessGroupSeriesAnswersAliasesUnderCanonicalNamesWithNul
              "expectedTickCount": 5, "cpuUsagePercent": {"min": 5.0, "avg": 5.0, "max": 5.0},
              "workingSetBytes": {"min": 1000, "avg": 1000.0, "max": 1000},
              "privateBytes": {"min": 900, "avg": 900.0, "max": 900},
-             "lowestCoverage": {"measuredProcessCount": 1, "processCount": 1}}]}]})");
+             "lowestCoverage": {"measuredProcessCount": 1, "processCount": 1}}]}],
+        "detailDeleted": [], "beingSummarized": []})");
     for (json& group : expected.at("groups")) group.at("buckets").push_back(emptyBucket);
     EXPECT_EQ(withoutMonitoringState(series), expected);
 }
@@ -867,7 +870,8 @@ TEST_F(McpServerTest, TopProcessGroupsRanksGroupsByTheMetricUnderCanonicalNamesW
         {"name": "WSL", "tickCount": 1, "cpuUsagePercent": {"min": 5.0, "avg": 5.0, "max": 5.0},
          "workingSetBytes": {"min": 1000, "avg": 1000.0, "max": 1000},
          "privateBytes": {"min": 900, "avg": 900.0, "max": 900},
-         "lowestCoverage": {"measuredProcessCount": 1, "processCount": 1}}]})"));
+         "lowestCoverage": {"measuredProcessCount": 1, "processCount": 1}}],
+        "detailDeleted": [], "beingSummarized": []})"));
     const json byMemory = ranked(3, "Memory", 1);
     ASSERT_EQ(byMemory.at("groups").size(), 1u) << byMemory.dump();
     EXPECT_EQ(byMemory.at("groups").at(0).at("name"), "WSL");
@@ -936,6 +940,42 @@ TEST_F(McpServerTest, EveryHistoryToolAnswersTheSameBeforeWhileAndAfterTheOwnerP
     owner.passAt(5000s);
     EXPECT_EQ(countUnpacked(), 0);
     EXPECT_EQ(askAll(), unpacked);
+}
+
+TEST_F(McpServerTest, EveryHistoryToolAnswersOverATimeWhoseTicksWereDeletedToSaveSpace) {
+    const auto database = directory / "sentinel.db";
+    std::vector<SavedTick> ticks;
+    for (int second = 0; second < 900; ++second) ticks.push_back({second, 20, {{L"Cursor", 10, 100, 50, 14, 14}}});
+    saveTicks(database, ticks);
+    saveAnomalies(database, {{100, EventType::HighCpu, EventState::Started, 97, {L"Cursor"}}});
+    HistoryOwner owner(channel, directory);
+    static_cast<void>(initialize());
+    int id = 1;
+    const auto ask = [&](const char* tool, const json& more) {
+        json arguments{{"from", "2026-12-09T10:00:00Z"}, {"to", "2026-12-09T10:15:00Z"}};
+        arguments.update(more);
+        return withoutMonitoringState(toolJson(callTool(++id, tool, arguments)));
+    };
+    const json groups{{"bucketSeconds", 300}, {"groups", {"Cursor"}}};
+    const json ranking{{"metric", "Cpu"}, {"limit", 5}};
+    std::vector<json> expected{ask("systemSeries", {{"bucketSeconds", 300}}), ask("processGroupSeries", groups),
+        ask("topProcessGroups", ranking), ask("anomalies", json::object()), ask("gaps", json::object())};
+    ASSERT_EQ(expected[3].at("anomalies").size(), 1u);
+    ASSERT_TRUE(sentinel::storage::SQLiteStore(database).makeRoom());
+    ASSERT_LT(readInteger(database, "SELECT count(*) FROM ticks"), 700);
+
+    // 256 ticks are gone: those of 255 seconds and the one that the anomaly was saved with.
+    const json deleted = json::parse(R"([{"startUtc": "2026-12-09T10:00:00.000Z", "endUtc": "2026-12-09T10:04:14.001Z"}])");
+    for (std::size_t index = 0; index < 3; ++index) expected[index]["detailDeleted"] = deleted;
+    EXPECT_EQ(ask("systemSeries", {{"bucketSeconds", 300}}), expected[0]);
+    EXPECT_EQ(ask("processGroupSeries", groups), expected[1]);
+    EXPECT_EQ(ask("topProcessGroups", ranking), expected[2]);
+    EXPECT_EQ(ask("anomalies", json::object()), expected[3]);
+    EXPECT_EQ(ask("gaps", json::object()), expected[4]);
+    // Nothing tells which minute the ticks were in.
+    const json minutes = ask("systemSeries", {{"bucketSeconds", 60}});
+    EXPECT_EQ(minutes.at("detailDeleted"), deleted);
+    EXPECT_EQ(minutes.at("buckets").at(0).at("tickCount"), 0);
 }
 
 TEST_F(McpServerTest, MalformedSeriesAndRankingArgumentsAreRefusedBeforeAnyOwnerCall) {

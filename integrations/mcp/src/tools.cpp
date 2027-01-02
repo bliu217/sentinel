@@ -329,6 +329,19 @@ constexpr const char* SERIES_EVIDENCE_RULES =
     "interval would give: fewer means Sentinel saved only part of the bucket (check `gaps`); a bucket can "
     "hold one tick more.";
 
+/** What the fields that tell how history is kept mean, where statistics of deleted ticks count `where`. */
+[[nodiscard]] std::string keptHistoryRules(const std::string& where) {
+    return "`detailDeleted` lists times whose single ticks were deleted to save space, not time Sentinel saved nothing. "
+        "Statistics of each 5 minutes stay longer, and count " + where + ". `beingSummarized` lists older times still being "
+        "prepared for fast answers; a long range over them is right, but may time out.";
+}
+
+/** The same for a series, which has buckets. */
+[[nodiscard]] std::string keptSeriesRules() {
+    return keptHistoryRules("only where a bucket holds all of them: use `bucketSeconds` 300 or a multiple, and a `from` on a "
+        "multiple of 5 minutes");
+}
+
 [[nodiscard]] Tool systemSeriesTool() {
     return {
         .definition = {
@@ -339,7 +352,7 @@ constexpr const char* SERIES_EVIDENCE_RULES =
                 "summarised in buckets of `bucketSeconds` seconds. Times in and out are RFC 3339; results are "
                 "UTC. ") + SERIES_BUCKET_RULES + " Each bucket has `tickCount`, `expectedTickCount`, and "
                 "`cpuUsagePercent` and `memoryUsedBytes` as `{min, avg, max}` over its ticks with a system "
-                "sample. " + SERIES_EVIDENCE_RULES + " " + bucketCountRule()},
+                "sample. " + SERIES_EVIDENCE_RULES + " " + keptSeriesRules() + " " + bucketCountRule()},
             {"inputSchema", {{"type", "object"},
                 {"properties", {
                     {"from", timeProperty("Start of the range, inclusive")},
@@ -367,7 +380,7 @@ constexpr const char* SERIES_EVIDENCE_RULES =
                 "was quiet. When the range saved no tick of a requested group, the result also has "
                 "`unsavedGroups`, naming those groups; `savedGroupNames`, the groups the range did save, at most "
                 "100, those saved on the most ticks first; and `savedGroupCount`, how many it saved in all. Then "
-                "look for the name you meant in `savedGroupNames`, or widen the range. " + bucketCountRule()},
+                "look for the name you meant in `savedGroupNames`, or widen the range. " + keptSeriesRules() + " " + bucketCountRule()},
             {"inputSchema", {{"type", "object"},
                 {"properties", {
                     {"from", timeProperty("Start of the range, inclusive")},
@@ -403,7 +416,8 @@ constexpr const char* SERIES_EVIDENCE_RULES =
                 "with no ticks in the range has null statistics, as does any statistic without the ticks to "
                 "support it; values are never interpolated, and a group never measured ranks last by `Cpu` "
                 "and `CpuTime`. By `Cpu` or `Memory`, compare `tickCount` with `expectedTickCount`: a group saved on "
-                "few ticks averages only those ticks, so it can rank high from a brief burst. " + GROUP_NAMING_RULES},
+                "few ticks averages only those ticks, so it can rank high from a brief burst. " + GROUP_NAMING_RULES +
+                " " + keptHistoryRules("unless the range cuts through them")},
             {"inputSchema", {{"type", "object"},
                 {"properties", {
                     {"from", timeProperty("Start of the range, inclusive")},

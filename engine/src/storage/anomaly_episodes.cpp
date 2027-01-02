@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <iterator>
 #include <utility>
 
@@ -16,6 +17,9 @@ using detection::EventState;
 
 /** Longer than a tick is saved after its system sample was measured. When it takes longer still, only reading does too. */
 constexpr std::int64_t SAVE_DELAY_MILLISECONDS = 10'000;
+
+/** How far the start that an older version saved can be from when its sample was measured. Less than the time between two. */
+constexpr std::int64_t START_ROUNDING_MILLISECONDS = 100;
 
 [[nodiscard]] std::pair<std::int64_t, std::int64_t> orderOf(const PageCursor& position) {
     return {position.utcMilliseconds, position.id};
@@ -235,7 +239,9 @@ bool EpisodeTicks::begin(const EpisodeTick& tick) {
         const std::int64_t start = started.anomaly.occurredUtcMilliseconds;
         // Not the first one when retention has reached it.
         const auto first = std::ranges::find_if(state.held, [start](const Sample& sample) { return sample.measuredUtcMilliseconds >= start; });
-        state.isMissingTicks = first == state.held.end() || first->measuredUtcMilliseconds != start;
+        state.isMissingTicks = std::ranges::none_of(state.held, [start](const Sample& sample) {
+            return std::abs(sample.measuredUtcMilliseconds - start) <= START_ROUNDING_MILLISECONDS;
+        });
         state.held.erase(state.held.begin(), first);
     } else {
         state.held.clear();
@@ -330,9 +336,23 @@ void EpisodeTicks::readAgain(std::span<const EpisodeTick> ticks) {
 bool EpisodeTicks::isComplete(std::int64_t firstTickUtcMilliseconds) const {
     const Reading& state = reading_;
     if (state.isOutOfOrder) return false;
+    // All its ticks were deleted for space.
+    if (bounds_.end == EpisodeEnd::Observed && bounds_.span.toUtcMilliseconds <= firstTickUtcMilliseconds) return true;
     if (!bounds_.started) return isAtLastTick() && state.firstUtcMilliseconds == firstTickUtcMilliseconds;
     if (bounds_.started->anomaly.occurredUtcMilliseconds < firstTickUtcMilliseconds) return true;
-    return state.hasBegun && !state.isMissingTicks && (isAtLastTick() || state.isOver || state.endsAtGap);
+    return hasEveryTick();
+}
+
+bool EpisodeTicks::hasEveryTick() const {
+    const Reading& state = reading_;
+    // An episode's start is saved with one of its own ticks, and deleted with that or later.
+    return bounds_.started && state.hasBegun && !state.isMissingTicks && (isAtLastTick() || state.isOver || state.endsAtGap);
+}
+
+std::optional<EpisodePeak> EpisodeTicks::peak() const {
+    std::optional<EpisodePeak> peak = reading_.found.peak;
+    if (peak) peak->isPartial = !hasEveryTick();
+    return peak;
 }
 
 std::optional<std::int64_t> EpisodeTicks::lastHeld() const {
@@ -418,21 +438,20 @@ void EpisodeFinder::keepObserved(const EpisodeEvent& started, const EpisodeEvent
 
 void EpisodeFinder::keepUnstarted(const EpisodeEvent& stopped) {
     const std::int64_t end = stopped.anomaly.occurredUtcMilliseconds;
-    const std::int64_t firstTick = history_.firstTickUtcMilliseconds.value_or(end);
-    // It held from before the oldest tick saved since its type's previous event and since its generation began.
-    std::int64_t from = firstTick;
+    // It held from before the oldest history saved since its type's previous event and since its generation began.
+    std::int64_t from = history_.firstUtcMilliseconds.value_or(end);
     if (const auto latest = latest_.find(stopped.anomaly.type); latest != latest_.end()) from = std::max(from, latest->second);
     if (const auto beginning = gaps_.findBeginning(end)) from = std::max(from, *beginning);
     const PageCursor position{INT64_MIN, stopped.anomaly.id};
     if (!isInRange({std::min(from, end), end}) || !canBeOnPage(position)) return;
     keep({.stopped = stopped, .position = position,
         .ticks = {{.type = stopped.anomaly.type, .end = EpisodeEnd::Observed,
-            .span = {firstTick, stopped.anomaly.observedUtcMilliseconds + SAVE_DELAY_MILLISECONDS},
+            .span = {history_.firstTickUtcMilliseconds.value_or(end), stopped.anomaly.observedUtcMilliseconds + SAVE_DELAY_MILLISECONDS},
             .next = stopped, .lastTickId = stopped.tickId}, gaps_}});
 }
 
 void EpisodeFinder::keepUnstarted(const LiveEpisode& live) {
-    const TimeSpan span{std::max(live.startedUtcMilliseconds, history_.firstTickUtcMilliseconds.value_or(INT64_MIN)), INT64_MAX};
+    const TimeSpan span{std::max(live.startedUtcMilliseconds, history_.firstUtcMilliseconds.value_or(INT64_MIN)), INT64_MAX};
     // After the others without a start. There is one of each type at most.
     const PageCursor position{INT64_MIN, INT64_MAX - static_cast<std::int64_t>(live.type)};
     if (!isInRange(span) || !canBeOnPage(position)) return;

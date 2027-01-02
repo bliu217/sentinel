@@ -25,8 +25,10 @@ using SteadyClock = std::chrono::steady_clock;
     return {ErrorKind::Unavailable, {}, std::string("History cannot be read: ") + error.what(), ErrorReason::Unreadable};
 }
 
-[[nodiscard]] ProtocolError timedOut() {
-    return {ErrorKind::Unavailable, {}, "The history query exceeded its time limit", ErrorReason::Timeout};
+[[nodiscard]] ProtocolError timedOut(bool isBeingSummarized = false) {
+    std::string message = "The history query exceeded its time limit";
+    if (isBeingSummarized) message += "; older history in its range is still being summarized, and it will be faster after that";
+    return {ErrorKind::Unavailable, {}, std::move(message), ErrorReason::Timeout};
 }
 
 /**
@@ -231,13 +233,22 @@ template<class Item, class CursorOf>
     return {{"type", episode.type}, {"startUtcMs", timeOf(episode.started)},
         {"startState", episode.started ? "Observed" : "NotSaved"}, {"endUtcMs", timeOf(episode.stopped)},
         {"endState", episode.end}, {"lastHeldUtcMs", detail::encodeOptional(episode.lastHeldUtcMilliseconds)},
-        {"peak", episode.peak ? Json{{"percent", episode.peak->percent}, {"utcMs", episode.peak->utcMilliseconds}} : Json(nullptr)},
+        {"peak", episode.peak ? Json{{"percent", episode.peak->percent}, {"utcMs", episode.peak->utcMilliseconds},
+            {"isPartial", episode.peak->isPartial}} : Json(nullptr)},
         {"startProcessContext", contextOf(episode.started)}, {"endProcessContext", contextOf(episode.stopped)}};
 }
 
 [[nodiscard]] Page<storage::GapQuery> parseGapQuery(const Json& params, std::int64_t pageSize) {
     const UtcRange range = requireRange(params, {"cursor", "limit"});
     return selectPage(storage::GapQuery{range.from, range.to}, params, "gaps", pageSize);
+}
+
+[[nodiscard]] Json encodeSpans(const std::vector<storage::HistorySpan>& spans) {
+    Json encoded = Json::array();
+    for (const storage::HistorySpan& span : spans) {
+        encoded.push_back({{"startUtcMs", detail::millis(span.start)}, {"endUtcMs", detail::millis(span.end)}});
+    }
+    return encoded;
 }
 
 [[nodiscard]] Json encodeGap(const storage::MonitoringGap& gap) {
@@ -364,6 +375,26 @@ struct HistoryQueries::Impl {
     [[nodiscard]] bool isPast(SteadyClock::time_point deadline) const { return inputs.steadyNow() >= deadline; }
 
     /**
+     * Answer with what `read` makes of a reader and the fields that tell how the history in `[from, to)` is kept. A
+     * timeout says whether some of it still waits to be summarized.
+     */
+    template<class Read>
+    [[nodiscard]] Json answerWithDetail(std::chrono::system_clock::time_point from, std::chrono::system_clock::time_point to,
+        SteadyClock::time_point deadline, const Read& read) const {
+        const auto reader = open(deadline);
+        // First: what is summarized while the query runs is at worst said to wait still.
+        const std::vector<storage::HistorySpan> waiting = reader->readSpansBeingSummarized(from, to);
+        try {
+            Json result = read(*reader);
+            result["beingSummarized"] = encodeSpans(waiting);
+            return result;
+        } catch (const storage::SQLiteError& error) {
+            if (!waiting.empty() && (error.code() == SQLITE_INTERRUPT || isPast(deadline))) throwRefusal(timedOut(true));
+            throw;
+        }
+    }
+
+    /**
      * Open a fresh read-only connection on which opening, every lock wait, and every read give up
      * once the query's time limit passes. SQLite failures reach `answer`, which tells a timeout apart.
      */
@@ -420,34 +451,39 @@ struct HistoryQueries::Impl {
 
     [[nodiscard]] Json systemSeries(const Json& params, SteadyClock::time_point deadline) const {
         const storage::BucketedRangeQuery query = requireBuckets(requireRange(params, {"bucket"}), params);
-        Json buckets = Json::array();
-        for (const storage::SystemBucket& bucket : open(deadline)->readSystemSeries(query)) {
-            buckets.push_back(encodeBucket(bucket, sampleInterval));
-        }
-        return {{"monitoringState", readState()}, {"buckets", std::move(buckets)}};
+        return answerWithDetail(query.from, query.to, deadline, [&](const storage::SQLiteReader& reader) -> Json {
+            const storage::SystemSeriesResult found = reader.readSystemSeries(query);
+            Json buckets = Json::array();
+            for (const storage::SystemBucket& bucket : found.buckets) buckets.push_back(encodeBucket(bucket, sampleInterval));
+            return {{"monitoringState", readState()}, {"buckets", std::move(buckets)},
+                {"detailDeleted", encodeSpans(found.detailDeleted)}};
+        });
     }
 
     [[nodiscard]] Json processGroupSeries(const Json& params, SteadyClock::time_point deadline) const {
         const UtcRange range = requireRange(params, {"bucket", "groups"});
         const storage::BucketedRangeQuery query = requireBuckets(range, params);
         const std::vector<std::wstring> requested = requireGroups(params);
-        const storage::ProcessGroupSeriesResult found = open(deadline)->readProcessGroupSeries(query, requested);
-        Json groups = Json::array();
-        for (const storage::ProcessGroupSeries& series : found.series) {
-            Json buckets = Json::array();
-            for (const storage::ProcessGroupBucket& bucket : series.buckets) {
-                buckets.push_back(encodeGroupBucket(bucket, sampleInterval));
+        return answerWithDetail(range.from, range.to, deadline, [&](const storage::SQLiteReader& reader) {
+            const storage::ProcessGroupSeriesResult found = reader.readProcessGroupSeries(query, requested);
+            Json groups = Json::array();
+            for (const storage::ProcessGroupSeries& series : found.series) {
+                Json buckets = Json::array();
+                for (const storage::ProcessGroupBucket& bucket : series.buckets) {
+                    buckets.push_back(encodeGroupBucket(bucket, sampleInterval));
+                }
+                groups.push_back({{"name", text::toUtf8(series.name)}, {"buckets", std::move(buckets)}});
             }
-            groups.push_back({{"name", text::toUtf8(series.name)}, {"buckets", std::move(buckets)}});
-        }
-        Json result{{"monitoringState", readState()}, {"groups", std::move(groups)}};
-        if (!found.unsavedGroups.empty()) {
-            result["unsavedGroups"] = encodeNames(found.unsavedGroups);
-            result["savedGroupNames"] = encodeNames(
-                found.savedGroups | std::views::take(detail::HISTORY_MAX_SAVED_GROUP_NAMES));
-            result["savedGroupCount"] = found.savedGroups.size();
-        }
-        return result;
+            Json result{{"monitoringState", readState()}, {"groups", std::move(groups)},
+                {"detailDeleted", encodeSpans(found.detailDeleted)}};
+            if (!found.unsavedGroups.empty()) {
+                result["unsavedGroups"] = encodeNames(found.unsavedGroups);
+                result["savedGroupNames"] = encodeNames(
+                    found.savedGroups | std::views::take(detail::HISTORY_MAX_SAVED_GROUP_NAMES));
+                result["savedGroupCount"] = found.savedGroups.size();
+            }
+            return result;
+        });
     }
 
     [[nodiscard]] Json topProcessGroups(const Json& params, SteadyClock::time_point deadline) const {
@@ -455,17 +491,21 @@ struct HistoryQueries::Impl {
         const storage::ProcessGroupRankingQuery query{range.from, range.to, requireMetric(params),
             boundedLimit(params, detail::HISTORY_MAX_RANKED_GROUPS)};
         const std::int64_t expectedTickCount = expectedTicks(range.from, range.to, sampleInterval);
-        Json groups = Json::array();
-        for (const storage::RankedProcessGroup& group : open(deadline)->readTopProcessGroups(query)) {
-            Json encoded{{"name", text::toUtf8(group.name)}};
-            encodeGroupStatistics(encoded, group.statistics);
-            if (query.metric == storage::ProcessGroupMetric::CpuTime) {
-                encoded["cpuPercentOfRange"] = encodePercentOfRange(group.cpuPercentSum, expectedTickCount);
+        return answerWithDetail(range.from, range.to, deadline, [&](const storage::SQLiteReader& reader) -> Json {
+            const storage::ProcessGroupRanking found = reader.readTopProcessGroups(query);
+            Json groups = Json::array();
+            for (const storage::RankedProcessGroup& group : found.groups) {
+                Json encoded{{"name", text::toUtf8(group.name)}};
+                encodeGroupStatistics(encoded, group.statistics);
+                if (query.metric == storage::ProcessGroupMetric::CpuTime) {
+                    encoded["cpuPercentOfRange"] = encodePercentOfRange(group.cpuPercentSum, expectedTickCount);
+                }
+                groups.push_back(std::move(encoded));
             }
-            groups.push_back(std::move(encoded));
-        }
-        return {{"monitoringState", readState()},
-            {"expectedTickCount", expectedTickCount}, {"groups", std::move(groups)}};
+            return {{"monitoringState", readState()},
+                {"expectedTickCount", expectedTickCount}, {"groups", std::move(groups)},
+                {"detailDeleted", encodeSpans(found.detailDeleted)}};
+        });
     }
 };
 

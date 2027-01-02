@@ -47,7 +47,7 @@ A short run of consecutive **Ticks** that were packed together. Unlike a **Histo
 _Avoid_: chunk, batch, segment
 
 **History summary**:
-The saved statistics of the system and of each **Process group** over one fixed, short stretch of time. It can outlive the **Ticks** it was made from, so a stretch with a summary but no ticks was recorded and has lost only its detail.
+The saved statistics of the system and of each **Process group** over one fixed, short stretch of time. It can outlive the **Ticks** it was made from, so a stretch with a summary but no ticks was recorded and has lost only its detail: its ticks were deleted to save space.
 _Avoid_: rollup, aggregate, total, compressed history
 
 **Process group**:
