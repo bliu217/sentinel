@@ -409,8 +409,10 @@ and `peak` only if three high ones in a row show that the episode went on: a new
 another. Without them, the episode may have lasted longer, with a higher peak. Only the running owner knows whether an
 episode is in progress, and it says so here exactly as in `status`.
 
-An episode's ticks are told by the order they were saved in, not by their times, so setting the system clock back does not
-mix up episodes. If it was set back during an episode, `endUtcMs` and `lastHeldUtcMs` can be earlier than `startUtcMs`.
+An episode's ticks are told by the order they were saved in, not by their times, so an episode whose end was observed is
+right also after the system clock was set back. `endUtcMs` and `lastHeldUtcMs` can then be earlier than `startUtcMs`, and a
+range that covers only the part of the episode past its `endUtcMs` does not include it. When the end is `NotObserved`, a
+recovery after the clock was set back may have left no gap, and then the episode can take in ticks of the next generation.
 
 `systemSeries` summarises system CPU and memory over a time range in buckets:
 
