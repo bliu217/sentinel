@@ -124,7 +124,7 @@ struct StoredEpisode {
     /** Its Stopped event; present exactly when an episode's `end` is Observed. */
     std::optional<StoredAnomaly> stopped;
     EpisodeEnd end{};
-    /** The last saved tick on which it still held, when its end is not Observed; absent when that is unknown. */
+    /** The last saved tick on which it is known to have held, when its end is not Observed; absent when that is unknown. */
     std::optional<std::int64_t> lastHeldUtcMilliseconds;
     /** Over those of its ticks that are still saved with a system sample; absent without any. */
     std::optional<EpisodePeak> peak;

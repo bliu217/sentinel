@@ -1,151 +1,470 @@
 #include "storage/anomaly_episodes.h"
 
+#include "storage/tick_block.h"
+#include "storage/utc_milliseconds.h"
+
 #include <algorithm>
+#include <chrono>
 #include <iterator>
 #include <utility>
 
 namespace sentinel::storage {
 namespace {
 
+using detection::CONFIRMATION_SAMPLES;
 using detection::EventState;
 
-[[nodiscard]] std::int64_t millis(std::chrono::system_clock::time_point time) {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(time.time_since_epoch()).count();
-}
+/** Longer than a tick is saved after its system sample was measured. When it takes longer still, only reading does too. */
+constexpr std::int64_t SAVE_DELAY_MILLISECONDS = 10'000;
 
 [[nodiscard]] std::pair<std::int64_t, std::int64_t> orderOf(const PageCursor& position) {
     return {position.utcMilliseconds, position.id};
 }
 
+/** The first of `gaps` that starts at `utcMilliseconds` or later. */
+[[nodiscard]] std::vector<TimeSpan>::const_iterator findFrom(const std::vector<TimeSpan>& gaps, std::int64_t utcMilliseconds) {
+    return std::ranges::lower_bound(gaps, utcMilliseconds, {}, &TimeSpan::fromUtcMilliseconds);
+}
+
+/** The time that `spans` cover together, in order. Those close to each other become one, and empty ones go. */
+[[nodiscard]] std::vector<TimeSpan> mergeSpans(std::vector<TimeSpan> spans) {
+    std::erase_if(spans, [](const TimeSpan& span) { return span.fromUtcMilliseconds >= span.toUtcMilliseconds; });
+    std::ranges::sort(spans, {}, &TimeSpan::fromUtcMilliseconds);
+    std::vector<TimeSpan> merged;
+    for (const TimeSpan& span : spans) {
+        // Less than a block apart, they can share one, and the ticks between are few.
+        if (!merged.empty() && span.fromUtcMilliseconds - TICK_BLOCK_LENGTH.count() <= merged.back().toUtcMilliseconds) {
+            merged.back().toUtcMilliseconds = std::max(merged.back().toUtcMilliseconds, span.toUtcMilliseconds);
+        } else {
+            merged.push_back(span);
+        }
+    }
+    return merged;
+}
+
+/** Hands each tick, given in order of time, to the episodes whose span it is in. */
+class EpisodeTickSorter {
+public:
+    explicit EpisodeTickSorter(std::span<FoundEpisode* const> episodes) : waiting_(episodes.begin(), episodes.end()) {
+        std::ranges::sort(waiting_, std::ranges::greater{}, &EpisodeTickSorter::firstOf);
+    }
+    void add(const EpisodeTick& tick) {
+        while (!waiting_.empty() && firstOf(waiting_.back()) <= tick.utcMilliseconds) {
+            current_.push_back(waiting_.back());
+            waiting_.pop_back();
+        }
+        std::erase_if(current_, [&tick](const FoundEpisode* episode) {
+            return episode->ticks.bounds().span.toUtcMilliseconds <= tick.utcMilliseconds;
+        });
+        for (FoundEpisode* episode : current_) episode->ticks.add(tick);
+    }
+
+private:
+    [[nodiscard]] static std::int64_t firstOf(const FoundEpisode* episode) {
+        return episode->ticks.bounds().span.fromUtcMilliseconds;
+    }
+
+    /** Those that start later, the next one last. */
+    std::vector<FoundEpisode*> waiting_;
+    /** Few: episodes of one type seldom overlap. */
+    std::vector<FoundEpisode*> current_;
+};
+
+/** At the usual time between ticks, twice as long as they take. */
+constexpr std::int64_t SEARCHED_MILLISECONDS_PER_TICK = 2'000;
+
+/**
+ * Where the ticks of `episodes` are if the clock was set back once during each: some follow its start, and the others
+ * precede its last tick, by no more than their number tells. Nothing for an episode of which too little is known.
+ */
+[[nodiscard]] std::vector<TimeSpan> guessSpans(std::span<FoundEpisode* const> episodes) {
+    std::vector<TimeSpan> spans;
+    for (const FoundEpisode* episode : episodes) {
+        const EpisodeBounds& bounds = episode->ticks.bounds();
+        if (!bounds.started || !bounds.lastTickUtcMilliseconds) continue;
+        const std::int64_t start = bounds.started->anomaly.occurredUtcMilliseconds;
+        const std::int64_t last = *bounds.lastTickUtcMilliseconds + SAVE_DELAY_MILLISECONDS;
+        const std::int64_t length = (bounds.lastTickId - bounds.started->tickId + 1) * SEARCHED_MILLISECONDS_PER_TICK + SAVE_DELAY_MILLISECONDS;
+        spans.push_back({start, start + length});
+        spans.push_back({last - length, last});
+    }
+    return mergeSpans(std::move(spans));
+}
+
+/** Have `episodes` read all ticks within `spans` again, and return those that still miss some. */
+[[nodiscard]] std::vector<FoundEpisode*> readAgainWithin(const std::vector<TimeSpan>& spans, std::span<FoundEpisode* const> episodes,
+    const TickSource& source, std::int64_t firstTickUtcMilliseconds) {
+    std::vector<EpisodeTick> ticks;
+    if (!spans.empty()) source(spans, [&ticks](const EpisodeTick& tick) { ticks.push_back(tick); });
+    std::ranges::sort(ticks, {}, &EpisodeTick::id);
+    std::vector<FoundEpisode*> incomplete;
+    for (FoundEpisode* episode : episodes) {
+        episode->ticks.readAgain(ticks);
+        if (!episode->ticks.isComplete(firstTickUtcMilliseconds)) incomplete.push_back(episode);
+    }
+    return incomplete;
+}
+
 }  // namespace
 
-void EpisodeTicks::add(std::int64_t utcMilliseconds, const telemetry::SystemSample& sample) {
-    if (lowCount_ == detection::CONFIRMATION_SAMPLES) return;
-    const double percent = detection::measureUsagePercent(type_, sample);
-    if (end_ == EpisodeEnd::NotObserved) {
-        if (detection::isHighUsage(type_, percent)) {
-            lowCount_ = 0;
+GenerationGaps::GenerationGaps(const std::vector<MonitoringGap>& gaps) {
+    for (const MonitoringGap& gap : gaps) {
+        const TimeSpan span{millis(gap.start), millis(gap.end)};
+        all_.push_back(span);
+        (gap.cause == GapCause::Suspension ? suspensions_ : ends_).push_back(span);
+    }
+}
+
+const TimeSpan* GenerationGaps::findEnd(std::int64_t fromUtcMilliseconds, std::int64_t toUtcMilliseconds) const {
+    const auto gap = findFrom(ends_, fromUtcMilliseconds);
+    return gap != ends_.end() && gap->fromUtcMilliseconds < toUtcMilliseconds ? &*gap : nullptr;
+}
+
+std::optional<std::int64_t> GenerationGaps::findBeginning(std::int64_t utcMilliseconds) const {
+    const auto later = findFrom(ends_, utcMilliseconds);
+    return later == ends_.begin() ? std::nullopt : std::optional(std::prev(later)->toUtcMilliseconds);
+}
+
+bool GenerationGaps::hasSuspension(std::int64_t fromUtcMilliseconds, std::int64_t toUtcMilliseconds) const {
+    const auto gap = findFrom(suspensions_, fromUtcMilliseconds);
+    return gap != suspensions_.end() && gap->fromUtcMilliseconds < toUtcMilliseconds;
+}
+
+bool GenerationGaps::canSeparate(std::int64_t utcMilliseconds, std::int64_t nextUtcMilliseconds) const {
+    if (nextUtcMilliseconds < utcMilliseconds) return true;
+    // A gap starts at the last tick before it, or later if that time was accounted for already.
+    const auto gap = findFrom(all_, utcMilliseconds);
+    return gap != all_.end() && gap->toUtcMilliseconds <= nextUtcMilliseconds;
+}
+
+void EpisodeTicks::add(const EpisodeTick& tick) {
+    Reading& state = reading_;
+    if (state.isOver || tick.id > bounds_.lastTickId) return;
+    if (bounds_.started && !state.hasBegun) {
+        if (!begin(tick)) return;
+    } else {
+        // Of an earlier time at which the clock showed the same.
+        if (bounds_.started && tick.id <= bounds_.started->tickId) return;
+        if (state.lastId && tick.id <= *state.lastId) {
+            state.isOutOfOrder = true;
+            return;
+        }
+        const bool isNext = state.lastId && tick.id == *state.lastId + 1;
+        if (!isNext && bounds_.started) state.isMissingTicks = true;
+        if (!isNext && !bounds_.started) {
+            // Its Started event went with its tick, so the episode's own ticks all come after the last one missing.
+            state = Reading{.firstUtcMilliseconds = tick.utcMilliseconds, .isOutOfOrder = state.isOutOfOrder};
+        } else if (bounds_.end == EpisodeEnd::NotObserved && gaps_->canSeparate(state.lastUtcMilliseconds, tick.utcMilliseconds)) {
+            state.canBeLaterGeneration = true;
+        }
+        hold(tick);
+    }
+    state.lastId = tick.id;
+    state.lastUtcMilliseconds = tick.utcMilliseconds;
+}
+
+bool EpisodeTicks::begin(const EpisodeTick& tick) {
+    Reading& state = reading_;
+    const EpisodeEvent& started = *bounds_.started;
+    if (tick.id < started.tickId) {
+        if (state.lastId && tick.id <= *state.lastId) return false;
+        state.lastId = tick.id;
+        hold(tick);
+        if (state.held.size() > CONFIRMATION_SAMPLES) state.held.erase(state.held.begin());
+        return false;
+    }
+    if (tick.id == started.tickId) {
+        hold(tick);
+        const auto first = std::ranges::find(state.held, started.anomaly.occurredUtcMilliseconds, &Sample::measuredUtcMilliseconds);
+        state.isMissingTicks = first == state.held.end();
+        // Without the first one, only the last one is sure to be the episode's.
+        state.held.erase(state.held.begin(), state.isMissingTicks && !state.held.empty() ? std::prev(state.held.end()) : first);
+    } else {
+        state.held.clear();
+        state.isMissingTicks = true;
+        hold(tick);
+    }
+    state.hasBegun = true;
+    return true;
+}
+
+void EpisodeTicks::hold(const EpisodeTick& tick) {
+    Reading& state = reading_;
+    if (!tick.system) return;
+    state.held.push_back({.utcMilliseconds = tick.utcMilliseconds, .measuredUtcMilliseconds = millis(tick.system->utcTimestamp),
+        .percent = detection::measureUsagePercent(bounds_.type, *tick.system),
+        .canBeLaterGeneration = std::exchange(state.canBeLaterGeneration, false)});
+    const bool areTicksKnown = !bounds_.started || state.hasBegun;
+    if (areTicksKnown && state.held.size() > CONFIRMATION_SAMPLES) {
+        take(state.held.front());
+        state.held.erase(state.held.begin());
+    }
+}
+
+void EpisodeTicks::take(const Sample& sample) {
+    Reading& state = reading_;
+    if (state.isOver) return;
+    Findings& found = state.found;
+    if (bounds_.end == EpisodeEnd::NotObserved) {
+        if (sample.canBeLaterGeneration) {
+            if (!state.certain) state.certain = found;
+            state.highCount = 0;
+        }
+        if (detection::isHighUsage(bounds_.type, sample.percent)) {
+            state.lowCount = 0;
+            // A later generation would have started an episode of its own, and that event would be saved.
+            if (++state.highCount >= CONFIRMATION_SAMPLES && bounds_.isEveryEventSaved) state.certain.reset();
         } else {
-            if (lowCount_ == 0) lastHeldBeforeLow_ = lastHeld_;
-            if (++lowCount_ == detection::CONFIRMATION_SAMPLES) {
-                // No Stopped event was saved, so these are of a later generation.
-                lastHeld_ = lastHeldBeforeLow_;
-                if (!lastHeld_) peak_.reset();
+            state.highCount = 0;
+            if (state.lowCount == 0) state.lastHeldBeforeLow = found.lastHeld;
+            if (++state.lowCount == CONFIRMATION_SAMPLES) {
+                // The episode's own generation would have stopped it, so these are of a later one.
+                state.isOver = true;
+                if (!state.certain) {
+                    found.lastHeld = state.lastHeldBeforeLow;
+                    if (!found.lastHeld) found.peak.reset();
+                }
                 return;
             }
         }
     }
-    if (end_ != EpisodeEnd::Observed) lastHeld_ = utcMilliseconds;
-    if (!peak_ || percent > peak_->percent) peak_ = EpisodePeak{percent, utcMilliseconds};
+    const std::int64_t utc = sample.utcMilliseconds;
+    found.lastHeld = utc;
+    if (!found.peak || sample.percent > found.peak->percent) found.peak = EpisodePeak{sample.percent, utc};
+    if (!found.times) found.times = TimeSpan{utc, utc};
+    found.times->fromUtcMilliseconds = std::min(found.times->fromUtcMilliseconds, utc);
+    found.times->toUtcMilliseconds = std::max(found.times->toUtcMilliseconds, utc);
 }
 
-EpisodeFinder::EpisodeFinder(const EpisodeQuery& query, const std::vector<MonitoringGap>& gaps,
-    std::optional<std::int64_t> firstTick)
-    : query_(query), firstTick_(firstTick) {
-    for (const MonitoringGap& gap : gaps) {
-        (gap.cause == GapCause::Suspension ? suspensions_ : generationGaps_).push_back({millis(gap.start), millis(gap.end)});
+void EpisodeTicks::finish() {
+    Reading& state = reading_;
+    if (bounds_.started && !state.hasBegun) {
+        state = {};
+        return;
     }
+    if (bounds_.next) {
+        const auto first = std::ranges::find(state.held, bounds_.next->anomaly.occurredUtcMilliseconds, &Sample::measuredUtcMilliseconds);
+        state.held.erase(first, state.held.end());
+    }
+    for (const Sample& sample : state.held) take(sample);
+    state.held.clear();
+    state.endsAtGap = state.certain.has_value();
+    if (state.certain) state.found = *std::exchange(state.certain, std::nullopt);
 }
+
+void EpisodeTicks::readAgain(std::span<const EpisodeTick> ticks) {
+    reading_ = {};
+    const std::int64_t known = bounds_.started ? bounds_.started->tickId : bounds_.lastTickId;
+    auto first = std::ranges::lower_bound(ticks, known, {}, &EpisodeTick::id);
+    if (bounds_.started) {
+        for (std::size_t samples = 1; first != ticks.begin() && samples < CONFIRMATION_SAMPLES;) {
+            if ((--first)->system) ++samples;
+        }
+    } else {
+        while (first != ticks.end() && first != ticks.begin() && std::prev(first)->id == first->id - 1) --first;
+    }
+    for (; first != ticks.end() && first->id <= bounds_.lastTickId && !reading_.isOver; ++first) add(*first);
+    finish();
+}
+
+bool EpisodeTicks::isComplete(std::int64_t firstTickUtcMilliseconds) const {
+    const Reading& state = reading_;
+    if (state.isOutOfOrder) return false;
+    if (!bounds_.started) return isAtLastTick() && state.firstUtcMilliseconds == firstTickUtcMilliseconds;
+    if (bounds_.started->anomaly.occurredUtcMilliseconds < firstTickUtcMilliseconds) return true;
+    return state.hasBegun && !state.isMissingTicks && (isAtLastTick() || state.isOver || state.endsAtGap);
+}
+
+std::optional<std::int64_t> EpisodeTicks::lastHeld() const {
+    return bounds_.end == EpisodeEnd::Observed ? std::nullopt : reading_.found.lastHeld;
+}
+
+std::optional<std::int64_t> FoundEpisode::findLastHeld() const {
+    return ticks.lastHeld() ? ticks.lastHeld() : generationEnd;
+}
+
+bool FoundEpisode::overlaps(const TimeSpan& range) const {
+    std::int64_t first = INT64_MAX;
+    std::int64_t last = INT64_MIN;
+    const auto include = [&](std::int64_t utcMilliseconds) {
+        first = std::min(first, utcMilliseconds);
+        last = std::max(last, utcMilliseconds);
+    };
+    if (const auto& times = ticks.times()) {
+        include(times->fromUtcMilliseconds);
+        include(times->toUtcMilliseconds);
+    } else if (generationEnd) {
+        include(ticks.bounds().started->anomaly.occurredUtcMilliseconds);
+        include(*generationEnd);
+    }
+    return first < range.toUtcMilliseconds && last >= range.fromUtcMilliseconds;
+}
+
+EpisodeFinder::EpisodeFinder(const EpisodeQuery& query, SavedHistory history)
+    : query_(query), range_{millis(query.from), millis(query.to)}, history_(std::move(history)), gaps_(history_.gaps) {}
 
 void EpisodeFinder::add(const EpisodeEvent& event) {
-    const std::int64_t occurred = event.occurredUtcMilliseconds;
-    if (event.state == EventState::Occurred) {
-        keep({.type = event.type, .started = event, .end = EpisodeEnd::Observed, .position = {occurred, event.id},
-            .ticks = {event.type, {occurred, occurred}, EpisodeEnd::Observed}});
+    const detection::EventType type = event.anomaly.type;
+    const std::int64_t occurred = event.anomaly.occurredUtcMilliseconds;
+    if (event.anomaly.state == EventState::Occurred) {
+        // A single moment, without ticks of its own.
+        keep({.position = {occurred, event.anomaly.id}, .ticks = {{.type = type, .started = event}, gaps_}}, {occurred, occurred + 1});
         return;
     }
     std::optional<EpisodeEvent> started;
-    if (const auto open = open_.find(event.type); open != open_.end()) {
+    if (const auto open = open_.find(type); open != open_.end()) {
         started = open->second;
         open_.erase(open);
     }
-    if (event.state == EventState::Started) {
+    if (event.anomaly.state == EventState::Started) {
         // A generation starts an episode again only after it stopped, so one still open is of an earlier generation.
-        if (started) keepUnended(*started, occurred);
-        open_.emplace(event.type, event);
-    } else if (started && findGenerationGap(started->occurredUtcMilliseconds, occurred) == nullptr) {
-        const std::int64_t start = started->occurredUtcMilliseconds;
-        keep({.type = event.type, .started = started, .stopped = event, .end = EpisodeEnd::Observed,
-            .position = {start, started->id}, .ticks = {event.type, {start, occurred}, EpisodeEnd::Observed}});
+        if (started) keepUnended(*started, event);
+        open_.emplace(type, event);
+    } else if (started && isEveryEventSaved(started->anomaly.id, event.anomaly.id)) {
+        // A generation stops only an episode it started, whatever the times of the two.
+        keepObserved(*started, event);
     } else {
-        // Events are deleted oldest first, so usually nothing of an earlier episode is left.
-        if (started) keepUnended(*started, occurred);
+        // Another Started event can have been deleted between them. Events are deleted in order of time, which
+        // leaves an earlier one only after the clock was set back.
+        if (started) keepUnended(*started, event);
         keepUnstarted(event);
     }
-    latest_.insert_or_assign(event.type, occurred);
+    latest_.insert_or_assign(type, occurred);
 }
 
-const TimeSpan* EpisodeFinder::findGenerationGap(std::int64_t fromUtcMilliseconds, std::int64_t toUtcMilliseconds) const {
-    const auto gap = std::ranges::lower_bound(generationGaps_, fromUtcMilliseconds, {}, &TimeSpan::fromUtcMilliseconds);
-    return gap != generationGaps_.end() && gap->fromUtcMilliseconds < toUtcMilliseconds ? &*gap : nullptr;
+bool EpisodeFinder::isEveryEventSaved(std::int64_t fromId, std::int64_t toId) const {
+    const auto& deleted = history_.eventsBeforeDeleted;
+    const auto next = std::ranges::lower_bound(deleted, fromId);
+    return next == deleted.end() || *next >= toId;
+}
+
+void EpisodeFinder::keepObserved(const EpisodeEvent& started, const EpisodeEvent& stopped) {
+    const std::int64_t start = started.anomaly.occurredUtcMilliseconds;
+    const std::int64_t end = stopped.anomaly.occurredUtcMilliseconds;
+    FoundEpisode episode{.stopped = stopped, .position = {start, started.anomaly.id},
+        .ticks = {{.type = started.anomaly.type, .end = EpisodeEnd::Observed,
+            .span = {std::min(start, end), std::max(start, stopped.anomaly.observedUtcMilliseconds) + SAVE_DELAY_MILLISECONDS},
+            .started = started, .next = stopped, .lastTickId = stopped.tickId,
+            .lastTickUtcMilliseconds = stopped.anomaly.observedUtcMilliseconds, .isEveryEventSaved = true}, gaps_}};
+    if (end > start) {
+        keep(std::move(episode), {start, end});
+    } else {
+        // The clock was set back, and how late it got before that only the ticks tell.
+        episode.isOverlapUnsure = true;
+        keepIfAfterCursor(std::move(episode));
+    }
 }
 
 void EpisodeFinder::keepUnstarted(const EpisodeEvent& stopped) {
-    const std::int64_t end = stopped.occurredUtcMilliseconds;
+    const std::int64_t end = stopped.anomaly.occurredUtcMilliseconds;
+    const std::int64_t firstTick = history_.firstTickUtcMilliseconds.value_or(end);
     // It held from before the oldest tick saved since its type's previous event and since its generation began.
-    std::int64_t from = firstTick_.value_or(end);
-    if (const auto latest = latest_.find(stopped.type); latest != latest_.end()) from = std::max(from, latest->second);
-    const auto later = std::ranges::lower_bound(generationGaps_, end, {}, &TimeSpan::fromUtcMilliseconds);
-    if (later != generationGaps_.begin()) from = std::max(from, std::prev(later)->toUtcMilliseconds);
-    keep({.type = stopped.type, .stopped = stopped, .end = EpisodeEnd::Observed, .position = {INT64_MIN, stopped.id},
-        .ticks = {stopped.type, {std::min(from, end), end}, EpisodeEnd::Observed}});
+    std::int64_t from = firstTick;
+    if (const auto latest = latest_.find(stopped.anomaly.type); latest != latest_.end()) from = std::max(from, latest->second);
+    if (const auto beginning = gaps_.findBeginning(end)) from = std::max(from, *beginning);
+    keep({.stopped = stopped, .position = {INT64_MIN, stopped.anomaly.id},
+        .ticks = {{.type = stopped.anomaly.type, .end = EpisodeEnd::Observed,
+            .span = {firstTick, stopped.anomaly.observedUtcMilliseconds + SAVE_DELAY_MILLISECONDS},
+            .next = stopped, .lastTickId = stopped.tickId}, gaps_}}, {std::min(from, end), end});
 }
 
 void EpisodeFinder::keepUnstarted(const LiveEpisode& live) {
-    const std::int64_t from = std::max(live.startedUtcMilliseconds, firstTick_.value_or(INT64_MIN));
+    const TimeSpan span{std::max(live.startedUtcMilliseconds, history_.firstTickUtcMilliseconds.value_or(INT64_MIN)), INT64_MAX};
     // After the others without a start. There is one of each type at most.
     const std::int64_t place = INT64_MAX - static_cast<std::int64_t>(live.type);
-    keep({.type = live.type, .end = EpisodeEnd::InProgress, .position = {INT64_MIN, place},
-        .ticks = {live.type, {from, INT64_MAX}, EpisodeEnd::InProgress}});
+    keep({.position = {INT64_MIN, place}, .ticks = {{.type = live.type, .end = EpisodeEnd::InProgress, .span = span,
+        .lastTickId = history_.lastTickId}, gaps_}}, span);
 }
 
-void EpisodeFinder::keepUnended(const EpisodeEvent& started, std::int64_t nextUtcMilliseconds) {
-    const std::int64_t start = started.occurredUtcMilliseconds;
-    // After the clock went back, a later event says nothing about when this one's generation ended.
-    std::int64_t end = nextUtcMilliseconds > start ? nextUtcMilliseconds : INT64_MAX;
-    std::optional<std::int64_t> generationEnd;
-    if (const TimeSpan* gap = findGenerationGap(start, end)) {
-        // A gap starts at the last tick before it.
-        end = gap->fromUtcMilliseconds + 1;
-        const auto suspension = std::ranges::lower_bound(suspensions_, start, {}, &TimeSpan::fromUtcMilliseconds);
-        if (suspension == suspensions_.end() || suspension->fromUtcMilliseconds >= end) generationEnd = gap->fromUtcMilliseconds;
+void EpisodeFinder::keepUnended(const EpisodeEvent& started, const std::optional<EpisodeEvent>& next) {
+    const std::int64_t start = started.anomaly.occurredUtcMilliseconds;
+    TimeSpan span{start, INT64_MAX};
+    // After the clock was set back, a later event says nothing about when this one's generation ended.
+    std::int64_t nextOccurred = INT64_MAX;
+    if (next && next->anomaly.occurredUtcMilliseconds > start) {
+        nextOccurred = next->anomaly.occurredUtcMilliseconds;
+        span.toUtcMilliseconds = next->anomaly.observedUtcMilliseconds + SAVE_DELAY_MILLISECONDS;
     }
-    keep({.type = started.type, .started = started, .end = EpisodeEnd::NotObserved, .position = {start, started.id},
-        .ticks = {started.type, {start, end}, EpisodeEnd::NotObserved}, .generationEnd = generationEnd,
-        .isOverlapUnsure = start < millis(query_.from)});
+    std::optional<std::int64_t> generationEnd;
+    if (const TimeSpan* gap = gaps_.findEnd(start, nextOccurred)) {
+        // Far enough to see that the gap follows the episode's ticks.
+        span.toUtcMilliseconds = std::min(span.toUtcMilliseconds, gap->toUtcMilliseconds + TICK_BLOCK_LENGTH.count());
+        // A gap starts at the last tick before it.
+        if (!gaps_.hasSuspension(start, gap->fromUtcMilliseconds + 1)) generationEnd = gap->fromUtcMilliseconds;
+    }
+    if (start >= range_.toUtcMilliseconds) return;
+    keepIfAfterCursor({.position = {start, started.anomaly.id},
+        .ticks = {{.type = started.anomaly.type, .end = EpisodeEnd::NotObserved, .span = span, .started = started, .next = next,
+            .lastTickId = next ? next->tickId : history_.lastTickId,
+            .lastTickUtcMilliseconds = next ? std::optional(next->anomaly.observedUtcMilliseconds) : history_.lastTickUtcMilliseconds,
+            .isEveryEventSaved = isEveryEventSaved(started.anomaly.id, next ? next->anomaly.id : INT64_MAX)}, gaps_},
+        .generationEnd = generationEnd, .isOverlapUnsure = start < range_.fromUtcMilliseconds});
 }
 
-void EpisodeFinder::keep(FoundEpisode episode) {
-    if (query_.after && orderOf(episode.position) <= orderOf(*query_.after)) return;
-    const TimeSpan& span = episode.ticks.span();
-    const bool startsInRange = span.fromUtcMilliseconds >= millis(query_.from);
-    if (span.fromUtcMilliseconds >= millis(query_.to)) return;
-    if (!startsInRange && span.toUtcMilliseconds <= millis(query_.from)) return;
-    found_.push_back(std::move(episode));
+void EpisodeFinder::keep(FoundEpisode episode, const TimeSpan& span) {
+    const bool startsInRange = span.fromUtcMilliseconds >= range_.fromUtcMilliseconds;
+    if (span.fromUtcMilliseconds >= range_.toUtcMilliseconds) return;
+    if (!startsInRange && span.toUtcMilliseconds <= range_.fromUtcMilliseconds) return;
+    keepIfAfterCursor(std::move(episode));
 }
 
-std::vector<FoundEpisode> EpisodeFinder::finish(const std::vector<LiveEpisode>& live, const std::vector<LiveEpisode>& savedLive) {
-    for (const LiveEpisode& episode : savedLive) {
+void EpisodeFinder::keepIfAfterCursor(FoundEpisode episode) {
+    if (!query_.after || orderOf(episode.position) > orderOf(*query_.after)) found_.push_back(std::move(episode));
+}
+
+std::vector<FoundEpisode> EpisodeFinder::finish(const LiveSightings& live) {
+    for (const LiveEpisode& episode : live.before.saved) {
         const bool isSelected = query_.types.empty() || std::ranges::find(query_.types, episode.type) != query_.types.end();
         const auto latest = latest_.find(episode.type);
         // Its Started event was saved, so when it is not among the events, it was deleted since.
         if (isSelected && (latest == latest_.end() || latest->second < episode.startedUtcMilliseconds)) keepUnstarted(episode);
     }
     for (const auto& [type, started] : open_) {
-        const std::int64_t start = started.occurredUtcMilliseconds;
-        const bool isLive = std::ranges::any_of(live, [&](const LiveEpisode& episode) {
-            return episode.type == type && episode.startedUtcMilliseconds == start;
-        });
-        if (isLive) {
-            keep({.type = type, .started = started, .end = EpisodeEnd::InProgress, .position = {start, started.id},
-                .ticks = {type, {start, INT64_MAX}, EpisodeEnd::InProgress}});
-        } else {
-            keepUnended(started, INT64_MAX);
+        const std::int64_t start = started.anomaly.occurredUtcMilliseconds;
+        // An episode that was in progress when the events were read is in one of these: it takes several sampling
+        // passes to start one and end it again.
+        const bool isLive = std::ranges::any_of(
+            std::initializer_list<const std::vector<LiveEpisode>*>{&live.before.saved, &live.before.beingSaved, &live.after.saved, &live.after.beingSaved},
+            [&](const std::vector<LiveEpisode>* episodes) {
+                return std::ranges::any_of(*episodes, [&](const LiveEpisode& episode) {
+                    return episode.type == started.anomaly.type && episode.startedUtcMilliseconds == start;
+                });
+            });
+        if (!isLive) {
+            keepUnended(started, std::nullopt);
+            continue;
         }
+        // After the clock was set back, it goes on at times before its start.
+        const TimeSpan span{std::min(start, history_.lastTickUtcMilliseconds.value_or(start)), INT64_MAX};
+        keep({.position = {start, started.anomaly.id}, .ticks = {{.type = type, .end = EpisodeEnd::InProgress,
+            .span = {start, INT64_MAX}, .started = started, .lastTickId = history_.lastTickId,
+            .lastTickUtcMilliseconds = history_.lastTickUtcMilliseconds}, gaps_}}, span);
     }
     open_.clear();
     std::ranges::sort(found_, {}, [](const FoundEpisode& episode) { return orderOf(episode.position); });
     return std::move(found_);
+}
+
+void readEpisodeTicks(std::span<FoundEpisode* const> episodes, const TickSource& source,
+    std::optional<std::int64_t> firstTickUtcMilliseconds) {
+    std::vector<TimeSpan> spans;
+    for (const FoundEpisode* episode : episodes) spans.push_back(episode->ticks.bounds().span);
+    spans = mergeSpans(std::move(spans));
+    if (spans.empty() || !firstTickUtcMilliseconds) return;
+    EpisodeTickSorter sorter(episodes);
+    source(spans, [&sorter](const EpisodeTick& tick) { sorter.add(tick); });
+    std::vector<FoundEpisode*> incomplete;
+    for (FoundEpisode* episode : episodes) {
+        if (episode->ticks.bounds().lastTickId == 0) continue; // A single moment, without ticks.
+        episode->ticks.finish();
+        if (!episode->ticks.isComplete(*firstTickUtcMilliseconds)) incomplete.push_back(episode);
+    }
+    // The clock was set back during these.
+    if (!incomplete.empty()) incomplete = readAgainWithin(guessSpans(incomplete), incomplete, source, *firstTickUtcMilliseconds);
+    // The ticks still missing can be anywhere, or deleted.
+    if (!incomplete.empty()) {
+        static_cast<void>(readAgainWithin({{*firstTickUtcMilliseconds, INT64_MAX}}, incomplete, source, *firstTickUtcMilliseconds));
+    }
 }
 
 }  // namespace sentinel::storage

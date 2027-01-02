@@ -4,6 +4,7 @@
 #include "storage/format_version.h"
 #include "storage/tick_block.h"
 #include "storage/tick_block_unpacker.h"
+#include "storage/utc_milliseconds.h"
 #include "sentinel/telemetry/process_aggregator.h"
 #include "sentinel/text_encoding.h"
 
@@ -115,14 +116,6 @@ void execute(sqlite3* db, const char* sql) {
         sqlite3_free(message);
         throw SqliteError(db, "execute SQL");
     }
-}
-
-[[nodiscard]] std::int64_t millis(Clock::time_point time) {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(time.time_since_epoch()).count();
-}
-
-[[nodiscard]] Clock::time_point fromMillis(std::int64_t value) {
-    return Clock::time_point{std::chrono::milliseconds(value)};
 }
 
 [[nodiscard]] std::int64_t scalar(sqlite3* db, const char* sql) {
@@ -2390,76 +2383,50 @@ namespace {
 
 /** Give `finder` every event that `query` may need, in the order they were saved, which the clock cannot change. */
 void readEpisodeEvents(sqlite3* db, const EpisodeQuery& query, EpisodeFinder& finder) {
-    Statement events(db, ("SELECT id,event_type,state,value,occurred_utc_ms,observed_utc_ms FROM anomalies" +
+    Statement events(db, ("SELECT id,event_type,state,value,occurred_utc_ms,observed_utc_ms,tick_id FROM anomalies" +
         typeCondition(query.types) + " ORDER BY id").c_str());
-    while (events.stepRow()) {
-        const StoredAnomaly event = readAnomalyRow(events);
-        finder.add({event.id, event.type, event.state, event.value, event.occurredUtcMilliseconds, event.observedUtcMilliseconds});
-    }
+    while (events.stepRow()) finder.add({sqlite3_column_int64(events.get(), 6), readAnomalyRow(events)});
 }
 
-/** The stretches of time that the ticks of `episodes` cover together, in order. Those close to each other are one. */
-[[nodiscard]] std::vector<TimeSpan> mergeSpans(std::span<FoundEpisode* const> episodes) {
-    std::vector<TimeSpan> spans;
-    for (const FoundEpisode* episode : episodes) {
-        const TimeSpan& span = episode->ticks.span();
-        if (span.fromUtcMilliseconds < span.toUtcMilliseconds) spans.push_back(span);
-    }
-    std::ranges::sort(spans, {}, &TimeSpan::fromUtcMilliseconds);
-    std::vector<TimeSpan> merged;
-    for (const TimeSpan& span : spans) {
-        // Less than a block apart, they can share one, and the ticks between are few.
-        if (!merged.empty() && span.fromUtcMilliseconds - TICK_BLOCK_LENGTH.count() <= merged.back().toUtcMilliseconds) {
-            merged.back().toUtcMilliseconds = std::max(merged.back().toUtcMilliseconds, span.toUtcMilliseconds);
-        } else {
-            merged.push_back(span);
-        }
-    }
-    return merged;
+/** The highest id that a row of `table` was ever given, deleted or not, or 0 when it never had any. */
+[[nodiscard]] std::int64_t readLastId(sqlite3* db, const std::string& table) {
+    Statement query(db, "SELECT seq FROM sqlite_sequence WHERE name=?1");
+    query.bind(1, table);
+    return query.stepRow() ? sqlite3_column_int64(query.get(), 0) : 0;
 }
 
-/** When an episode whose end is not Observed was last seen: on its last tick, or else as far as gaps tell. */
-[[nodiscard]] std::optional<std::int64_t> findLastHeld(const FoundEpisode& episode) {
-    return episode.ticks.lastHeld() ? episode.ticks.lastHeld() : episode.generationEnd;
+/** As `SavedHistory::eventsBeforeDeleted`. Deleting the oldest leaves none, so there seldom are any. */
+[[nodiscard]] std::vector<std::int64_t> findEventsBeforeDeleted(sqlite3* db) {
+    std::vector<std::int64_t> output;
+    Statement saved(db, "SELECT count(*),min(id),max(id) FROM anomalies");
+    if (!saved.stepRow() || sqlite3_column_int64(saved.get(), 0) == 0) return output;
+    const std::int64_t last = sqlite3_column_int64(saved.get(), 2);
+    if (sqlite3_column_int64(saved.get(), 0) != last - sqlite3_column_int64(saved.get(), 1) + 1) {
+        Statement events(db, "SELECT id FROM anomalies a WHERE id<?1 "
+            "AND NOT EXISTS (SELECT 1 FROM anomalies b WHERE b.id=a.id+1) ORDER BY id");
+        events.bind(1, last);
+        while (events.stepRow()) output.push_back(sqlite3_column_int64(events.get(), 0));
+    }
+    if (last < readLastId(db, "anomalies")) output.push_back(last);
+    return output;
 }
 
-/** Hands each tick, given in order of time, to the episodes it belongs to. */
-class EpisodeTickSorter {
-public:
-    explicit EpisodeTickSorter(std::span<FoundEpisode* const> episodes) : waiting_(episodes.begin(), episodes.end()) {
-        std::ranges::sort(waiting_, std::ranges::greater{}, &EpisodeTickSorter::firstOf);
-    }
-    void add(std::int64_t utcMilliseconds, const telemetry::SystemSample& sample) {
-        while (!waiting_.empty() && firstOf(waiting_.back()) <= utcMilliseconds) {
-            current_.push_back(waiting_.back());
-            waiting_.pop_back();
-        }
-        std::erase_if(current_, [utcMilliseconds](const FoundEpisode* episode) {
-            return episode->ticks.span().toUtcMilliseconds <= utcMilliseconds;
-        });
-        for (FoundEpisode* episode : current_) episode->ticks.add(utcMilliseconds, sample);
-    }
+[[nodiscard]] SavedHistory readSavedHistory(sqlite3* db) {
+    return {.gaps = readAllGaps(db), .firstTickUtcMilliseconds = findFirstTickTime(db), .lastTickId = readLastId(db, "ticks"),
+        .lastTickUtcMilliseconds = readTime(db, "SELECT utc_ms FROM ticks WHERE id=(SELECT seq FROM sqlite_sequence WHERE name='ticks')"),
+        .eventsBeforeDeleted = findEventsBeforeDeleted(db)};
+}
 
-private:
-    [[nodiscard]] static std::int64_t firstOf(const FoundEpisode* episode) { return episode->ticks.span().fromUtcMilliseconds; }
-
-    /** Those that start later, the next one last. */
-    std::vector<FoundEpisode*> waiting_;
-    /** Few: episodes of one type follow each other. */
-    std::vector<FoundEpisode*> current_;
-};
-
-/** Read the ticks of `episodes`, packed or not, each once however many episodes it belongs to. */
-void readEpisodeTicks(sqlite3* db, std::span<FoundEpisode* const> episodes, const std::function<bool()>* shouldStop) {
-    const std::vector<TimeSpan> spans = mergeSpans(episodes);
-    if (spans.empty()) return;
+/** Give the ticks saved within `spans`, packed or not, to `use`, as a `TickSource` does. */
+void readTicksWithin(sqlite3* db, const std::function<bool()>* shouldStop, const std::vector<TimeSpan>& spans,
+    const std::function<void(const EpisodeTick&)>& use) {
     PackedTickReader packedTicks(db, {.fromUtcMilliseconds = spans.front().fromUtcMilliseconds,
         .toUtcMilliseconds = spans.back().toUtcMilliseconds, .extent = TickBlockExtent::SystemSamples, .isReadToEnd = true,
         .wanted = spans}, shouldStop);
-    EpisodeTickSorter sorter(episodes);
-    const auto addPackedBefore = [&](TickPosition position) {
+    const auto usePackedBefore = [&](TickPosition position) {
         while (const auto packed = packedTicks.takeBefore(position)) {
-            if (const auto& system = packed->tick.system) sorter.add(packed->tick.utcMilliseconds, unpackSystemSample(*system));
+            const PackedTick& tick = packed->tick;
+            use({tick.id, tick.utcMilliseconds, tick.system ? std::optional(unpackSystemSample(*tick.system)) : std::nullopt});
         }
     };
     Statement rows(db, "SELECT " TICK_COLUMNS " FROM ticks WHERE utc_ms>=?1 AND utc_ms<?2 ORDER BY utc_ms,id");
@@ -2468,12 +2435,12 @@ void readEpisodeTicks(sqlite3* db, std::span<FoundEpisode* const> episodes, cons
         rows.bind(2, span.toUtcMilliseconds);
         while (rows.stepRow()) {
             sqlite3_stmt* const row = rows.get();
-            const std::int64_t utc = sqlite3_column_int64(row, TickColumn::UTC);
-            if (!packedTicks.isAtEnd()) addPackedBefore({utc, sqlite3_column_int64(row, TickColumn::ID)});
-            if (const auto system = readSystemSample(rows)) sorter.add(utc, *system);
+            const TickPosition position{sqlite3_column_int64(row, TickColumn::UTC), sqlite3_column_int64(row, TickColumn::ID)};
+            if (!packedTicks.isAtEnd()) usePackedBefore(position);
+            use({position.second, position.first, readSystemSample(rows)});
         }
         rows.reset();
-        addPackedBefore({span.toUtcMilliseconds, INT64_MIN});
+        usePackedBefore({span.toUtcMilliseconds, INT64_MIN});
     }
 }
 
@@ -2481,43 +2448,39 @@ void readEpisodeTicks(sqlite3* db, std::span<FoundEpisode* const> episodes, cons
 
 std::vector<StoredEpisode> SQLiteReader::readEpisodes(const EpisodeQuery& query) const {
     std::vector<StoredEpisode> output;
-    // Asked before and after, an episode that was in progress when the events were read is in one of the answers:
-    // it takes several sampling passes to start one and end it again.
-    const LiveEpisodes liveBefore = query.readLive ? query.readLive() : LiveEpisodes{};
+    // An empty range overlaps nothing.
+    if (query.from >= query.to) return output;
+    const auto readLive = [&query] { return query.readLive ? query.readLive() : LiveEpisodes{}; };
+    LiveSightings live{.before = readLive()};
     const ReadSnapshot snapshot(db_);
-    EpisodeFinder finder(query, readAllGaps(db_), findFirstTickTime(db_));
+    const SavedHistory history = readSavedHistory(db_);
+    EpisodeFinder finder(query, history);
     readEpisodeEvents(db_, query, finder);
-    const LiveEpisodes liveAfter = query.readLive ? query.readLive() : LiveEpisodes{};
-    std::vector<LiveEpisode> live;
-    for (const auto* episodes : {&liveBefore.saved, &liveBefore.beingSaved, &liveAfter.saved, &liveAfter.beingSaved}) {
-        live.insert(live.end(), episodes->begin(), episodes->end());
-    }
-    std::vector<FoundEpisode> found = finder.finish(live, liveBefore.saved);
-    const std::int64_t from = millis(query.from);
+    live.after = readLive();
+    std::vector<FoundEpisode> found = finder.finish(live);
     const auto readTicksOf = [&](bool isOverlapUnsure) {
         std::vector<FoundEpisode*> episodes;
         for (FoundEpisode& episode : found) {
             if (episode.isOverlapUnsure == isOverlapUnsure) episodes.push_back(&episode);
         }
-        readEpisodeTicks(db_, episodes, shouldStop_.get());
+        readEpisodeTicks(episodes, std::bind_front(readTicksWithin, db_, shouldStop_.get()), history.firstTickUtcMilliseconds);
     };
     readTicksOf(true);
-    std::erase_if(found, [from](const FoundEpisode& episode) {
-        return episode.isOverlapUnsure && findLastHeld(episode).value_or(INT64_MIN) < from;
-    });
+    const TimeSpan range{millis(query.from), millis(query.to)};
+    std::erase_if(found, [&range](const FoundEpisode& episode) { return episode.isOverlapUnsure && !episode.overlaps(range); });
     if (std::cmp_greater(found.size(), query.limit)) found.erase(found.begin() + static_cast<std::ptrdiff_t>(query.limit), found.end());
     readTicksOf(false);
     AnomalyContextReader context(db_);
     const auto readEvent = [&context](const std::optional<EpisodeEvent>& event) -> std::optional<StoredAnomaly> {
         if (!event) return std::nullopt;
-        StoredAnomaly stored{.id = event->id, .type = event->type, .state = event->state, .value = event->value,
-            .occurredUtcMilliseconds = event->occurredUtcMilliseconds, .observedUtcMilliseconds = event->observedUtcMilliseconds};
+        StoredAnomaly stored = event->anomaly;
         context.read(stored);
         return stored;
     };
     for (const FoundEpisode& episode : found) {
-        output.push_back({.type = episode.type, .started = readEvent(episode.started), .stopped = readEvent(episode.stopped),
-            .end = episode.end, .lastHeldUtcMilliseconds = findLastHeld(episode), .peak = episode.ticks.peak(), .position = episode.position});
+        const EpisodeBounds& bounds = episode.ticks.bounds();
+        output.push_back({.type = bounds.type, .started = readEvent(bounds.started), .stopped = readEvent(episode.stopped),
+            .end = bounds.end, .lastHeldUtcMilliseconds = episode.findLastHeld(), .peak = episode.ticks.peak(), .position = episode.position});
     }
     return output;
 }

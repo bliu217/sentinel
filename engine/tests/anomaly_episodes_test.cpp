@@ -190,6 +190,7 @@ TEST_F(AnomalyEpisodesTest, AnEpisodeThatOverlapsTheRangeIsReturnedWholeWithTheP
     EXPECT_EQ(episodesIn(119, 1'000), whole) << "its last second";
     EXPECT_EQ(episodesIn(0, 110), json::array()) << "the range ends as it starts";
     EXPECT_EQ(episodesIn(120, 1'000), json::array()) << "the range starts as it ends";
+    EXPECT_EQ(episodesIn(115, 115), json::array()) << "an empty range";
 }
 
 TEST_F(AnomalyEpisodesTest, EpisodesOfTheSameTypeStayApartAndOfDifferentTypesMayOverlap) {
@@ -295,6 +296,61 @@ TEST_F(AnomalyEpisodesTest, MalformedParametersAreRefused) {
     }
     return outlines;
 }
+
+/** Pack every whole 5 minutes of ticks that ended by `before`. */
+void packBefore(SQLiteStore& store, seconds before) {
+    while (const auto run = store.findPackableTicks(std::chrono::system_clock::time_point{before}, 5min)) {
+        ASSERT_TRUE(store.packTicks(*run).value_or(0) > 0);
+    }
+}
+
+/** Ask for episodes of a database without an owner of its own; an error answers only its kind and reason. */
+[[nodiscard]] json askDirectly(const std::filesystem::path& database, const json& params,
+    detail::HistoryInputs inputs = {.timeLimit = 1min}, std::function<LiveEpisodes()> readLive = {}) {
+    const HistoryQueries history(database, [] { return MonitoringState::Operating; }, 1s, std::move(inputs), std::move(readLive));
+    const auto answer = history.answer("episodes", params).value();
+    if (const auto* error = std::get_if<ProtocolError>(&answer)) return {{"kind", error->kind == ErrorKind::Unavailable},
+        {"timeout", error->reason == ErrorReason::Timeout}, {"unreadable", error->reason == ErrorReason::Unreadable}};
+    return std::get<json>(answer);
+}
+
+/** Also asks about history that is packed, for what depends on which ticks an episode has. */
+class AnomalyEpisodeTicksTest : public AnomalyEpisodesTest {
+protected:
+    /** The outline of the episodes between two seconds, which must be the same once every tick is packed. */
+    [[nodiscard]] json outlineHoweverPacked(int from, int to) {
+        const auto live = owner ? owner->monitor.liveEpisodes() : LiveEpisodes{};
+        owner.reset();
+        const auto packed = directory / "packed.db";
+        std::filesystem::copy_file(database, packed, std::filesystem::copy_options::overwrite_existing);
+        {
+            SQLiteStore store(packed);
+            packBefore(store, 100'000s);
+        }
+        EXPECT_EQ(readInteger(packed, "SELECT count(*) FROM ticks"), 0);
+        const json range{{"from", from * 1'000}, {"to", to * 1'000}};
+        const auto readLive = [&live] { return live; };
+        const json episodes = askDirectly(database, range, {.timeLimit = 1min}, readLive).at("episodes");
+        EXPECT_EQ(askDirectly(packed, range, {.timeLimit = 1min}, readLive).at("episodes"), episodes);
+        return outline(episodes);
+    }
+    /** Fail to save the tick of `second`, which is saved once the machine has slept until `wakeUp`. */
+    void recoverWhileAsleep(int second, int wakeUp) {
+        isSavingRefused = true;
+        passAt(second, 95);
+        sleepUntil(wakeUp);
+        isSavingRefused = false;
+    }
+    void sleepUntil(int wakeUp) {
+        notifyPower(detail::PowerEvent::Suspend);
+        now = std::chrono::steady_clock::time_point{seconds(wakeUp)};
+        notifyPower(detail::PowerEvent::Resume);
+    }
+    /** Run passes in `[first, last)` that neither start nor stop an episode. */
+    void unsteadyPassesAt(int first, int last) {
+        for (int second = first; second < last; ++second) passAt(second, second % 2 != 0 ? 99.9 : 20);
+    }
+};
 
 TEST_F(AnomalyEpisodesTest, AnEpisodeInProgressSaysSoUntilItsEndIsSaved) {
     passesAt(100, 102, 95);
@@ -412,6 +468,123 @@ TEST_F(AnomalyEpisodesTest, AnEpisodeWithoutAnObservedEndStopsBeforeTheNextGener
     EXPECT_EQ(episodesIn(1'000, 10'000), json::array());
 }
 
+TEST_F(AnomalyEpisodeTicksTest, AnEpisodeTakesNothingFromAGenerationThatBeganWhileTheMachineSlept) {
+    passesAt(100, 110, 95);
+    recoverWhileAsleep(110, 2000);
+    unsteadyPassesAt(2000, 2100); // The new generation never confirms an episode, nor that it has none.
+    passesAt(2100, 2110, 20);
+    EXPECT_EQ(outlineHoweverPacked(0, 10'000), json::parse(R"([[100000, null, "NotObserved", 110000, 95.0]])"));
+    EXPECT_EQ(outlineHoweverPacked(1'000, 10'000), json::array());
+}
+
+TEST_F(AnomalyEpisodeTicksTest, AnEpisodeThatWentOnAfterASuspensionKeepsItsLaterTicksWhenItsEndIsLost) {
+    passesAt(100, 110, 95);
+    sleepUntil(2000);
+    passesAt(2000, 2005, 97); // A new generation would have started an episode of its own here.
+    unsteadyPassesAt(2005, 2010);
+    EXPECT_EQ(outlineHoweverPacked(0, 10'000), json::parse(R"([[100000, null, "InProgress", 2009000, 99.9]])"));
+    startOwner();
+    passesAt(2030, 2035, 20);
+    EXPECT_EQ(outlineHoweverPacked(0, 10'000), json::parse(R"([[100000, null, "NotObserved", 2009000, 99.9]])"));
+}
+
+TEST_F(AnomalyEpisodeTicksTest, AnEpisodeWithoutAnObservedEndIsOnlySaidToHaveHeldForAsLongAsIsKnown) {
+    passesAt(100, 110, 95);
+    sleepUntil(2000);
+    unsteadyPassesAt(2000, 2010); // Of the same generation, but a recovery meanwhile would have left the same.
+    startOwner();
+    passesAt(2030, 2035, 20);
+    EXPECT_EQ(outlineHoweverPacked(0, 10'000), json::parse(R"([[100000, null, "NotObserved", 109000, 95.0]])"));
+}
+
+TEST_F(AnomalyEpisodeTicksTest, AnObservedEpisodeStaysWholeWhenTheClockGoesBackOverIt) {
+    passesAt(1100, 1120, 95);
+    passesAt(1120, 1125, 20);
+    clockOffset = -1000s;
+    now = std::chrono::steady_clock::time_point{2105s};
+    startOwner();
+    passesAt(2105, 2110, 20);
+    isSavingRefused = true;
+    passAt(2110, 20);
+    isSavingRefused = false;
+    passesAt(2111, 2114, 20); // The gap of this recovery lies within the times of the episode.
+    EXPECT_EQ(outlineHoweverPacked(0, 10'000), json::parse(R"([[1100000, 1120000, "Observed", null, 95.0]])"));
+}
+
+TEST_F(AnomalyEpisodeTicksTest, AnEpisodeHasNoTicksThatWereSavedAfterItAtItsTimes) {
+    passesAt(1100, 1120, 95);
+    passesAt(1120, 1200, 20);
+    clockOffset = -100s;
+    passesAt(1200, 1210, 20);
+    passAt(1210, 100);
+    passesAt(1211, 1215, 20);
+    EXPECT_EQ(outlineHoweverPacked(0, 10'000), json::parse(R"([[1100000, 1120000, "Observed", null, 95.0]])"));
+}
+
+TEST_F(AnomalyEpisodeTicksTest, AnEpisodeHasNoTicksThatWereSavedBeforeItAtItsTimes) {
+    passesAt(1100, 1110, 20);
+    passAt(1110, 100);
+    passesAt(1111, 1200, 20);
+    clockOffset = -100s;
+    passesAt(1200, 1205, 20);
+    passesAt(1205, 1215, 95);
+    passesAt(1215, 1220, 20);
+    EXPECT_EQ(outlineHoweverPacked(0, 1'110), json::parse(R"([[1105000, 1115000, "Observed", null, 95.0]])"));
+}
+
+TEST_F(AnomalyEpisodeTicksTest, AnEpisodeKeepsItsTicksFromBeforeAndAfterTheClockGoesBack) {
+    passesAt(1100, 1120, 95);
+    clockOffset = -100s;
+    passesAt(1120, 1150, 99);
+    const json inProgress = json::parse(R"([[1100000, null, "InProgress", 1049000, 99.0]])");
+    EXPECT_EQ(outline(episodesIn(0, 10'000)), inProgress);
+    EXPECT_EQ(outline(episodesIn(1'040, 1'050)), inProgress) << "where it is now";
+
+    passesAt(1150, 1155, 20);
+    const json observed = json::parse(R"([[1100000, 1050000, "Observed", null, 99.0]])");
+    EXPECT_EQ(outlineHoweverPacked(0, 10'000), observed);
+    for (const auto& [from, to] : {std::pair{1'020, 1'050}, std::pair{1'115, 1'200}}) {
+        EXPECT_EQ(outlineHoweverPacked(from, to), observed) << from;
+    }
+    EXPECT_EQ(outlineHoweverPacked(1'120, 1'200), json::array());
+    EXPECT_EQ(outlineHoweverPacked(0, 1'020), json::array());
+}
+
+TEST_F(AnomalyEpisodeTicksTest, AnEpisodeWhoseEndIsLostKeepsItsTicksFromAfterTheClockGoesBack) {
+    passesAt(1100, 1120, 95);
+    clockOffset = -100s;
+    passesAt(1120, 1150, 99);
+    startOwner();
+    passesAt(1160, 1165, 20);
+    EXPECT_EQ(outlineHoweverPacked(0, 10'000), json::parse(R"([[1100000, null, "NotObserved", 1049000, 99.0]])"));
+}
+
+TEST_F(AnomalyEpisodeTicksTest, AGapSavedAfterTheClockGoesBackDoesNotCutAnEarlierEpisodeShort) {
+    passesAt(1100, 1120, 95);
+    clockOffset = -1000s;
+    now = std::chrono::steady_clock::time_point{2105s};
+    startOwner(); // Nothing is known of the end.
+    passesAt(2105, 2110, 20);
+    isSavingRefused = true;
+    passAt(2110, 20);
+    isSavingRefused = false;
+    passesAt(2111, 2114, 20);
+    EXPECT_EQ(outlineHoweverPacked(0, 10'000), json::parse(R"([[1100000, null, "NotObserved", 1119000, 95.0]])"));
+}
+
+TEST_F(AnomalyEpisodeTicksTest, AnEndIsNotJoinedToAnEarlierStartWhenRetentionDeletedItsOwn) {
+    passesAt(1100, 1110, 95);
+    clockOffset = -1000s;
+    now = std::chrono::steady_clock::time_point{1500s};
+    startOwner();
+    passesAt(1500, 1700, 97);
+    passesAt(1700, 1705, 20);
+    // The clock was set back, so the later start is the older one.
+    SQLiteStore(database).pruneBefore(std::chrono::system_clock::time_point{600s});
+    EXPECT_EQ(outlineHoweverPacked(0, 10'000), json::parse(R"([[null, 700000, "Observed", null, 97.0],
+        [1100000, null, "NotObserved", 1109000, 95.0]])"));
+}
+
 TEST_F(AnomalyEpisodePagesTest, AnEpisodeWhoseStartIsNoLongerSavedSaysSoAndGivesNoTime) {
     passesAt(100, 110, 95);
     passAt(110, 99); // Deleted with the ticks before 115, so no peak any more.
@@ -485,23 +658,6 @@ TEST_F(AnomalyEpisodesTest, ThePeakIsAbsentNotZeroOnceTheTicksAreGone) {
     EXPECT_EQ(episodesIn(119, 130).size(), 1u);
 }
 
-/** Pack every whole 5 minutes of ticks that ended by `before`. */
-void packBefore(SQLiteStore& store, seconds before) {
-    while (const auto run = store.findPackableTicks(std::chrono::system_clock::time_point{before}, 5min)) {
-        ASSERT_TRUE(store.packTicks(*run).value_or(0) > 0);
-    }
-}
-
-/** Ask for episodes of a database without an owner of its own; an error answers only its kind and reason. */
-[[nodiscard]] json askDirectly(const std::filesystem::path& database, const json& params,
-    detail::HistoryInputs inputs = {.timeLimit = 1min}, std::function<LiveEpisodes()> readLive = {}) {
-    const HistoryQueries history(database, [] { return MonitoringState::Operating; }, 1s, std::move(inputs), std::move(readLive));
-    const auto answer = history.answer("episodes", params).value();
-    if (const auto* error = std::get_if<ProtocolError>(&answer)) return {{"kind", error->kind == ErrorKind::Unavailable},
-        {"timeout", error->reason == ErrorReason::Timeout}, {"unreadable", error->reason == ErrorReason::Unreadable}};
-    return std::get<json>(answer);
-}
-
 TEST_F(AnomalyEpisodesTest, TheSameHistoryAnswersTheSameHoweverMuchIsPacked) {
     passesAt(0, 30, 95); // Cut by retention below.
     passesAt(30, 40, 20);
@@ -559,7 +715,7 @@ TEST_F(AnomalyEpisodesTest, TheSameHistoryAnswersTheSameHoweverMuchIsPacked) {
     EXPECT_EQ(outlined, json::parse(R"([[null, 30000, "Observed", null, 95.0], [40000, 900000, "Observed", null, 99.25],
         [500000, 505000, "Observed", null, 95.0], [520000, 530000, "Observed", null, 97.0],
         [600000, 610000, "Observed", null, 98.0], [910000, null, "NotObserved", 929000, 94.0],
-        [1000000, null, "InProgress", 1099000, 93.0], [1010000, 600000, "Observed", null, null]])"));
+        [1000000, null, "InProgress", 1099000, 93.0], [1010000, 600000, "Observed", null, 92.0]])"));
 }
 
 /** An episode from second 0 on, with 3 ticks in every 5 minutes, all packed. */

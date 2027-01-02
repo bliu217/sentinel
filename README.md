@@ -393,8 +393,8 @@ following it returns every episode exactly once, whatever `limit` each page asks
 - `startUtcMs` and `startState`: `Observed`, or `NotSaved` with a `null` time when the start was deleted as old history.
 - `endUtcMs` and `endState`: `Observed`, or with a `null` time `InProgress` while the owner still sees the episode, or
   `NotObserved` when its monitoring generation ended first, because the owner recovered, stopped or was ended.
-- `lastHeldUtcMs`: when the end is not `Observed`, the last saved tick on which the episode still held, or `null` when
-  that is unknown. It is not the end. An episode without an observed end is in the ranges up to that tick.
+- `lastHeldUtcMs`: when the end is not `Observed`, the last saved tick on which the episode is known to have held, or `null`
+  when that is unknown. It is not the end. An episode without an observed end is in the ranges up to that tick.
 - `peak`: `{percent, utcMs}`, the highest CPU or memory percentage of its saved ticks and the first tick that had it, or
   `null` when none of them is saved any more. Never zero for lack of data.
 - `startProcessContext` and `endProcessContext`: the process groups captured with either event, as `processContext` in
@@ -403,9 +403,14 @@ following it returns every episode exactly once, whatever `limit` each page asks
 A `SamplingDelay` is a single moment. It has `occurredUtcMs`, `delayMilliseconds`, the time since the sampling pass
 before it, and `processContext`.
 
-An episode goes on across a suspension, but never into another monitoring generation. Only the running owner knows
-whether an episode is in progress, and it says so here exactly as in `status`. If the system clock was set back during
-an episode, its `endUtcMs` can be earlier than its `startUtcMs`, and `peak` is then `null`.
+An episode goes on across a suspension, but never into another monitoring generation. A recovery while the machine
+sleeps leaves no gap of its own. So when the end is `NotObserved`, ticks after a suspension count towards `lastHeldUtcMs`
+and `peak` only if three high ones in a row show that the episode went on: a new generation would have started
+another. Without them, the episode may have lasted longer, with a higher peak. Only the running owner knows whether an
+episode is in progress, and it says so here exactly as in `status`.
+
+An episode's ticks are told by the order they were saved in, not by their times, so setting the system clock back does not
+mix up episodes. If it was set back during an episode, `endUtcMs` and `lastHeldUtcMs` can be earlier than `startUtcMs`.
 
 `systemSeries` summarises system CPU and memory over a time range in buckets:
 

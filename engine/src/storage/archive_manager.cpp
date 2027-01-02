@@ -1,5 +1,6 @@
 #include "sentinel/storage/archive_manager.h"
 #include "sentinel/text_encoding.h"
+#include "storage/utc_milliseconds.h"
 
 #include <nlohmann/json.hpp>
 #include <windows.h>
@@ -51,10 +52,6 @@ private:
     output << std::put_time(&utc, "%Y-%m-%dT%H:%M:%S") << '.'
            << std::setw(3) << std::setfill('0') << (milliseconds % 1000) << 'Z';
     return output.str();
-}
-
-[[nodiscard]] std::int64_t millis(std::chrono::system_clock::time_point value) {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(value.time_since_epoch()).count();
 }
 
 [[nodiscard]] const char* eventName(detection::EventType type) {
