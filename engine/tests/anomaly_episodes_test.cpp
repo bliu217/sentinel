@@ -54,7 +54,7 @@ struct TestEngine final : detail::MonitoringEngine {
         return result;
     }
     void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
-    [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point, const std::function<bool()>&) override { return false; }
+    [[nodiscard]] bool maintainHistory(std::chrono::system_clock::time_point, const std::function<bool()>&) override { return false; }
     void recordOwnerStart(std::chrono::system_clock::time_point time) override { production->recordOwnerStart(time); }
     void recordCleanStop(std::chrono::system_clock::time_point time) override { production->recordCleanStop(time); }
 };

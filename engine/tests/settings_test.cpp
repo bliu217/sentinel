@@ -68,7 +68,7 @@ protected:
             return {sentinel::storage::CommitOutcome::Committed, {}, {}, {}};
         }
         void applyRetention(std::chrono::system_clock::time_point) override {}
-        [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point, const std::function<bool()>&) override { return false; }
+        [[nodiscard]] bool maintainHistory(std::chrono::system_clock::time_point, const std::function<bool()>&) override { return false; }
         void recordOwnerStart(std::chrono::system_clock::time_point) override {}
         void recordCleanStop(std::chrono::system_clock::time_point) override {}
     };

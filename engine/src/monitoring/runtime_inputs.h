@@ -37,7 +37,7 @@ public:
     virtual void applyRetention(std::chrono::system_clock::time_point now) = 0;
     /**
      * The last failure to keep history summaries up to date, while `save` or `applyRetention` deleted ticks or as
-     * `packHistory` made them, or nothing when there was none since the last call.
+     * `maintainHistory` made them, or nothing when there was none since the last call.
      */
     [[nodiscard]] virtual std::optional<storage::MaintenanceFailure> takeSummaryFailure() { return std::nullopt; }
     /**
@@ -46,7 +46,7 @@ public:
      * true. Returns whether there may be more to do. Throws `ShrinkFailure` when deleting fails and another exception
      * when packing does. What failed changed nothing, but something deleted before it in the same call stays deleted.
      */
-    [[nodiscard]] virtual bool packHistory(std::chrono::system_clock::time_point now,
+    [[nodiscard]] virtual bool maintainHistory(std::chrono::system_clock::time_point now,
         const std::function<bool()>& shouldStop) = 0;
     /** Record that this owner started at `now`, with the downtime since the last saved tick as a gap. */
     virtual void recordOwnerStart(std::chrono::system_clock::time_point now) = 0;

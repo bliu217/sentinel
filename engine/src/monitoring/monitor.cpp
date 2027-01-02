@@ -73,7 +73,7 @@ class WindowsEngine final : public detail::MonitoringEngine {
 public:
     WindowsEngine(const MonitoringConfig& config, const std::filesystem::path& databasePath)
         : database_(databasePath, config.maxDatabaseSizeMiB * BYTES_PER_MIB),
-          retention_(database_, config.retentionPeriod), packer_(database_) {}
+          retention_(database_, config.retentionPeriod), maintainer_(database_) {}
     [[nodiscard]] detail::SamplingPass collect() override {
         return {system_.collectDetailed(), processes_.collectDetailed()};
     }
@@ -81,8 +81,8 @@ public:
         return database_.saveTick(tick.identity, tick.utc, tick.system, tick.processes, tick.anomalies, tick.gap);
     }
     void applyRetention(UtcClock::time_point now) override { retention_.apply(now); }
-    [[nodiscard]] bool packHistory(UtcClock::time_point now, const std::function<bool()>& shouldStop) override {
-        return packer_.step(now, shouldStop);
+    [[nodiscard]] bool maintainHistory(UtcClock::time_point now, const std::function<bool()>& shouldStop) override {
+        return maintainer_.step(now, shouldStop);
     }
     [[nodiscard]] std::optional<storage::MaintenanceFailure> takeSummaryFailure() override { return database_.takeSummaryFailure(); }
     void recordOwnerStart(UtcClock::time_point now) override { database_.recordOwnerStart(now); }
@@ -90,7 +90,7 @@ public:
 private:
     storage::SQLiteStore database_;
     storage::RetentionManager retention_;
-    storage::HistoryPacker packer_;
+    storage::HistoryMaintainer maintainer_;
     telemetry::SystemCollector system_;
     telemetry::ProcessCollector processes_;
 };
@@ -479,11 +479,11 @@ struct Monitor::Impl {
     }
 
     /**
-     * Pack older history if it is due and there is time before the next sampling pass. Packing is
+     * Pack, shrink or summarize older history if it is due and there is time before the next sampling pass. This is
      * maintenance: a failure is reported and retried later without recovery, and a sampling pass, a
      * suspension and a stop all cut it short.
      */
-    void packHistory(SteadyClock::time_point now) {
+    void maintainHistory(SteadyClock::time_point now) {
         if (!engine || status.health.state != MonitoringState::Operating || now < nextPacking) return;
         // What is left after a late or slow pass is for the next one.
         const SteadyClock::duration timeLeft = nextWork - now;
@@ -492,7 +492,7 @@ struct Monitor::Impl {
         const SteadyClock::time_point deadline = now + std::min<SteadyClock::duration>(timeLeft / 2, PACKING_STEP_LIMIT);
         SteadyClock::duration rest{};
         try {
-            const bool hasMore = engine->packHistory(inputs.utcNow(), [this, deadline] {
+            const bool hasMore = engine->maintainHistory(inputs.utcNow(), [this, deadline] {
                 return stopRequest.stop_requested() || inputs.steadyNow() >= deadline || hasPowerNotificationSinceApplied();
             });
             reportSummaryFailure();
@@ -533,7 +533,7 @@ struct Monitor::Impl {
         applyPowerNotifications();
         if (isAwaitingResume()) return;
         if (hasStarted && now < nextWork) {
-            packHistory(now);
+            maintainHistory(now);
             return;
         }
         nextWork = now + config.sampleInterval;

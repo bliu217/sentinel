@@ -85,8 +85,8 @@ struct ControlledCollection final : detail::MonitoringEngine {
     detail::SamplingPass collect() override { return pass; }
     sentinel::storage::WriteResult save(const detail::PendingTick& tick) override { return production->save(tick); }
     void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
-    [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
-        return production->packHistory(time, shouldStop);
+    [[nodiscard]] bool maintainHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
+        return production->maintainHistory(time, shouldStop);
     }
     void recordOwnerStart(std::chrono::system_clock::time_point time) override { production->recordOwnerStart(time); }
     void recordCleanStop(std::chrono::system_clock::time_point time) override { production->recordCleanStop(time); }
@@ -264,8 +264,8 @@ private:
             return production->save(tick);
         }
         void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
-        [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
-            return production->packHistory(time, shouldStop);
+        [[nodiscard]] bool maintainHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
+            return production->maintainHistory(time, shouldStop);
         }
         void recordOwnerStart(std::chrono::system_clock::time_point time) override { production->recordOwnerStart(time); }
         void recordCleanStop(std::chrono::system_clock::time_point time) override { production->recordCleanStop(time); }

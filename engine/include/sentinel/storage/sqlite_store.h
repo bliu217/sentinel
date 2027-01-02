@@ -651,12 +651,12 @@ private:
 };
 
 /**
- * Packs the ticks older than an hour, a little at a time, for the owner to call between sampling passes. Also
- * summarizes the history that an older version packed, and shrinks a database that is larger than its cap.
+ * Keeps history small, a little at a time, for the owner to call between sampling passes: shrinks a database that is
+ * larger than its cap, packs the ticks older than an hour, and summarizes the history that an older version packed.
  */
-class HistoryPacker {
+class HistoryMaintainer {
 public:
-    explicit HistoryPacker(SQLiteStore& store) : store_(store) {}
+    explicit HistoryMaintainer(SQLiteStore& store) : store_(store) {}
     /**
      * Pack at most one block of the ticks older than an hour at `now`, all of one 5-minute stretch that a history
      * summary covers, and give the space it freed back to the file. Soon after `shouldStop` returns true it gives

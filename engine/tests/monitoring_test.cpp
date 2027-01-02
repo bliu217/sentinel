@@ -117,8 +117,8 @@ struct ControlledCollection final : detail::MonitoringEngine {
     [[nodiscard]] std::optional<sentinel::storage::MaintenanceFailure> takeSummaryFailure() override {
         return production->takeSummaryFailure();
     }
-    [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
-        return production->packHistory(time, shouldStop);
+    [[nodiscard]] bool maintainHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
+        return production->maintainHistory(time, shouldStop);
     }
     void recordOwnerStart(std::chrono::system_clock::time_point time) override { production->recordOwnerStart(time); }
     void recordCleanStop(std::chrono::system_clock::time_point time) override { production->recordCleanStop(time); }
@@ -141,7 +141,7 @@ protected:
     std::vector<detail::PendingTick> saved;
     /** Delivers a power notification to the monitor, as Windows would on suspend or resume. */
     detail::PowerHandler notifyPower;
-    /** What the engine does when asked to pack history; nothing, and with nothing left to do, when absent. */
+    /** What the engine does when asked to maintain history; nothing, and with nothing left to do, when absent. */
     std::function<bool(std::chrono::system_clock::time_point, const std::function<bool()>&)> packing;
     struct Engine : detail::MonitoringEngine {
         MonitoringTest& test;
@@ -155,7 +155,7 @@ protected:
                 test.hasMaintenanceFailure ? "maintenance unavailable" : ""};
         }
         void applyRetention(std::chrono::system_clock::time_point) override {}
-        [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
+        [[nodiscard]] bool maintainHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
             return test.packing && test.packing(time, shouldStop);
         }
         void recordOwnerStart(std::chrono::system_clock::time_point) override {}
@@ -776,7 +776,7 @@ TEST_F(MonitoringTest, RealSqliteRecoveryReplaysOnceAndDoesNotInventAnEpisodeEnd
             return result;
         }
         void applyRetention(std::chrono::system_clock::time_point) override {}
-        [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point, const std::function<bool()>&) override { return false; }
+        [[nodiscard]] bool maintainHistory(std::chrono::system_clock::time_point, const std::function<bool()>&) override { return false; }
         void recordOwnerStart(std::chrono::system_clock::time_point time) override { store.recordOwnerStart(time); }
         void recordCleanStop(std::chrono::system_clock::time_point time) override { store.recordCleanStop(time); }
     };
@@ -1444,7 +1444,7 @@ TEST_F(MonitoringTest, MaintenanceFailureExposesAvailableCodeWithoutLosingSavedT
             return store.saveTick(tick.identity, tick.utc, tick.system, tick.processes, tick.anomalies);
         }
         void applyRetention(std::chrono::system_clock::time_point) override {}
-        [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point, const std::function<bool()>&) override { return false; }
+        [[nodiscard]] bool maintainHistory(std::chrono::system_clock::time_point, const std::function<bool()>&) override { return false; }
         void recordOwnerStart(std::chrono::system_clock::time_point time) override { store.recordOwnerStart(time); }
         void recordCleanStop(std::chrono::system_clock::time_point time) override { store.recordCleanStop(time); }
     };
@@ -3600,8 +3600,8 @@ struct ProductionEngineWithFailingSaves final : detail::MonitoringEngine {
         return production->save(tick);
     }
     void applyRetention(std::chrono::system_clock::time_point time) override { production->applyRetention(time); }
-    [[nodiscard]] bool packHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
-        return production->packHistory(time, shouldStop);
+    [[nodiscard]] bool maintainHistory(std::chrono::system_clock::time_point time, const std::function<bool()>& shouldStop) override {
+        return production->maintainHistory(time, shouldStop);
     }
     void recordOwnerStart(std::chrono::system_clock::time_point time) override { production->recordOwnerStart(time); }
     void recordCleanStop(std::chrono::system_clock::time_point time) override { production->recordCleanStop(time); }

@@ -2386,7 +2386,7 @@ void SQLiteStore::emptyLog() {
 
 bool SQLiteStore::isLogLong() const noexcept { return logPages_ >= LONG_LOG_PAGES; }
 
-bool HistoryPacker::step(Clock::time_point now, const std::function<bool()>& shouldStop) {
+bool HistoryMaintainer::step(Clock::time_point now, const std::function<bool()>& shouldStop) {
     if (cleanUpFirst(shouldStop)) return true;
     if (store_.isOverCap() && shrink(shouldStop)) return true;
     std::optional<TickRun> run;
@@ -2402,7 +2402,7 @@ bool HistoryPacker::step(Clock::time_point now, const std::function<bool()>& sho
     return true;
 }
 
-bool HistoryPacker::cleanUpFirst(const std::function<bool()>& shouldStop) {
+bool HistoryMaintainer::cleanUpFirst(const std::function<bool()>& shouldStop) {
     if (!isCleanupDue_ && !store_.isLogLong()) return false;
     // Were it to fail for good, packing would still go on.
     isCleanupDue_ = false;
@@ -2412,7 +2412,7 @@ bool HistoryPacker::cleanUpFirst(const std::function<bool()>& shouldStop) {
     return isCleanupDue_ || store_.isLogLong() || halvings_ != 0;
 }
 
-void HistoryPacker::pack(const TickRun& run, Clock::time_point now, const std::function<bool()>& shouldStop) {
+void HistoryMaintainer::pack(const TickRun& run, Clock::time_point now, const std::function<bool()>& shouldStop) {
     try {
         if (!store_.packTicks(run, shouldStop)) {
             // A few ticks on their own can take more space packed, which a database at its cap does not have.
@@ -2450,7 +2450,7 @@ void HistoryPacker::pack(const TickRun& run, Clock::time_point now, const std::f
     }
 }
 
-bool HistoryPacker::shrink(const std::function<bool()>& shouldStop) {
+bool HistoryMaintainer::shrink(const std::function<bool()>& shouldStop) {
     bool hasShrunk = false;
     try {
         while (store_.shrinkOnce(shouldStop)) {
@@ -2469,7 +2469,7 @@ bool HistoryPacker::shrink(const std::function<bool()>& shouldStop) {
     return hasShrunk;
 }
 
-bool HistoryPacker::summarizeNext(Clock::time_point now, const std::function<bool()>& shouldStop) {
+bool HistoryMaintainer::summarizeNext(Clock::time_point now, const std::function<bool()>& shouldStop) {
     const auto leaveFailed = [this](const std::exception& error, std::optional<int> code) {
         summaryCutShortCount_ = 0;
         store_.passFoundBlock(MaintenanceFailure{error.what(), code});
@@ -2502,7 +2502,7 @@ bool HistoryPacker::summarizeNext(Clock::time_point now, const std::function<boo
     return true;
 }
 
-std::optional<TickRun> HistoryPacker::findRun(Clock::time_point now, const std::function<bool()>& shouldStop) {
+std::optional<TickRun> HistoryMaintainer::findRun(Clock::time_point now, const std::function<bool()>& shouldStop) {
     const std::chrono::milliseconds length = TICK_BLOCK_LENGTH / (1 << halvings_);
     /** A block of one stretch needs only one summary. */
     const auto endWithStretch = [](const TickRun& run) {
@@ -2518,13 +2518,13 @@ std::optional<TickRun> HistoryPacker::findRun(Clock::time_point now, const std::
         std::min(run.endUtcMilliseconds, run.firstUtcMilliseconds + length.count())});
 }
 
-void HistoryPacker::passOver(const TickRun& run, Clock::time_point now) {
+void HistoryMaintainer::passOver(const TickRun& run, Clock::time_point now) {
     removePassedOver(run);
     store_.leaveUnpacked(run);
     passedOver_.push_back({run, now});
 }
 
-void HistoryPacker::removePassedOver(const TickRun& run) {
+void HistoryMaintainer::removePassedOver(const TickRun& run) {
     for (PassedOverRun& item : passedOver_) {
         if (item.run.firstUtcMilliseconds == run.firstUtcMilliseconds) item.run.firstUtcMilliseconds = run.endUtcMilliseconds;
     }
@@ -2533,12 +2533,12 @@ void HistoryPacker::removePassedOver(const TickRun& run) {
     });
 }
 
-void HistoryPacker::shortenRuns() {
+void HistoryMaintainer::shortenRuns() {
     packedInTimeCount_ = 0;
     halvings_ = std::min(halvings_ + 1, MOST_HALVINGS);
 }
 
-bool HistoryPacker::cleanUp(const std::function<bool()>& shouldStop) {
+bool HistoryMaintainer::cleanUp(const std::function<bool()>& shouldStop) {
     const auto isStopped = [&shouldStop] { return shouldStop && shouldStop(); };
     const auto emptyLog = [&] {
         store_.emptyLog();
